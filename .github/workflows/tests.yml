@@ -168,6 +168,10 @@ jobs:
 
       - name: Install the sky130 PDK
         if: steps.pdk-present.outputs.present != 'true' && steps.pdk-cache.outputs.cache-hit != 'true'
+        # The installer lists PDK versions through the GitHub API; anonymous
+        # calls from shared runners can be throttled, so authenticate them.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           "${{ steps.pdk-python.outputs.python-path }}" -m venv "$RUNNER_TEMP/pdksetup"
           "$RUNNER_TEMP/pdksetup/bin/python" -m pip install "git+https://github.com/levantlabs/pdksetup"
