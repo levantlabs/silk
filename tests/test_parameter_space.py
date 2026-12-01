@@ -3,6 +3,9 @@ Tests for VariableSpace — joint multi-variable parameter space.
 """
 
 import math
+from decimal import Decimal
+
+import numpy as np
 import pytest
 import sys
 import os
@@ -359,8 +362,7 @@ class TestApply:
         assert w.value == pytest.approx(3.0e-6)
 
     def test_out_of_bounds_value_raises(self):
-        """apply() must validate before assigning — the reviewed repro:
-        validate({'x': 42}) said False, but apply() assigned 42 anyway."""
+        """apply() validates the point before assigning any values."""
         x = Variable('x', bounds=(0, 10))
         ps = VariableSpace([x])
         assert ps.validate({'x': 42}) is False
@@ -948,3 +950,87 @@ def test_grouped_log_grid_keeps_repeated_values():
     points = VariableSpace([a, b], groups=[[a, b]]).sample(3, 'grid')
     assert [p['a'] for p in points] == [1, 1, 2]
     assert [p['b'] for p in points] == pytest.approx([10, 20, 40])
+
+
+@pytest.mark.parametrize("var_type", ["continuous", "integer"])
+@pytest.mark.parametrize("bounds", [None, (0, None), (None, 10)])
+@pytest.mark.parametrize("resolution,enforce_resolution", [(2, True), (None, True), (2, False)])
+@pytest.mark.parametrize("candidate", [math.nan, math.inf, -math.inf])
+@pytest.mark.parametrize("invalid_first", [True, False])
+def test_apply_rejects_nonfinite_values_atomically(
+    var_type, bounds, resolution, enforce_resolution, candidate, invalid_first
+):
+    valid = Variable('valid', 1)
+    invalid = Variable(
+        'invalid', 2, bounds=bounds, var_type=var_type,
+        resolution=resolution, enforce_resolution=enforce_resolution,
+    )
+    space = VariableSpace([valid, invalid])
+    updates = [('valid', 3), ('invalid', candidate)]
+    if invalid_first:
+        updates.reverse()
+
+    with pytest.raises(ValueError, match="variable 'invalid'"):
+        space.apply(dict(updates))
+    assert (valid.value, invalid.value) == (1, 2)
+
+
+def test_apply_accepts_finite_categorical_and_unset_values():
+    numeric = Variable('numeric', 2, bounds=(0, None), resolution=2)
+    choice = Variable('choice', 'a', var_type='categorical', categories=['a', 'b'])
+    optional = Variable('optional', 1)
+    space = VariableSpace([numeric, choice, optional])
+
+    space.apply({'numeric': 101, 'choice': 'b', 'optional': None})
+    assert (numeric.value, choice.value, optional.value) == (100, 'b', None)
+
+    with pytest.raises(ValueError, match="variable 'choice'"):
+        space.apply({'numeric': 4, 'choice': 'unknown'})
+    assert (numeric.value, choice.value, optional.value) == (100, 'b', None)
+
+
+@pytest.mark.parametrize("candidate", [Decimal('sNaN'), np.float32('nan')])
+def test_apply_rejects_nonfinite_numeric_scalars_before_assignment(candidate):
+    first = Variable('first', 1)
+    second = Variable('second', 2)
+    space = VariableSpace([first, second])
+
+    with pytest.raises(ValueError, match="variable 'second'"):
+        space.apply({'first': 3, 'second': candidate})
+    assert (first.value, second.value) == (1, 2)
+
+
+def test_apply_preserves_unbounded_values_with_overloaded_equality():
+    class EqualityRaises:
+        def __eq__(self, other):
+            raise AssertionError("unexpected equality comparison")
+
+        def __ne__(self, other):
+            raise AssertionError("unexpected inequality comparison")
+
+    variable = Variable('value')
+    space = VariableSpace([variable])
+    for candidate in (np.array([1, 2]), EqualityRaises()):
+        assert variable.validate(candidate) is True
+        space.apply({'value': candidate})
+        assert variable.value is candidate
+
+
+@pytest.mark.parametrize('method', ['grid', 'lhs', 'halton'])
+def test_allowed_device_samples_emit_legal_lengths(tmp_path, method):
+    from tests.test_load_pdk import private_allowed_pdk
+
+    device = private_allowed_pdk(tmp_path).private_step
+    length = device.l.variable(name='length', value=np.float32(.024),
+                               categories=[np.float16(.02), np.float32(.024), np.float16(.036)])
+    space = VariableSpace([length])
+    instance = device('step', p='a', n='0', l=length)
+    points = space.sample(8, method)
+    assert points
+    tokens = set()
+    for point in points:
+        space.apply(point)
+        tokens.add(instance.to_spice().split()[4])
+    assert tokens <= {'l=20n', 'l=24n', 'l=36n'}
+    if method == 'grid':
+        assert len(tokens) == 3

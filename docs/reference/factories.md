@@ -131,6 +131,11 @@ pdk = load_pdk('sky130')
 pdk.nmos1p8.w.variable(name='w_in', value=2.0)    # bounds (0.42, None), resolution 0.005
 ```
 
+When a catalog parameter declares `allowed`, the factory and `add_element`
+both check the emitted value against the list and raise `CircuitError` for
+values outside it. Its Variable helper creates a categorical domain in
+author units. The optimizer guide, `docs/optimizer.md`, explains narrowing it.
+
 ## Units
 
 W and L are written in micrometres on every shipped PDK. Every shipped manifest

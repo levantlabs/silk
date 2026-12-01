@@ -267,9 +267,12 @@ def test_diff_layout_and_spec_round_trip_via_json_matches_in_memory(tmp_path):
     """The regression test for the save_json/load_json bug: diffing two
     reports loaded from JSON must find the same layout-net change and the
     same spec status transition as diffing the same two reports in memory."""
+    from dataclasses import replace
+
     report_a = _report_with_layout_and_spec(tmp_path, r_ohm=100.0, status='FAIL')
     report_b = _report_with_layout_and_spec(tmp_path, r_ohm=1000.0, status='PASS')
 
+    report_b.layout_estimate = replace(report_b.layout_estimate, return_net='0')
     diff_mem = diff_reports(report_a, report_b)
 
     path_a = str(tmp_path / 'a.json')
@@ -285,6 +288,8 @@ def test_diff_layout_and_spec_round_trip_via_json_matches_in_memory(tmp_path):
     assert diff_file.layout_diff.changed[0].name == 'vp'
     assert diff_file.layout_diff.changed[0].r_a == 100.0
     assert diff_file.layout_diff.changed[0].r_b == 1000.0
+    assert diff_file.layout_diff.evidence_changes == {'return_net': (None, '0')}
+    assert diff_mem.layout_diff.evidence_changes == diff_file.layout_diff.evidence_changes
 
     assert diff_mem.spec_transitions == diff_file.spec_transitions
     assert len(diff_file.spec_transitions) == 1
@@ -314,6 +319,11 @@ def test_diff_spec_transitions_one_sided(tmp_path):
     assert diff.spec_transitions[0]['spec_name'] == 'gain'
     assert diff.spec_transitions[0]['before_status'] is None
     assert diff.spec_transitions[0]['after_status'] == 'PASS'
+    path = tmp_path / 'one-sided.md'
+    diff.save(path)
+    assert '- (-) → PASS (25)' in path.read_text()
+    diff_reports(report_b, report_a).save(path)
+    assert 'PASS (25) → - (-)' in path.read_text()
 
 
 def test_top_level_import():
@@ -491,6 +501,12 @@ def test_same_spec_at_two_placements_is_not_collapsed(tmp_path, loaded):
     assert [(r['owner_path'], r['spec_key'], r['report_key'])
             for r in diff.spec_transitions] == [
                 ('$/x1', 'gain', 'new1'), ('$/x2', 'gain', 'new2')]
+    path = tmp_path / 'diff.md'
+    diff.save(path)
+    markdown = path.read_text()
+    assert '## Spec transitions' in markdown
+    assert 'Gain [$/x1; key=gain]: FAIL (50) → PASS (70)' in markdown
+    assert 'Gain [$/x2; key=gain]: PASS (70) → FAIL (50)' in markdown
 
 
 @pytest.mark.parametrize('side', ['before', 'after'])

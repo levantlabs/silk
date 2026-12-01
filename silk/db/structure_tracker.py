@@ -23,10 +23,11 @@ from silk.db.identity import (
     _fingerprint_structure,
     _fingerprints_equal,
     _require_fingerprint_scheme,
+    validate_structure_payload,
 )
 from silk.db.models import Fingerprint
 from silk.exceptions import CircuitError, DatabaseError, EvidenceMismatchError
-from silk.utils._utils import _actual_values, _render_param
+from silk.utils._utils import _actual_values, _python_scalar, _render_param
 from silk.db._source_identity import source_entry
 
 
@@ -36,14 +37,12 @@ _IDEAL_PASSIVE_KIND_BY_PREFIX = {'R': 'Resistor', 'C': 'Capacitor', 'L': 'Induct
 def _passive_value(name: str, value: Any) -> Any:
     """A passive's value as stored and hashed: the number it emits.
 
-    A Variable or Variable expression is replaced by its current value. Before, the object itself reached the structure, so the
-    devices row held its repr or expression text (``2*r_load``) and an
-    expression's structure hash ignored the value. A literal value is
-    returned unchanged, so circuits without Variables keep their hashes, and
-    a Variable holding 1000.0 hashes the same as the literal 1000.0.
+    Resolve Variables and expressions to their current values, and convert
+    supported NumPy scalars to their matching Python values. Python numbers,
+    booleans, and literal SPICE strings retain their original types.
     """
     try:
-        return _actual_values(value)
+        return _actual_values(value, python_scalars=True)
     except ValueError as exc:
         raise CircuitError(
             f"Cannot extract structure for passive {name!r}: {exc}. "
@@ -573,6 +572,7 @@ class CircuitStructureTracker:
                             constraint.pdk_unit, constraint.quantity)
                         # Match generate_netlist_entry's numeric coercion;
                         # never parse strings or scale omitted defaults.
+                        value = _python_scalar(value)
                         if scale != 1.0 and not isinstance(value, str):
                             try:
                                 value = float(value) * scale
@@ -921,30 +921,8 @@ class CircuitStructureTracker:
             module_hashes: Dict of module hashes (optional, will be extracted if not provided)
         """
         self.db._require_building(self.circuit_id)
-        for module_path, module_data in structure.get('modules', {}).items():
-            if not isinstance(module_data, dict):
-                raise EvidenceMismatchError(
-                    f"Module payload at {module_path!r} is not a mapping"
-                )
-            module_payload = {
-                'devices': module_data.get('devices', []),
-                'nets': module_data.get('nets', []),
-                'submodules': module_data.get('submodules', {}),
-                'passives': module_data.get('passives', []),
-            }
-            if module_data.get('sources'):
-                module_payload['sources'] = module_data['sources']
-            expected_module = _fingerprint_module_structure(module_payload)
-            if module_data.get('hash') != expected_module.digest:
-                raise EvidenceMismatchError(
-                    f"Stored module hash for {module_path!r} does not match "
-                    "its structure payload"
-                )
-        computed, computed_modules = _fingerprint_structure(structure)
-        if computed.digest != structure_hash:
-            raise EvidenceMismatchError(
-                "The supplied structure hash does not match the structure payload"
-            )
+        expected_module_hashes = validate_structure_payload(
+            STRUCTURE_FINGERPRINT_SCHEME, structure_hash, structure)
         row = self.db._snapshot_row(self.circuit_id)
         if (
             row["structure_scheme"] != STRUCTURE_FINGERPRINT_SCHEME
@@ -953,10 +931,6 @@ class CircuitStructureTracker:
             raise EvidenceMismatchError(
                 "The structure payload does not match the building snapshot identity"
             )
-        expected_module_hashes = {
-            path: fingerprint.digest
-            for path, fingerprint in computed_modules.items()
-        }
         if module_hashes is None:
             module_hashes = expected_module_hashes
         elif module_hashes != expected_module_hashes:
@@ -1163,6 +1137,14 @@ class CircuitStructureTracker:
     def get_module_changes(self) -> Dict[str, bool]:
         """Get dictionary of module changes from last run"""
         return self._last_module_hashes
+
+
+def snapshot_structure(module):
+    """Return a circuit's v4 scheme, digest, and payload without opening a database."""
+    tracker = CircuitStructureTracker(None, None)
+    structure = tracker.extract_structure(module)
+    digest, _ = tracker.compute_structure_hash(structure)
+    return STRUCTURE_FINGERPRINT_SCHEME, digest, structure
 
 
 # Example usage

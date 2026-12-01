@@ -508,19 +508,6 @@ def test_generator_local_names_are_legal_instance_names(tmp_path, ports):
             "unsafe_parameter_key",
             devices=[DeviceSpec("nmos1p8", "m1", {}, {"class": 1.0})],
         ),
-        {
-            "circuit_name": "unsafe_waveform_key",
-            "sources": [{
-                "type": "VoltageSource",
-                "instance": "vin",
-                "positive": "in",
-                "negative": "gnd",
-                "waveform": {
-                    "type": "Pulse",
-                    "v1=0); compromised = True; #": 0,
-                },
-            }],
-        },
     ],
 )
 def test_generate_rejects_caller_controlled_bare_tokens(spec):
@@ -528,7 +515,30 @@ def test_generate_rejects_caller_controlled_bare_tokens(spec):
         Generator().generate(spec)
 
 
-def test_generate_testbenches_wraps_invalid_waveform_bare_token():
+def test_generate_rejects_unknown_waveform_key_before_emission():
+    spec = {
+        "circuit_name": "unsafe_waveform_key",
+        "sources": [{
+            "type": "VoltageSource",
+            "instance": "vin",
+            "positive": "in",
+            "negative": "gnd",
+            "waveform": {
+                "type": "Pulse",
+                "v1=0); compromised = True; #": 0,
+            },
+        }],
+    }
+    with pytest.raises(ValueError, match=r"Source 'vin' waveform: unknown field") as error:
+        Generator().generate(spec)
+    assert "v1=0); compromised = True; #" in str(error.value)
+    assert "known fields:" in str(error.value)
+
+
+def test_generate_testbenches_wraps_invalid_waveform_bare_token(monkeypatch, capsys):
+    from silk.codegen import testbench_generator
+
+    payload = "v1=0); compromised = True; #"
     spec = {
         "circuit_name": "unsafe_tb",
         "tests": [{
@@ -541,14 +551,20 @@ def test_generate_testbenches_wraps_invalid_waveform_bare_token():
                 "negative": "gnd",
                 "waveform": {
                     "type": "Pulse",
-                    "v1=0); compromised = True; #": 0,
+                    payload: 0,
                 },
             }],
         }],
     }
 
-    with pytest.raises(TestbenchSpecError, match="waveform parameter key"):
+    def fail_if_emitting(*args):
+        pytest.fail("code assembly began before the waveform field was rejected")
+
+    monkeypatch.setattr(testbench_generator, "_imports", fail_if_emitting)
+    with pytest.raises(TestbenchSpecError, match=r"Source 'vin' waveform: unknown field") as error:
         Generator().generate_testbenches(spec)
+    assert payload in str(error.value)
+    assert capsys.readouterr() == ("", "")
 
 
 def test_metadata_derived_source_alias_is_validated_at_emission(monkeypatch):
@@ -964,7 +980,7 @@ def _tb_spec_dict(builder):
             "dut_portmap": {"vin": "in", "vout": "out"},
             "applied_rigs": [],
             "sources": [],
-            "analyses": [{"kind": "ac", "start": 1.0, "stop": 1e6, "points": 10}],
+            "analyses": [{"kind": "ac", "fstart": 2.0, "fstop": 1e6, "points": 10}],
             "metrics": [],
             "specs": [],
         }],
@@ -1015,6 +1031,8 @@ def test_generate_testbenches_wellformed_circuit_builder_lines_byte_identical():
     code_dict = Generator().generate_testbenches(d)
     code_direct = Generator().generate_testbenches(TestbenchSpec(**d))
     assert code_dict == code_direct
+    ac_line = "    tb.add_sim_type(analysis.AC('dec', 10, 2.0, 1e+06))"
+    assert ac_line in code_dict.splitlines()
     lines = code_dict.splitlines()
     i = lines.index("def build_ac_gain_with_tests(pdk):")
     assert lines[i:i + 4] == [
@@ -1317,7 +1335,8 @@ def test_generated_numeric_component_precision(value, literal, testbench):
     def generate():
         if testbench:
             return Generator().generate_testbenches({'circuit_name': 'precision',
-                'tests': [dict(spec, name='measure', dut_portmap={})]})
+                'tests': [{'name': 'measure', 'dut_portmap': {},
+                           'ideal_elements': spec['ideal_elements']}]})
         return Generator().generate(spec)
 
     code = generate()
@@ -1399,3 +1418,137 @@ def test_generated_domain_and_array_numeric_precision():
     assert [element.value for element in capture.added[3:]] == [
         1.23456789e-9, 1.23456789e-9, 123456789.123, 123456789.123]
     compile(code, '<precision>', 'exec')
+
+
+def test_circuit_waveform_parameter_identifier_checked_before_type_lookup():
+    spec = CircuitSpec(
+        "circuit",
+        sources=[SourceSpec("VoltageSource", "vin", "in", "0",
+                            waveform={"type": "Unknown", "bad-key": 1})],
+    )
+    with pytest.raises(ValueError) as error:
+        Generator().generate(spec)
+    assert str(error.value) == (
+        "Source 'vin': waveform: source waveform parameter key 'bad-key' "
+        "must be a valid Python identifier and must not be a Python keyword"
+    )
+
+
+@pytest.mark.parametrize(("payload", "path", "accepted"), [
+    ({"bogus": 1}, "CircuitSpec", "circuit_name"),
+    ({"_unrolled_scalar_nets": []}, "CircuitSpec", "bus_nets"),
+    ({"ports": {"in": {"dir": "input", "bogus": 1}}}, "port 'in'", "dir"),
+    ({"devices": [{"type": "nmos1p8", "instance": "m1", "bogus": 1}]},
+     "devices entry 'm1'", "params"),
+    ({"ideal_elements": [{"type": "resistor", "instance": "r1", "bogus": 1}]},
+     "ideal_elements entry 'r1'", "params"),
+    ({"submodules": [{"instance_name": "u1", "module_ref": {}, "bogus": 1}]},
+     "submodules entry 'u1'", "nets"),
+    ({"submodules": [{"instance_name": "u1", "module_ref": {
+        "import_path": "child", "module_var": "dut", "bogus": 1}, "nets": {}}]},
+     "submodules entry 'u1' module_ref", "import_path"),
+    ({"bus_nets": [{"name": "data", "bits": 2, "bogus": 1}]},
+     "bus_nets entry 'data'", "bits"),
+    ({"voltage_domains": {"avdd": {"nominal": 1.8, "bogus": 1}}},
+     "voltage_domains entry 'avdd'", "nominal"),
+    ({"simulation": {"type": "Op", "bogus": 1}}, "simulation", "type"),
+    ({"ports": {}, "simulation": {"type": "AC", "bogus": 1}}, "simulation", "points"),
+    ({"simulation": {"bogus": 1}}, "simulation", "step"),
+    ({"variables": [{"name": "width", "value": 2, "bogus": 1}]}, "variables[0]", "value"),
+    ({"devices": [{"type": "nmos1p8", "instance": "m1", "params": {
+        "w": {"variable": "width", "bogus": 1}}}],
+      "variables": [{"name": "width", "value": 2}]}, "device 'm1'", "scale"),
+])
+def test_circuit_unknown_record_fields_before_emission(monkeypatch, payload, path, accepted):
+    def unexpected_emission(*args):
+        pytest.fail("circuit code emission started before rejecting an unknown field")
+
+    monkeypatch.setattr(Generator, "_generate_module", unexpected_emission)
+    monkeypatch.setattr(Generator, "_generate_netlist", unexpected_emission)
+    with pytest.raises(ValueError) as error:
+        Generator().generate(payload)
+    message = str(error.value)
+    unexpected = "_unrolled_scalar_nets" if "_unrolled_scalar_nets" in payload else "bogus"
+    assert path in message
+    assert f"['{unexpected}']" in message
+    assert "known fields:" in message
+    assert repr(accepted) in message
+
+
+@pytest.mark.parametrize(("source", "fields_path", "unexpected", "accepted"), [
+    ({"type": "VoltageSource", "positive": "in", "negative": "0", "bogus": 1},
+     "", "bogus", "dc"),
+    ({"type": "VCVS", "out_pos": "out", "out_neg": "0", "ctrl_pos": "in",
+      "ctrl_neg": "0", "gain": 2, "ctrl_vname": None}, "", "ctrl_vname", "gain"),
+    ({"type": "BehavioralVoltage", "positive": "out", "negative": "0",
+      "expression": "v(in)", "dc": 0}, "", "dc", "expression"),
+    ({"type": "VoltageSource", "positive": "in", "negative": "0",
+      "waveform": {"type": "Sine", "bogus": 1}}, " waveform", "bogus", "vampl"),
+    ({"type": "VoltageSource", "positive": "in", "negative": "0",
+      "waveform": {"type": "Sine", "params": {"bogus": 1}}},
+     " waveform params", "bogus", "vampl"),
+    ({"type": "VoltageSource", "positive": "in", "negative": "0",
+      "waveform": {"type": "Sine", "params": {}, "bogus": 1}},
+     " waveform", "bogus", "params"),
+])
+def test_circuit_unknown_source_fields_before_emission(
+        monkeypatch, source, fields_path, unexpected, accepted):
+    def unexpected_emission(*args):
+        pytest.fail("circuit code emission started before rejecting an unknown source field")
+
+    monkeypatch.setattr(Generator, "_generate_module", unexpected_emission)
+    with pytest.raises(ValueError) as error:
+        Generator().generate({"ports": {}, "sources": [{"instance": "vin", **source}]})
+    message = str(error.value)
+    assert f"Source 'vin'{fields_path}" in message
+    assert f"['{unexpected}']" in message
+    assert "known fields:" in message
+    assert repr(accepted) in message
+
+
+def test_circuit_field_validation_preserves_free_form_maps():
+    code = Generator().generate({
+        "ports": {"out": {"dir": "output"}},
+        "devices": [{"type": "nmos1p8", "instance": "m1",
+                     "nets": {"d": "out", "g": "in", "s": "0", "b": "0"},
+                     "params": {"w": 2, "l": 0.15}}],
+        "submodules": [{"instance_name": "u1", "module_ref": {
+            "import_path": "child", "module_var": "factory"},
+            "nets": {"child_pin": "out"}, "parameters": {"custom_knob": 2}}],
+    })
+    assert "w=2" in code
+    assert "'child_pin': 'out'" in code
+    assert "'custom_knob': 2" in code
+
+
+@pytest.mark.parametrize('count', [None, 2])
+def test_numpy_submodule_parameter_literals(count):
+    import numpy as np
+
+    parameters = {'gain': np.float32(.3), 'code': np.uint64(2**63 + 1),
+                  'enabled': np.bool_(True)}
+    spec = {'circuit_name': 'parent', 'ports': {}, 'submodules': [{
+        'instance_name': 'leaf', 'array': count, 'nets': {},
+        'module_ref': {'import_path': 'child', 'module_var': 'mod'},
+        'parameters': parameters,
+    }]}
+    code = Generator().generate(spec)
+    compile(code, '<generated>', 'exec')
+    capture = _CaptureModule()
+    for line in code.splitlines():
+        if line.startswith(('for i in ', 'mod.add_element(')):
+            exec(line, {'mod_child': object(), 'mod': capture})
+    assert len(capture.added) == (count or 1)
+    for placement in capture.added:
+        values = placement['parameters']
+        assert values == {'gain': .3, 'code': 2**63 + 1, 'enabled': True}
+        assert [type(v) for v in values.values()] == [float, int, bool]
+    assert isinstance(parameters['code'], np.uint64)
+
+
+def test_numpy_analysis_points_are_native():
+    import numpy as np
+
+    code = Generator().generate_testbenches(_tb_spec_with_points(np.int64(17)))
+    assert "analysis.AC('dec', 17, 1, 1e+06)" in code
+    compile(code, '<generated>', 'exec')

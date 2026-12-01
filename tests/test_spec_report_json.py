@@ -452,3 +452,41 @@ def test_loaded_data_is_detached_from_wire():
     assert restored.metric_errors['gain']['available_signals'] == ['time', 'v(out)']
     assert restored.op_devices[0]['op_values']['gm'] == .001
     assert restored.provenance.simulator_options['reltol'] == .001
+
+
+def test_parasitics_provenance_roundtrips_selected_placement():
+    from dataclasses import replace
+    from tests.test_provenance import _application_stamp
+
+    report = complete_report()
+    report.provenance = replace(report.provenance, run_origin='silk-launch',
+        parasitics=[dict(_application_stamp(), owner_path='$/dut/left')])
+    wire = report.to_dict()
+    assert wire['provenance']['parasitics'] == report.provenance.parasitics
+    restored = SpecReport.from_dict(wire)
+    assert restored.owner_path == '$/left'
+    assert restored.provenance == report.provenance
+    assert restored.provenance.digest() == report.provenance.digest()
+
+
+@pytest.mark.parametrize('change,field', [
+    (lambda stamp: stamp.update(owner_path=4), 'owner_path'),
+    (lambda stamp: stamp.update(estimate_sha256='bad'), 'estimate_sha256'),
+    (lambda stamp: stamp.update(routing_model_id=4), 'routing_model_id'),
+    (lambda stamp: stamp['routing_files'][0].update(file_sha256=7), 'file_sha256'),
+    (lambda stamp: stamp['routing_files'][0].pop('file_sha256'), 'file_sha256'),
+    (lambda stamp: stamp['element_counts'].update(C=True), 'element_counts.C'),
+    (lambda stamp: stamp['element_counts'].update(R=-1), 'element_counts.R'),
+    (lambda stamp: stamp.update(historical_replay=1), 'historical_replay'),
+    (lambda stamp: stamp.update(private_coefficients='canary'), 'unexpected fields'),
+    (lambda stamp: stamp['routing_files'][0].update(private_source='canary'), 'unexpected fields'),
+])
+def test_reject_malformed_parasitics_stamp(change, field):
+    from tests.test_provenance import _application_stamp
+
+    wire = complete_report().to_dict()
+    stamp = dict(_application_stamp(), owner_path='$/dut')
+    change(stamp)
+    wire['provenance']['parasitics'] = [stamp]
+    with pytest.raises(ValueError, match=field):
+        SpecReport.from_dict(wire)

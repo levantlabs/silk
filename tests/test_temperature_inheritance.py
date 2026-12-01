@@ -1,8 +1,8 @@
 """A registered test follows its owner's temperature unless it set its own.
 
 TASK-162. The setter was accepted on a circuit that owns tests and then
-ignored, because ``run()`` executes the testbench's own netlist. The owner
-ruled for inheritance with a per-test override, on the shape TASK-150
+ignored, because ``run()`` executes the testbench's own netlist.
+Temperature is inherited with a per-test override, using the mechanism
 established for the simulator: an explicitness flag the public setter sets and
 the constructor clears, and a value re-read at every run instead of copied
 once.

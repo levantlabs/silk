@@ -8,7 +8,7 @@ Xyce elsewhere, and loaded the rawfile with ``tb.netlist.load_file(path);
 tb.netlist.read_raw_file()`` could only reach the tail through the private
 ``tb._metrics``/``tb._specs`` and a copy of ``_simulate``'s body.
 
-The proof that matters (reviewer ruling): ``run(corner)`` and
+``run(corner)`` and
 ``evaluate(corner, rawfile=<the rawfile run() just produced>)`` must be equal
 field-for-field, and the Spec measurements they record must be identical.
 The fast legs stand ``netlist.simulate`` in for the simulator by loading a

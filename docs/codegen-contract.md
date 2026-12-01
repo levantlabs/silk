@@ -23,9 +23,27 @@ the input exactly. Small or large floats that would otherwise lose precision use
 literal is retained. Parameters already emitted with Python's repr() are
 unchanged. SI strings remain quoted strings.
 
+Python dictionaries and spec dataclasses can supply NumPy real scalars.
+Generated circuit and testbench code uses native Python literals for them
+without changing the caller's values. NumPy float16 and float32 use their
+shortest decimal spelling, float64 uses the corresponding Python float,
+and signed and unsigned integers retain their full precision. NumPy booleans
+follow the same field rules as Python booleans.
+
 ---
 
 ## Top-level structure
+
+Circuit codegen raises `ValueError` before emitting Python if a JSON record
+contains an unknown field. The error lists the record's path, the unexpected
+fields and the accepted fields. Source and waveform fields depend on their
+declared types, and simulation fields depend on the analysis type. The
+simulation record is checked in both standalone and module definitions.
+
+Maps use their documented keys, including port and voltage domain names,
+pin names in `nets`, factory parameters in `params`, and child module
+parameters in `submodules[].parameters`. Variable references inside
+parameter values are records with their own accepted fields.
 
 ```json
 {
@@ -47,6 +65,7 @@ unchanged. SI strings remain quoted strings.
 |---|---|---|---|---|
 | `circuit_name` | string | no | `"my_circuit"` | Used as module name and output filename. **Must be a valid Python identifier and not a Python keyword** (`my_amp`, not `my amp` / `diff-amp` / `class`); it is an identity (SPICE `.subckt` name, tracking-DB structure identity, `module_name=` literal, `<name>.cir`). Anything else raises `ValueError` naming the field before any code is produced. |
 | `pdk` | string | no | `"sky130"` | PDK identifier — see [PDK values](#pdk-values) |
+| `junction_geometry` | string | no | `"estimate"` | Estimates omitted junction geometry when the PDK catalog declares a rule. `"pdk_default"` is forwarded explicitly to `load_pdk` to use the model defaults. Put geometry overrides, including the literal key `"as"`, in the device's `params` map. |
 | `output_dir` | string | no | `"./sim"` | Output directory the generated `Module(...)` writes to |
 | `corner` | string | no | `"tt"` | Process corner name from the selected PDK's manifest (sky130: `"tt"` / `"ff"` / `"ss"` / `"sf"` / `"fs"` and composed forms such as `"ff_hh_mm"`; gf180mcu and sg13g2: `"typical"` / `"ss"` / `"ff"`). Standalone mode emits `ckt.simulate(corner=...)`; subcircuit mode does not use it. At generation time only the corner’s **syntax** is checked — `[A-Za-z0-9_-]+`, else `ValueError` naming the field — so codegen works without a resolvable PDK install; membership in the manifest is enforced by `Module.simulate`, which rejects an unknown corner and lists the available ones. |
 | `voltage_domains` | object | no | `{}` | Named supply rails — see [voltage_domains](#voltage_domains) |
@@ -1022,7 +1041,7 @@ Flat array alternating time (s) and value (V or A).
 
 ## `simulation` — simulation command
 
-Used by standalone scripts (when the `ports` key is absent or `null`). Omission or `{}` emits no `add_sim_type` call, although the script still calls `simulate`; supply an analysis for a useful simulation. Ignored for module definitions, including zero-pin ones (`ports: {}`). The `type` is case-insensitive and defaults to `"Transient"` in a non-empty request.
+Used by standalone scripts (when the `ports` key is absent or `null`). Omission or `{}` emits no `add_sim_type` call, although the script still calls `simulate`; supply an analysis for a useful simulation. Ignored for module definitions, including zero-pin ones (`ports: {}`). The analysis selector is case-insensitive. Silk reads `type`, with `kind` as a fallback, and defaults to `"Transient"` in a non-empty request.
 
 ### Transient
 
@@ -1346,6 +1365,11 @@ TestbenchSpec, TestbenchSpecError`. Runnable generation-only demo (no PDK or sim
   its ports to the testbench nets, so `xdut.<port>` is *not* present in the
   rawfile.
 
+  Metric names must be unique within each test after bus metrics expand
+  into names such as `avg[0]` and `avg[1]`. Code generation raises
+  `TestbenchSpecError` identifying the test and the conflicting name.
+  Different tests may reuse the same metric name.
+
   Terminal-current probes require `save_device_currents=True` and
   `terminal_current_method='ammeter_wrapper'` on the DUT, and exactly one
   Transient analysis on the test.
@@ -1426,8 +1450,13 @@ TestbenchSpec, TestbenchSpecError`. Runnable generation-only demo (no PDK or sim
   `inl_max_lsb`, `dnl_max_lsb`, `offset_error_lsb`, `gain_error_lsb`,
   `full_scale_error_lsb`, `missing_code_count` and `non_monotonic_steps`.
 
-- **Specs** — `{"name", "metric", "op", "target"}` — emit as `tb.add_spec(...)`;
-  `metric` must name a metric declared in the same test. Runtime specs support
+- **Specs** — `{"name", "metric", "op", "target"}` — emit as `tb.add_spec(...)`.
+  A name used once in the module is also its spec key. If a name appears in
+  multiple tests, each occurrence gets `key='<test>.<spec>'` based on its test
+  and spec names, regardless of test order. Reports use the original display
+  name. A generated key that matches another spec's name or key raises
+  `TestbenchSpecError` before emission. The `metric` must name a metric
+  declared in the same test. Runtime specs support
   `<`, `<=`, `>`, `>=` and `==`; the target must be a real number in the metric's
   units, not a boolean. Codegen does not validate all runtime requirements.
 
@@ -1780,6 +1809,18 @@ a malformed test `corner`, a test `temperature_c` that is not a finite number
 above -273.15 (strings and booleans included), and a non-boolean
 `save_device_params`. Missing required keys encountered during validation or
 assembly raise `TestbenchSpecError` rather than escaping as bare `KeyError`.
+
+Before emitting Python, testbench codegen rejects unknown fields in JSON
+records, including nested source waveforms and helper module references.
+The error identifies the record's path, the unknown fields and the known
+fields for that record. Analysis and source fields depend on their declared
+type. Silk generates spec keys from spec names, so supplying a spec `key`
+raises `TestbenchSpecError`.
+
+Maps retain their documented keys. A `dut_portmap` or component `nets` map
+uses port or pin names for keys, and device and ideal-element `params` maps
+use the selected factory's parameter names. Metric, waveform and derived
+signal parameters follow their corresponding schemas.
 
 Supply arrays of objects for `rigs` and `tests`. Malformed top-level
 containers are not consistently wrapped: for example, `rigs: [1]` raises

@@ -271,15 +271,24 @@ def test_source_multi_terminal_post_bind_failure_restores_all(pdk, tmp_path, mon
 
 
 def test_retired_passive_follows_only_remaining_holder(pdk, tmp_path):
-    from types import SimpleNamespace
-    from silk.layout.parasitics import inject_parasitics
+    from silk.layout import LayoutEstimate, NetLayout, inject_parasitics
+    from tests.layout.test_parasitics import _routing_model, _with_test_identity
+
     a, b = [module(pdk, tmp_path, n) for n in ('a', 'b')]
     a.add_net('x')
-    estimate = SimpleNamespace(nets={'x': SimpleNamespace(c=2, c_farads=2e-15, r=1)})
-    inject_parasitics(a, estimate, mode='c_only')
+    layout = NetLayout(length=1, width=1, r=1, c=2, equivalence_class=None,
+                       c_area=2, c_fringe=0)
+    estimate = LayoutEstimate(
+        computation_mode='statistical', routing_model_id='synthetic', timestamp=0,
+        nets={'x': layout}, devices={}, bounding_box=(1, 1), equivalence_classes={},
+        warnings=(), return_net='0', capacitance_basis='area_plus_fringe',
+    )
+    model = _routing_model()
+    estimate = _with_test_identity(a, estimate, model)
+    inject_parasitics(a, estimate, mode='c_only', routing_model=model)
     old = a.passives_dict['__par_C_x']
     b.add_passive(old)
-    inject_parasitics(a, estimate, mode='c_only')
+    inject_parasitics(a, estimate, mode='c_only', routing_model=model)
     before = state(a)
     with warnings.catch_warnings(record=True) as caught:
         old.p = 'y'

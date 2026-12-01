@@ -147,9 +147,9 @@ told (`length_unit_in_metres`, consumed by the Xyce netlister's `.options parser
 scale=`). `load_pdk` defaults author units to the manifest's `user_units`; all shipped
 manifests use `u` (micrometres for W/L). It resolves model paths without requiring the
 model files to be installed. `silk/pdk/validate.py` is the static pin-arity/prefix
-vetting CLI with an opt-in per-device smoke sim. Three PDKs ship: sky130, gf180mcu and sg13g2, each using
-`BasePDK` with a manifest and device catalog; sg13g2 declares OSDI plugins. sky130 is the release-validated transistor
-PDK; GF180MCU and SG13G2 are preview integrations.
+vetting CLI with an opt-in per-device smoke sim. The shipped sky130, gf180mcu, sg13g2 and asap7
+catalogs each use `BasePDK` with a manifest and device catalog. SG13G2 and
+ASAP7 declare OSDI plugins. sky130 is the release-validated transistor PDK; GF180MCU, SG13G2 and ASAP7 are preview integrations.
 
 **Must not.** Guess a length's unit: an untagged or unknown `pdk_unit` on W/L
 raises rather than defaulting to µm. Compile OSDI plugins (that is environment
@@ -352,15 +352,17 @@ metadata only). Default a corner silently.
 
 **Responsibility.** `estimate_layout` in `silk/layout/estimator.py` computes
 per-device footprint (`silk/layout/area_model.py`), a module bounding box,
-Rent's-rule wire lengths (`silk/layout/wirelength_model.py`), EM-driven wire
-width from peak current and `RoutingModel.j_max`
-(`silk/layout/routing_model.py`), lumped R/C, and matched-half-circuit
+Rent's-rule wire lengths (`silk/layout/wirelength_model.py`), minimum routing
+widths or widths from an explicit user peak-current rule
+(`silk/layout/routing_model.py`), strip resistance, capacitance and matched-half-circuit
 equivalence classes (`silk/layout/matching.py`); `inject_parasitics` in
-`silk/layout/parasitics.py` writes those parasitics back into the module as
-real R/C elements so the next simulation feels them; `capture_layout` snapshots
-the layout estimates stored on the module, nets and devices. Footprint numbers are declared heuristics (`packing_factor=2.5`,
-`routing_overhead=2.0`), overridable per call and recorded on the
-`LayoutEstimate`.
+`silk/layout/parasitics.py` uses area and fringe capacitance to add shunt
+capacitors to the estimate's recorded return net. `capture_layout` snapshots
+the layout values stored on the module, nets and devices. The estimator uses
+device-specific PDK rules for MOS footprints by default. An explicit
+`packing_factor` requests channel-area sizing. The estimate records the
+basis and the module-level routing allowance (`routing_overhead=2.0`
+by default).
 
 **Must not.** Interpret units. Geometry is read through an adapter over
 `silk.pdk.basepdk.device_geometry_um`; unit conversion belongs to the PDK layer. Place
@@ -606,10 +608,10 @@ breaks in values written into a SPICE card.
  evidence (opt-in)                   store_report, store_net_currents     silk/db/tracking.py
         │  profile id (derived from owner/test/params), current-set id
         ▼
- layout estimation                   estimate_layout(module, RoutingModel) silk/layout/estimator.py
-        │  EM width = I_peak / j_max, lumped R/C                            (units via BasePDK only)
+ layout estimation                   estimate_layout(module, model, return_net=...) silk/layout/estimator.py
+        │  minimum widths, strip resistance and area-plus-fringe capacitance                            (units via BasePDK only)
         ▼
- parasitics                          inject_parasitics → real R/C         silk/layout/parasitics.py
+ parasitics                          inject_parasitics → shunt capacitors         silk/layout/parasitics.py
         ▼
  re-sim                              same Module, same tests               back to backend selection
 ```
@@ -686,14 +688,11 @@ below names the function in the example and the silk code it lands in.
    at the same stage resolves to the sealed version), then `restore_characterization_evidence` puts one exact
    context's spec measurements and currents onto the live objects without a
    simulator. `restore_spec_measurements` attaches the rest.
-7. **Layout feedback.** `layout_feedback` calls `estimate_layout(fresh, MET1)`
-   (`silk/layout/estimator.py`): per-device area through
-   `device_geometry_um` (`silk/pdk/basepdk.py`, the only unit interpreter),
-   EM width from the *restored* `Net.peak_current` and `RoutingModel.j_max`,
-   lumped R/C per net. `inject_parasitics` (`silk/layout/parasitics.py`) adds
-   real R/C elements through `silk.elements.elements`, a
-   post-layout AC test runs the same path as step 3, and `diff_reports`
-   (`silk/circuit/report_diff.py`) shows the bandwidth cost.
+7. **Layout feedback.** Sky130 and GF180MCU use their own loaded PDK's routing
+   model and estimate at minimum width with an explicit VSS reference. Restored
+   peak currents remain available alongside the estimate. `inject_parasitics`
+   adds shunt capacitance, and `diff_reports` compares the two reports after a
+   post-layout AC run. SG13G2 skips this step while its routing data is unavailable.
 8. **Fail loud.** `demonstrate_mismatch` shows a rebuilt design with one knob
    changed, and the post-layout design itself, both refused with
    `EvidenceMismatchError` (`silk/exceptions.py`) when they ask for pre-layout
@@ -797,9 +796,10 @@ silk has no placer, router or geometry engine. Its layout interfaces carry data:
 - `silk.constraints` → silk `*.const.json`
   (`silk/constraints/serialization.py`) carrying device-relational intent plus
   a `PortRoles` overlay per module and a `NetIntent` overlay per net.
-- Per-net currents (`Net.avg_current`, `Net.peak_current`, filled by
-  `annotate_currents` or restored from the database) are EM
-  inputs to silk's minimum-width calculations.
+- Per-net currents (`Net.avg_current`, `Net.peak_current`) can be annotated
+  or restored from the database. An explicit user peak-current rule
+  (`RoutingModel.j_max`) uses `Net.peak_current` for wire sizing. Shipped
+  PDK routing models use their minimum widths.
 - `silk/constraints/checkers.py` is an open dispatch table so layout consumers can
   register concrete checkers without editing silk.
 

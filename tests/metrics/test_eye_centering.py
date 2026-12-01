@@ -504,7 +504,7 @@ def test_small_phase_changes_across_zero_do_not_warn_about_sensitivity():
 
 
 @pytest.mark.parametrize('levels', [(0., 1.8), (0., .6, 1.2, 1.8)])
-def test_approved_rc_examples_do_not_gain_sensitivity_warnings(levels):
+def test_rc_examples_do_not_gain_sensitivity_warnings(levels):
     from silk.examples.eye_centering import UI, rc_waveform
 
     with warnings.catch_warnings():

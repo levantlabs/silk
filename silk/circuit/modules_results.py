@@ -644,7 +644,7 @@ def _iter_mos_device_paths(elem_dict, instance_path='', designer_path=''):
     reading ``instance_path``, unchanged).
 
     Feeds :func:`device_op_save_lines`, which builds the actual
-    ``save @m.<path>.<leaf>.m<model>[<param>]`` text — never by string
+    ``save @<type>.<path>.<leaf>.<internal>[<param>]`` text — never by string
     pattern over the ``Module``: the leaf comes from
     :func:`~silk.circuit.emitted_names.emitted_instance_name` itself.
 
@@ -682,18 +682,20 @@ def _device_op_params(device) -> Optional[Tuple[str, ...]]:
     return params if params else None
 
 
-def _device_op_internal_name(device) -> Optional[str]:
-    """The literal internal element-instance name (e.g. ``'m0'``,
-    ``'msky130_fd_pr__nfet_01v8'``) this device's model needs right before
-    ``[<param>]`` in its ``'@'`` address (``PDKDevice.op_internal_name`` /
-    ``AnalogElement._op_internal_name``), or ``None`` when undeclared — see
-    :attr:`~silk.pdk.basepdk.PDKDevice.op_internal_name` for why this is its
-    own declaration and not derived from :func:`_device_model_name`."""
-    name = getattr(device, 'op_internal_name', None)
-    if name:
-        return name
-    name = getattr(device, '_op_internal_name', None)
-    return name if name else None
+def _device_op_internal_declaration(device):
+    return (getattr(device, 'op_internal_name', None)
+            or getattr(device, '_op_internal_name', None))
+
+
+def _device_op_internal_name(device, simulator='ngspice') -> Optional[str]:
+    """Return the declared wrapper's inner instance path for this simulator."""
+    name = _device_op_internal_declaration(device)
+    return name.get(simulator) if isinstance(name, dict) else name
+
+
+def _device_op_aliases(device):
+    return (getattr(device, 'op_aliases', None)
+            or getattr(device, '_op_aliases', None) or {})
 
 
 def _device_op_prefix(instance_path: str, leaf: str) -> str:
@@ -703,17 +705,19 @@ def _device_op_prefix(instance_path: str, leaf: str) -> str:
 
 
 def ngspice_device_op_line(instance_path: str, leaf: str, internal: str, param: str) -> str:
-    """``'@m.<path>.<leaf>.<internal>[<param>]'`` — the ngspice pre/post-run
-    ``save`` spelling for ONE (device, param) pair. Factored out of
-    :func:`device_op_save_lines`'s loop so it and the
-    device-parameter-probe resolver (:func:`resolve_probe_device_lines`)
-    build the identical address by construction — a probe and its
-    ``op_table()`` cell can never disagree about what string they ask
-    ngspice to save."""
-    return f'@m.{_device_op_prefix(instance_path, leaf)}.{internal}[{param}]'
+    """Build the ngspice address shared by saves, probes and preflight.
+
+    The type letter comes from the final instance in the catalog's internal
+    path, which can include subcircuit or ammeter wrapper segments.
+    """
+    device_type = internal.rsplit('.', 1)[-1][:1].lower()
+    if not device_type or device_type not in 'abcdefghijklmnopqrstuvwxyz':
+        raise ValueError(f'Invalid op_internal_name {internal!r}: expected a device type letter.')
+    return f'@{device_type}.{_device_op_prefix(instance_path, leaf)}.{internal}[{param}]'
 
 
-def xyce_device_op_term(instance_path: str, leaf: str, internal: str, param: str) -> str:
+def xyce_device_op_term(instance_path: str, leaf: str, internal: str, param: str, *,
+                        physical_param: Optional[str] = None) -> str:
     """``'N(<hierarchy>:<internal>:PARAM)'`` / ``'ID(<hierarchy>:<internal>)'``
     — the Xyce ``.print`` spelling for ONE (device, param) pair. Factored
     out of :func:`xyce_op_print_terms`'s loop, same reason as
@@ -727,7 +731,7 @@ def xyce_device_op_term(instance_path: str, leaf: str, internal: str, param: str
     qualified = ':'.join(segments).upper()
     if param == 'id':
         return f'ID({qualified})'
-    return f'N({qualified}:{param.upper()})'
+    return f'N({qualified}:{(physical_param or param).upper()})'
 
 
 def xyce_draw_name_map(elem_dict, record):
@@ -792,7 +796,7 @@ def xyce_draw_name_map(elem_dict, record):
 
 
 def device_op_save_lines(elem_dict) -> List[str]:
-    """The ``'@m.<path>.<leaf>.<internal>[<param>]'`` vector names
+    """The ``'@<type>.<path>.<leaf>.<internal>[<param>]'`` vector names
     ``save_device_params`` saves — one per (MOS device
     instance, declared op-param name) pair.
 
@@ -817,11 +821,8 @@ def device_op_save_lines(elem_dict) -> List[str]:
     (``'msky130_fd_pr__nfet_01v8'``), which is a fact about how sky130's
     models were authored, not an ngspice convention — gf180mcu's
     ``nfet_03v3``/``pfet_03v3`` name their internal instance ``'m0'``
-    instead, unrelated to the model name entirely. Guessing the sky130
-    spelling universally is exactly what the gate finding's gf180mcu/sg13g2
-    failures traced back to: EVERY declared param failed identically (not
-    only the one ngspice happened to name in its abort message), because the
-    whole address was wrong, not just one parameter.
+    instead. Applying the sky130 spelling to GF180MCU or SG13G2 can
+    produce an invalid address for every parameter on the device.
     """
     from silk.circuit.emitted_names import emitted_instance_name
     lines = []
@@ -832,7 +833,8 @@ def device_op_save_lines(elem_dict) -> List[str]:
             continue
         leaf = emitted_instance_name(device, name)
         for param in params:
-            lines.append(ngspice_device_op_line(instance_path, leaf, internal, param))
+            lines.append(ngspice_device_op_line(
+                instance_path, leaf, internal, _device_op_aliases(device).get(param, param)))
     return lines
 
 
@@ -859,16 +861,10 @@ def xyce_op_print_terms(elem_dict) -> List[str]:
     Xyce aborts the WHOLE run on one unresolvable ``.print`` symbol, a strictly harsher failure mode than ngspice's
     per-vector zero-length.
 
-    A device is skipped entirely (no terms at all) unless it declares an
-    op-param set AND an internal name (the pair) AND lists
-    ``'xyce'`` in its own :func:`_device_op_backends`. What's left is then narrowed to
-    :data:`~silk.simulation.backend.XYCE_OP_CAPABILITY` (``gmbs`` and the
-    capacitances are confirmed unavailable on Xyce regardless of what the
-    device declares for ngspice) — this is the "may only try" / "can
-    actually read" split :meth:`~silk.simulation.backend.SimulatorBackend.op_param_capability`
-    formalizes on the read side; this function applies the identical
-    narrowing on the emission side so the two can never disagree about
-    which columns a Xyce deck asks for.
+    A device needs declared parameters, an internal instance path and
+    ``'xyce'`` in :func:`_device_op_backends`. Silk requests and reports the
+    parameters in :data:`~silk.simulation.backend.XYCE_OP_CAPABILITY`, its
+    verified global subset for Xyce.
 
     Qualified-name shape (measured directly, spike):
     ``N(<hierarchy>:<internal>:PARAM)`` / ``ID(<hierarchy>:<internal>)``,
@@ -884,7 +880,7 @@ def xyce_op_print_terms(elem_dict) -> List[str]:
     terms = []
     for instance_path, _designer_path, name, device in _iter_mos_device_paths(elem_dict):
         params = _device_op_params(device)
-        internal = _device_op_internal_name(device)
+        internal = _device_op_internal_name(device, 'xyce')
         op_backends = _device_op_backends(device)
         if not params or not internal or not op_backends or 'xyce' not in op_backends:
             continue
@@ -893,7 +889,9 @@ def xyce_op_print_terms(elem_dict) -> List[str]:
             continue
         leaf = emitted_instance_name(device, name)
         for param in capability:
-            terms.append(xyce_device_op_term(instance_path, leaf, internal, param))
+            terms.append(xyce_device_op_term(
+                instance_path, leaf, internal, param,
+                physical_param=_device_op_aliases(device).get(param)))
     return terms
 
 
@@ -937,24 +935,16 @@ def dut_module_from_elem_dict(elem_dict):
 # uses — a probe and its ``op_table()`` cell can never disagree about
 # what string addresses a given (device, param) pair.
 #
-# Reviewer ruling on the AC #2 proposal (2026-09-28), CHANGE 1: a probe is
-# an explicit request and is NOT limited to a device's declared
+# A probe is an explicit request and is NOT limited to a device's declared
 # ``op_params`` (that list only picks ``op_table()``'s own default
 # columns). Refuse before the run only when the device cannot be
 # ADDRESSED at all — not MOS-shaped, or no declared internal address — and
 # (Xyce only) when the device/param is outside what Xyce can even try to
 # print, since one bad Xyce ``.print`` symbol aborts the whole run.
 #
-# OWNER DECISION (2026-09-28) superseding BOTH the original
-# ``'<name>[<param>]'`` spelling and an interim gate-fix that tried to
-# rescue it: brackets collide with a legitimate net name ending the same
-# way (a bus bit designed ``'bus[en]'`` was wrongly refused as a bad
-# device parameter — a regression on a492303d). The
-# spelling is ``'<designer-name>:<param>'`` instead: ``':'`` was already
-# reserved for the pre-330.8 terminal-current spelling
-# (``'xdut.m1:d'``, see ``ModuleTestbench._ammeter_vector``) and is not
-# used in a hierarchy path, so it does not collide with any net or path
-# name the way a trailing bracket could. ``ModuleTestbench.probe()``
+# The ``'<designer-name>:<param>'`` spelling preserves bracketed net names
+# such as ``'bus[en]'``. The colon also separates the device path from
+# its terminal in ``'xdut.m1:d'`` (see ``ModuleTestbench._ammeter_vector``). ``ModuleTestbench.probe()``
 # dispatches on the SUFFIX after the LAST ``':'`` (case-insensitive,
 # normalised to lowercase): one of the 4 terminals
 # (``d``/``g``/``s``/``b``) is the unchanged pre-330.8 terminal-current
@@ -1063,6 +1053,20 @@ class DeviceProbeAddress:
     model: Optional[str]
     polarity: Optional[str]
 
+    @property
+    def has_backend_path(self) -> bool:
+        return isinstance(_device_op_internal_declaration(self.device), dict)
+
+    def physical_param(self, param: str) -> str:
+        return _device_op_aliases(self.device).get(param, param)
+
+    def vector_name(self, simulator: str, param: str) -> str:
+        if simulator == 'xyce':
+            return xyce_device_op_term(self.instance_path, self.leaf, self.internal, param,
+                                       physical_param=self.physical_param(param))
+        return ngspice_device_op_line(self.instance_path, self.leaf, self.internal,
+                                      self.physical_param(param))
+
 
 @dataclass(frozen=True)
 class PreflightResult:
@@ -1136,7 +1140,8 @@ def find_designer_device(dut_module, designer_name: str):
 
 
 def resolve_device_probe_address(dut_module, designer_name: str, param: str, *,
-                                 ammeter_wrapped: bool = False) -> DeviceProbeAddress:
+                                 ammeter_wrapped: bool = False,
+                                 simulator: str = 'ngspice') -> DeviceProbeAddress:
     """Refuse before the
     run only when *designer_name* cannot be ADDRESSED — unknown name, not
     MOS-shaped, or its model declares no internal address
@@ -1174,13 +1179,13 @@ def resolve_device_probe_address(dut_module, designer_name: str, param: str, *,
             f"parameter probes (gm, vth, id, cgg, ...) only address a "
             f"4-terminal MOS instance."
         )
-    internal = _device_op_internal_name(device)
+    internal = _device_op_internal_name(device, simulator)
     if not internal:
         model = _device_model_name(device) or 'its model'
         raise ValueError(
             f"probe({device_probe_spelling(designer_name, param)}): "
             f"{designer_name!r} ({model}) declares no operating-point "
-            f"internal address (PDKDevice.op_internal_name); device-"
+            f"internal address (PDKDevice.op_internal_name) for {simulator}; device-"
             f"parameter probes are unsupported for this device."
         )
     from silk.circuit.emitted_names import emitted_instance_name
@@ -1200,10 +1205,9 @@ def resolve_device_probe_address(dut_module, designer_name: str, param: str, *,
 def require_xyce_probe_capability(address: DeviceProbeAddress, param: str) -> None:
     """Xyce-only pre-run refusal: a device never verified on the
     'xyce' backend, or a parameter outside
-    :data:`~silk.simulation.backend.XYCE_OP_CAPABILITY` (``gmbs``, every
-    capacitance — confirmed unavailable regardless of what the device
-    declares). One bad Xyce ``.print`` symbol aborts the WHOLE run, so
-    this is checked before the run rather than surfaced at read time."""
+    :data:`~silk.simulation.backend.XYCE_OP_CAPABILITY`, Silk's verified global
+    subset. One bad Xyce ``.print`` symbol aborts the whole run, so this is
+    checked before the run."""
     op_backends = _device_op_backends(address.device)
     if not op_backends or 'xyce' not in op_backends:
         raise ValueError(
@@ -1217,10 +1221,8 @@ def require_xyce_probe_capability(address: DeviceProbeAddress, param: str) -> No
     if param not in XYCE_OP_CAPABILITY:
         raise ValueError(
             f"probe({device_probe_spelling(address.designer_name, param)}) "
-            f"on Xyce: {param!r} is outside Xyce's own N()/ID() capability "
-            f"({sorted(XYCE_OP_CAPABILITY)}) — gmbs and every capacitance "
-            f"are confirmed unavailable on Xyce regardless of what the "
-            f"device declares. A bad .print symbol aborts the whole Xyce "
+            f"on Xyce: {param!r} is outside Silk's verified Xyce N()/ID() capability "
+            f"({sorted(XYCE_OP_CAPABILITY)}). A bad .print symbol aborts the whole Xyce "
             f"run, so this is refused before the run."
         )
 
@@ -1241,14 +1243,11 @@ def resolve_probe_device_lines(dut_module, probe_requests, simulator: str, *,
     seen = set()
     for designer_name, param in probe_requests:
         address = resolve_device_probe_address(
-            dut_module, designer_name, param, ammeter_wrapped=ammeter_wrapped)
+            dut_module, designer_name, param, ammeter_wrapped=ammeter_wrapped,
+            simulator=simulator)
         if simulator == 'xyce':
             require_xyce_probe_capability(address, param)
-            line = xyce_device_op_term(address.instance_path, address.leaf,
-                                       address.internal, param)
-        else:
-            line = ngspice_device_op_line(address.instance_path, address.leaf,
-                                          address.internal, param)
+        line = address.vector_name(simulator, param)
         if line not in seen:
             seen.add(line)
             lines.append(line)
@@ -1285,8 +1284,15 @@ def capture_op_device_records(bench_module, backend, raw, pdk=None) -> List[dict
         emitted_path = f'{container_path}.{leaf}' if container_path else leaf
         designer_name = f'{designer_path}.{name}' if designer_path else name
         device_polarity = _device_polarity(device)
-        values = backend.device_op_vectors(raw, container_path, leaf,
-                                           polarity=device_polarity)
+        aliases = _device_op_aliases(device)
+        op_options = {'aliases': aliases} if aliases else {}
+        declaration = _device_op_internal_declaration(device)
+        if isinstance(declaration, dict):
+            op_options['internal'] = declaration.get(backend.name)
+        values = {}
+        if not isinstance(declaration, dict) or op_options['internal']:
+            values = backend.device_op_vectors(raw, container_path, leaf,
+                                               polarity=device_polarity, **op_options)
         if not values:
             values = dict(nan_values)
 
@@ -1845,9 +1851,11 @@ class _ResultsMethods(_Base):
         ammeter_wrapped = (
             bool(getattr(self, 'save_device_currents', False))
             and _resolve_terminal_current_method(self) == 'ammeter_wrapper')
+        simulator = getattr(self.backend, 'name', 'ngspice')
         address = resolve_device_probe_address(
-            dut_module, designer_name, param, ammeter_wrapped=ammeter_wrapped)
-        if getattr(self.backend, 'name', None) == 'xyce':
+            dut_module, designer_name, param, ammeter_wrapped=ammeter_wrapped,
+            simulator=simulator)
+        if simulator == 'xyce':
             require_xyce_probe_capability(address, param)
         pending = getattr(self, '_pending_device_probes', None) or ()
         if (designer_name, param) not in pending:
@@ -1861,7 +1869,7 @@ class _ResultsMethods(_Base):
                 f"':{param}') again before the next run() and re-run this "
                 f"bench so its results include it."
             )
-        # ngspice preflight (TASK-330.8, reviewer ruling 2026-09-28, fix B):
+        # ngspice preflight for undeclared probe parameters (TASK-330.8):
         # a param the preflight already found unavailable was never saved
         # in this run at all -- raised here directly, never a rawfile read.
         preflight_unavailable = getattr(raw, '_preflight_unavailable_params', None)

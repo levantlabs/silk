@@ -23,13 +23,10 @@ from a 5-transistor OTA plus its bias mirror — carries the whole loop:
      process-equivalent session (never simulated); the rebuild resolves to the
      same sealed version and one exact context is restored onto it, with
      profile, current-set and origin provenance in hand.
-  7. **Layout feedback.** The restored currents size the routing (EM width
-     per net on met1) through silk's layout *estimator* — a placement/routing
-     model, not extracted GDS — the estimated parasitics are injected back
-     into the design, a post-layout AC test runs against them, and the
-     before/after reports are diffed so the bandwidth cost of routing is
-     visible. (Real-GDS extraction is the post-0.2.0 arc; "post-layout"
-     below means post-*estimated*-layout throughout.)
+  7. **Layout feedback.** Estimate minimum-width routing using PDK data,
+     inject capacitance to VSS and run a second AC test. Post-layout refers
+     to the simulation with estimated routing capacitance. Compare the
+     reports and keep restored peak currents as separate evidence.
   8. **Fail loud.** A rebuilt design with a changed knob, and the post-layout
      design itself, both ask for the pre-layout evidence and are refused with
      the documented typed error — nothing is guessed, nothing is half-applied.
@@ -86,7 +83,8 @@ class Technology:
     its typical corner (sky130 says ``tt``, GF180MCU says ``typical``);
     ``width_grid_um`` is the manufacturing grid device widths snap to. Units
     are deliberately absent: the author writes microns on every silk PDK
-    (manifest ``user_units: u``) and the PDK converts.
+    (manifest ``user_units: u``) and the PDK converts. ``routing_available``
+    controls whether the post-layout AC test is declared.
     """
     pdk: str
     label: str            # the Module's ``pdk_name`` tag
@@ -94,6 +92,7 @@ class Technology:
     pmos: str
     corner: str
     width_grid_um: float
+    routing_available: bool = True
 
 
 def get_pdk(tech=None):
@@ -138,11 +137,6 @@ WIDTH_GRID_UM = 0.005      # sky130 manufacturing grid for w/l
 SKY130 = Technology(pdk='sky130', label='PDK_skywater130', nmos='nmos1p8',
                     pmos='pmos1p8', corner='tt', width_grid_um=WIDTH_GRID_UM)
 
-#: met1 constants for EM/routing sizing (same convention as
-#: ``net_current_persistence_example.py``; cap density is the fringe-inclusive
-#: near-min-width value argued in ``tests/layout/test_parasitics_effect.py``).
-MET1 = RoutingModel(sheet_resistance=0.125, cap_per_um2=1.0,
-                    j_max=0.78e-3, min_width=0.14, max_width=10.0)
 
 #: Test names (unique on the module) and the metric/spec names they declare.
 T_STEP_LIGHT = 'step_light_load'
@@ -222,10 +216,10 @@ def build_sampling_buffer(knobs, *, tech=SKY130, intent=INTENT, db_path=None,
 
     Returns ``(module, tests)``. The module carries typed ports with roles,
     six transistors of ``tech`` sized from ``knobs`` (see ``size_from_intent``),
-    and four uniquely named tests — each declaring its metrics and specs —
+    and three or four uniquely named tests — each declaring its metrics and specs —
     that are **declared but not yet wired**. Tests retain the live DUT;
     declare the full spec set before sealing its database identity.
-    ``wire_pre_layout_tests`` wires three tests; the fourth
+    ``wire_pre_layout_tests`` wires three tests; the optional fourth
     (``ac_post_layout``) is wired after parasitics are injected.
     Pass a list as ``specs`` to retain the declared Spec handles.
     """
@@ -299,11 +293,12 @@ def build_sampling_buffer(knobs, *, tech=SKY130, intent=INTENT, db_path=None,
                'bw_hz', '>=', intent['bw_hz_min'], key='bw_pre_layout'))
     tests[T_AC_PRE] = t
 
-    t = mod.create_test(T_AC_POST, parameters={'cload_f': intent['light_load_f']})
-    t.add_metric('bw_post_layout_hz', bandwidth_3dB, sig=t.probe('vout'))
-    specs.append(t.add_spec(f"open-loop BW >= {intent['bw_hz_min'] / 1e6:.0f} MHz (post-layout)",
-               'bw_post_layout_hz', '>=', intent['bw_hz_min'], key='bw_post_layout'))
-    tests[T_AC_POST] = t
+    if tech.routing_available:
+        t = mod.create_test(T_AC_POST, parameters={'cload_f': intent['light_load_f']})
+        t.add_metric('bw_post_layout_hz', bandwidth_3dB, sig=t.probe('vout'))
+        specs.append(t.add_spec(f"open-loop BW >= {intent['bw_hz_min'] / 1e6:.0f} MHz (post-layout)",
+                   'bw_post_layout_hz', '>=', intent['bw_hz_min'], key='bw_post_layout'))
+        tests[T_AC_POST] = t
     return mod, tests
 
 
@@ -513,7 +508,7 @@ def rebuild_and_restore(knobs, db_path, version_id, contexts, work_dir,
           'no simulation has run in this session')
     assert fresh.net_dict['tail'].peak_current is None
 
-    # EM sizing wants the highest-current context. Session 2 read every
+    # Restore the highest-current context. Session 2 read every
     # profile's selected current set back from the file; the context whose
     # tail pin peaked highest is the one exact context restored here (on
     # sky130 that is the nominal-supply light-load run, which draws more tail
@@ -546,26 +541,23 @@ def rebuild_and_restore(knobs, db_path, version_id, contexts, work_dir,
 
 def layout_feedback(fresh, tests, knobs, version_id, report_pre, bw_pre,
                     out_dir, *, tech=SKY130, intent=INTENT):
-    """Step 7: size routing from restored currents, inject, re-measure, diff."""
-    est = estimate_layout(fresh, MET1)
-    print(f'{"net":<6} {"restored peak":>14} {"width":>8} {"R":>8} {"C":>8}  sized by')
-    em = {}
+    """Step 7: estimate minimum-width routing, inject capacitance and compare."""
+    model = RoutingModel.from_pdk(fresh.pdk_details)
+    est = estimate_layout(fresh, model, return_net='VSS')
+    print(f'Routing uses PDK minimum widths. Capacitance reference: {est.return_net}.')
+    print(f'{"net":<6} {"restored peak":>14} {"L (µm)":>8} {"W (µm)":>8} '
+          f'{"R (Ω)":>8} {"area (fF)":>10} {"fringe (fF)":>12} {"C (fF)":>9}')
+    routing = {}
     for name, nl in sorted(est.nets.items()):
-        net = fresh.net_dict[name]
-        by = 'restored current' if net.peak_current is not None else 'min width'
-        if net.peak_current is not None and nl.width > MET1.min_width:
-            by += ' (EM: above min width)'
-        em[name] = dict(width_um=nl.width, r_ohm=nl.r, c_ff=nl.c,
-                        peak_a=net.peak_current)
-        print(f'{name:<6} {_ua(net.peak_current):>14} {nl.width:7.3f}µ '
-              f'{nl.r:7.2f}Ω {nl.c:7.2f}f  {by}')
-    print('(port nets carry no net-level current by design — a port\'s boundary '
-          'current is not one of its pins — so they route at min width)')
+        peak = fresh.net_dict[name].peak_current
+        routing[name] = dict(width_um=nl.width, r_ohm=nl.r, c_ff=nl.c, peak_a=peak)
+        print(f'{name:<6} {_ua(peak):>14} {nl.length:8.3f} {nl.width:8.3f} '
+              f'{nl.r:8.2f} {nl.c_area:10.3f} {nl.c_fringe:12.3f} {nl.c:9.3f}')
 
-    inject_parasitics(fresh, est, mode='rc')
+    inject_parasitics(fresh, est, mode='c_only')
     n_par = sum(1 for k in fresh.passives_dict if k.startswith('__par_'))
     post_version_id = fresh.create_circuit_version(
-        'post-layout: met1 routing parasitics injected',
+        f'post-layout: {model.layer} shunt capacitance injected',
         parent_version_id=version_id)
     assert post_version_id != version_id
     print(f'\ninjected {n_par} parasitic element(s); sealed post-layout version '
@@ -601,7 +593,7 @@ def layout_feedback(fresh, tests, knobs, version_id, report_pre, bw_pre,
     print(diff)
     print(f"report -> {os.path.join(out_dir, 'report_post_layout.html')}")
     print(f"diff   -> {os.path.join(out_dir, 'pre_vs_post_layout.md')}")
-    return est, em, post_version_id, bw_post, report_post
+    return est, routing, post_version_id, bw_post, report_post
 
 
 def plot_pre_vs_post(tests, fresh_tests, png_path):
@@ -626,7 +618,7 @@ def plot_pre_vs_post(tests, fresh_tests, png_path):
     fig, ax = plt.subplots(figsize=(8, 4.5))
     pre.plot(ax=ax, color='steelblue', lw=1.6, label='pre-layout')
     post.plot(ax=ax, color='crimson', lw=1.4, ls='--',
-              label='post-layout (met1 RC injected)')
+              label='post-layout (routing capacitance injected)')
     ax.set_title('Sampling buffer — open-loop |VOUT|, before and after routing '
                  'parasitics')
     ax.grid(True, which='both', alpha=0.3)
@@ -665,6 +657,9 @@ def demonstrate_mismatch(fresh, knobs, db_path, contexts, work_dir, *,
     assert edited.net_dict['tail'].peak_current is None, 'nothing was applied'
     assert all(not s.measurements for s in edited_specs), 'nothing was applied'
     edited.close()
+
+    if not tech.routing_available:
+        return outcomes
 
     # (b) The post-layout design cannot silently reuse pre-layout evidence.
     before = (fresh.net_dict['tail'].peak_current,
@@ -729,8 +724,8 @@ def main(out_dir=None, *, tech=SKY130, intent=INTENT):
         knobs, db_path, version_id, contexts, os.path.join(work_dir, 'rebuild'),
         provenance, tech=tech, intent=intent, specs=fresh_specs)
 
-    _h('7. Layout feedback: restored currents -> EM widths -> parasitics -> re-measure')
-    est, em, post_version_id, bw_post, report_post = layout_feedback(
+    _h('7. Layout feedback: PDK routing -> shunt capacitance -> re-measure')
+    est, routing, post_version_id, bw_post, report_post = layout_feedback(
         fresh, fresh_tests, knobs, version_id, report_pre, bw_pre, out_dir,
         tech=tech, intent=intent)
 
@@ -763,7 +758,7 @@ def main(out_dir=None, *, tech=SKY130, intent=INTENT):
         knobs=knobs, version_id=version_id, post_version_id=post_version_id,
         contexts=contexts, metrics=metrics, provenance=provenance,
         restored=restored, restored_context=restored_context,
-        layout=est, em=em, bw_pre_hz=bw_pre, bw_post_hz=bw_post,
+        layout=est, routing=routing, bw_pre_hz=bw_pre, bw_post_hz=bw_post,
         mismatch=mismatch, netlist_path=netlist_path, out_dir=out_dir,
         report_post=report_post,
     )

@@ -29,6 +29,7 @@ from silk._json_codec import encode_json
 from silk.exceptions import CircuitError
 from silk.utils import require_python_identifier
 from silk.sources import waveforms as _waveforms
+from silk.sources._timing import _waveform_support
 import silk.sources as _sources
 
 _META_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -212,7 +213,7 @@ def source_schema(class_name: str, meta: dict | None = None) -> dict:
         ``'A'``), ``pins`` (``[{'name': ...}]`` in terminal order),
         ``parameters`` (the scalar parameters, each ``{name, unit, default,
         required}`` and, when declared, ``kind`` or ``choices``),
-        ``waveforms`` (``{kind: {class, parameters, kwarg, code_template}}``
+        ``waveforms`` (``{kind: {class, parameters, kwarg, code_template, simulator_support}}``
         for each waveform the source accepts; empty for sources with no
         waveform arguments), ``waveform_exclusive`` (always ``True``: at most
         one waveform may be set) and ``code_template``. Sources that declare
@@ -272,6 +273,7 @@ def source_schema(class_name: str, meta: dict | None = None) -> dict:
             'parameters': wf_params,
             'kwarg': kwarg if kwarg in sig.parameters else 'waveform',
             'code_template': f"sources.{wf_class_name}({wf_arg_str})",
+            'simulator_support': _waveform_support(cls, wf_cls),
         }
 
     pins = [{'name': p} for p in src_meta.get('pins', [])]

@@ -166,7 +166,7 @@ class TestConsoleWording:
         """The console text (the re-emitted MetricWarning's ``str()``, which
         is what Python's default ``showwarning`` prints) names the output,
         and there is no separate 'Warning: error extracting metric' print
-        alongside it (ruling B: no separate print, nothing shows twice)."""
+        alongside it, so the failure appears only once."""
         tb = _bench(pdk, tmp_path, 'console', function_form=False)
         with _stub(tb):
             with warnings.catch_warnings(record=True) as caught:

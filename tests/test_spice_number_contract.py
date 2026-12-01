@@ -441,3 +441,40 @@ def test_low_precision_numpy_extremes(value, expected):
 ])
 def test_double_precision_inputs_keep_existing_format(dtype, value, expected):
     assert _fmt(dtype(value)) == expected
+
+
+def test_actual_values_scalar_conversion_is_opt_in():
+    from silk.circuit.variable import Variable
+    from silk.utils._utils import _actual_values
+
+    key = np.int32(7)
+    width = Variable('width', np.float32(.42))
+    expression = width + np.float32(.5)
+    array = np.array([.42], dtype=np.float32)
+    complex_value = np.complex64(1j)
+    duration = np.timedelta64(3, 'ms')
+    unsigned = np.uint64(2**64 - 1)
+    cycle = []
+    cycle.append(cycle)
+    unchanged = ('4u', array, complex_value, duration)
+    if np.dtype(np.longdouble).itemsize > 8:
+        unchanged += (np.longdouble('.42'),)
+    obj = {key: [width, (expression, unsigned, np.bool_(True), np.float16(.3), np.float64(.1))],
+           'unchanged': unchanged, 'cycle': cycle}
+
+    default = _actual_values(obj)
+    assert default[key][0] is width.value
+    assert type(default[key][1][0]) is type(expression.value)
+    assert default[key][1][1] is unsigned
+    assert type(default[key][1][2]) is np.bool_
+
+    result = _actual_values(obj, python_scalars=True)
+    assert next(iter(result)) is key
+    assert list(result) == [key, 'unchanged', 'cycle']
+    assert isinstance(result[key], list)
+    assert result[key][0] == .42
+    assert result[key][1] == (.91999996, 2**64 - 1, True, .3, .1)
+    assert tuple(map(type, result[key][1])) == (float, int, bool, float, float)
+    assert all(a is b for a, b in zip(result['unchanged'], obj['unchanged']))
+    assert result['cycle'][0] is cycle
+    assert default['cycle'][0] is cycle

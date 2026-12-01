@@ -381,41 +381,36 @@ class PySpiceNetlister:
 
         header = '*** Including PDK library\n'
 
-        # A corner may declare its own list of (file, section) pairs. PDKs that
-        # split device families across separate corner files need this: IHP
-        # SG13G2 keeps MOS, resistors, caps, diodes and HBTs in six different
-        # .lib files, each with its own section names (mos_tt, res_typ,
-        # cap_typ, ...), so ONE corner is six `.lib` lines. The section name is
-        # not derivable from the corner name — hence explicit pairs.
-        #
-        # Without `includes`, the historical behaviour: one line, with the
-        # corner name used directly as the section of the single lib_path file.
-        # That is what sky130 and GF180MCU use.
-        meta = (getattr(self.pdk_details, 'corners', {}) or {}).get(corner) or {}
-        includes = self._corner_includes(meta)
-        if sample is not None:
-            if sample.wrapper_path:
-                header += (f'.lib "{path(sample.wrapper_path, "Monte Carlo wrapper")}" '
-                           f'{type(sample).WRAPPER_SECTION}\n')
+        _, cards = self._primary_pdk_route(corner, sample)
+        for file, sec, what in cards:
+            if what == 'Monte Carlo wrapper':
+                header += f'.lib "{path(file, what)}" {sec}\n'
+            elif what == 'library':
+                header += f'.lib "{path(file, what)}" {section(sec)}\n'
             else:
-                header += ('.lib "' + path(self._pdk_library_location(), 'library')
-                           + '" ' + section(sample.section) + '\n')
-        elif includes:
-            for inc in includes:
-                sec = inc.get('section')
-                header += ('.lib "' + path(inc['file'], 'library') + '" '
-                           + section(sec) + '\n'
-                           if sec else
-                           '.include "' + path(inc['file'], 'include') + '"\n')
-        else:
-            header += ('.lib "' + path(self._pdk_library_location(), 'library')
-                       + '" ' + corner + '\n')
+                header += f'.include "{path(file, what)}"\n'
         seen = set()
         for inc in self._pdk_extra_includes():
             if inc not in seen:
                 seen.add(inc)
                 header += f'.include "{path(inc, "extra include")}"\n'
         return header
+
+    def _primary_pdk_route(self, corner, sample):
+        """Select the primary model cards, in their deck order."""
+        if sample is not None:
+            if sample.wrapper_path:
+                return 'wrapper', [(sample.wrapper_path, type(sample).WRAPPER_SECTION,
+                                    'Monte Carlo wrapper')]
+            return 'library', [(self._pdk_library_location(), sample.section, 'library')]
+        meta = (getattr(self.pdk_details, 'corners', {}) or {}).get(corner) or {}
+        includes = self._corner_includes(meta)
+        if includes:
+            return 'corner', [
+                (inc['file'], inc.get('section'), 'library' if inc.get('section') else 'include')
+                for inc in includes
+            ]
+        return 'library', [(self._pdk_library_location(), corner, 'library')]
 
     # The three hooks below read the ngspice-oriented manifest fields
     # (`includes`, `library_location`, `extra_includes`). XyceNetlister
@@ -1176,7 +1171,8 @@ class PySpiceNetlister:
                     for v in probe_save_lines)
             from silk.simulation._device_requests import snapshot_requests
             self._device_param_requests = snapshot_requests(
-                elem_dict or {}, (), probe_save_lines, sim_analysis_dict)
+                elem_dict or {}, (), probe_save_lines, sim_analysis_dict,
+                probe_requests=device_probe_requests or ())
             return line + '\n.end\n'
 
         _has_noise = any(isinstance(v, Noise) for v in sim_analysis_dict.values())
@@ -1195,7 +1191,7 @@ class PySpiceNetlister:
             from silk.circuit.modules_results import device_op_save_lines
             op_save_lines = device_op_save_lines(elem_dict or {})
             if not op_save_lines:
-                # Ruling (5), TASK-330.3 gate finding: no device in this
+                # TASK-330.3: no device in this
                 # design has a PDK-declared op-param set (or there is no MOS
                 # device at all) -- warn once, naming the PDK, and let the
                 # main analysis run exactly as it would with the switch off.
@@ -1213,7 +1209,8 @@ class PySpiceNetlister:
                 )
         from silk.simulation._device_requests import snapshot_requests
         self._device_param_requests = snapshot_requests(
-            elem_dict or {}, op_save_lines, device_probe_lines, sim_analysis_dict)
+            elem_dict or {}, op_save_lines, device_probe_lines, sim_analysis_dict,
+            probe_requests=device_probe_requests or ())
         draw_lines = None
         if record_draws:
             from silk.circuit.monte_carlo import draw_devices, showmod_requests
@@ -1340,14 +1337,16 @@ class PySpiceNetlister:
             model = address.model or _device_model_name(address.device)
             result = self._ngspice_param_preflight(corner, model, param,
                                                     address.polarity,
-                                                    address.internal)
+                                                    address.internal,
+                                                    physical_param=address.physical_param(param))
             if result.available:
                 available.append((designer_name, param))
             else:
                 self._preflight_unavailable_params[(designer_name, param)] = result
         return available
 
-    def _ngspice_param_preflight(self, corner, model, param, polarity, internal):
+    def _ngspice_param_preflight(self, corner, model, param, polarity, internal, *,
+                                physical_param=None):
         """Run (or reuse a cached) minimal single-device ngspice check for
         whether *param* is available on THIS binary/PDK/model: decided by what the binary actually does,
         never by a hardcoded version table. One instance of *model* at a
@@ -1359,41 +1358,34 @@ class PySpiceNetlister:
         this way, unlike the main run's save list, which can silently
         return a populated zero for it depending on what else is saved).
 
-        Cached in-process by (resolved binary path, this binary's own
-        version string, model, param) — one tiny extra ngspice launch per
-        distinct combination per session, never per probe, never per run,
-        and never persisted to disk.
+        Cached in-process by binary path, model, canonical parameter,
+        internal path and physical parameter.
         """
         from silk.simulation.runner import ngspice_executable
         binary = ngspice_executable()
         cache = PySpiceNetlister._PREFLIGHT_CACHE
-        # Version-less first lookup key: most processes only ever resolve
-        # one version per binary path, and re-running the preflight to
-        # LEARN the version before it can even be used as a cache key
-        # would defeat the cache. Keyed on (binary, model, param) first;
-        # the result itself carries the version this binary reported.
-        pre_key = (binary, model, param)
+        # The result carries the reported binary version. Both names and the
+        # internal path distinguish catalogs that share the same SPICE model name.
+        pre_key = (binary, model, param, internal, physical_param or param)
         if pre_key in cache:
             return cache[pre_key]
         result = self._ngspice_param_preflight_uncached(binary, corner, model,
                                                          param, polarity,
-                                                         internal)
+                                                         internal,
+                                                         physical_param=physical_param)
         cache[pre_key] = result
         return result
 
     #: Process-lifetime cache —
-    #: no on-disk persistence. Shared across every netlister instance
-    #: (class attribute, not per-instance): the answer depends only on
-    #: the resolved binary and the model/param, never on which bench
-    #: asked.
+    #: no on-disk persistence. Shared across ngspice netlister instances.
     _PREFLIGHT_CACHE = {}
 
     def _ngspice_param_preflight_uncached(self, binary, corner, model, param,
-                                          polarity, internal):
+                                          polarity, internal, *, physical_param=None):
         import shutil
         import subprocess
         import tempfile
-        from silk.circuit.modules_results import PreflightResult
+        from silk.circuit.modules_results import PreflightResult, ngspice_device_op_line
         from silk.simulation.conditions import read_ngspice_version
         from silk.simulation.executor import linux_preexec_fn
         bias = -1.0 if polarity == 'p' else 1.0
@@ -1401,18 +1393,21 @@ class PySpiceNetlister:
         # before any folder or file exists and before ngspice runs (TASK-593).
         from silk.utils.deck_text import card_text
         model = card_text(model, who='preflight device model')
-        param = card_text(param, who='preflight device parameter')
+        param = card_text(param, who='preflight canonical parameter')
+        physical_param = card_text(physical_param or param, who='preflight device parameter')
         internal = card_text(internal, who='preflight internal device address')
+        address = ngspice_device_op_line('', 'xm1', internal, physical_param)
         deck = ('*** TASK-330.8 preflight: is @...[%s] available for %s '
                'on this ngspice binary?\n' % (param, model))
         deck += self.generate_pdk_include(corner)
-        deck += self._osdi_lines()
         deck += '\n'
         deck += f'XM1 d g 0 0 {model} m=1 w=1 l=0.15\n'
         deck += f'Vd d 0 DC {bias}\n'
         deck += f'Vg g 0 DC {bias}\n'
-        deck += '\n.control\nop\n'
-        deck += f'print @m.xm1.{internal}[{param}]\n'
+        deck += '\n.control\n'
+        deck += self._osdi_lines()
+        deck += 'op\n'
+        deck += f'print {address}\n'
         deck += 'quit 0\n.endc\n.end\n'
         tmpdir = tempfile.mkdtemp(prefix='silk_preflight_')
         deck_path = os.path.join(tmpdir, 'preflight.cir')
@@ -1436,12 +1431,11 @@ class PySpiceNetlister:
         except OSError:
             log_text = ''
         version = read_ngspice_version(log_path)
-        vector_tail = f'[{param}]'
+        address_key = address.casefold()
         available = False
         for line in log_text.splitlines():
-            stripped = line.strip()
-            if (stripped.startswith(f'@m.xm1.{internal}{vector_tail}')
-                    and '=' in stripped):
+            vector, equals, _ = line.partition('=')
+            if equals and vector.strip().casefold() == address_key:
                 available = True
                 break
         if proc.returncode != 0 and not available:

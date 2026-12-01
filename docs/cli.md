@@ -58,7 +58,7 @@ Each row has a status:
 - `[skip]`: an optional component or policy is not selected or available.
 
 Only sky130 is release-validated for transistor simulation;
-GF180MCU and SG13G2 are preview integrations. A PDK's `[ ok ]` reports
+GF180MCU, SG13G2 and ASAP7 are preview integrations. A PDK's `[ ok ]` reports
 installation completeness, not release support.
 
 Exit `0` means all required checks passed; exit `1` means at least one failed.

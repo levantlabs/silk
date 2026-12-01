@@ -65,7 +65,7 @@ def test_structure_hash_identical_for_add_and_add_passive(pdk, tmp_dir):
 # ---------------------------------------------------------------------------
 # spice_netlister — the emitted element LINE (to_spice()) must be byte
 # identical regardless of dict; deck line ORDER and comment banners are
-# allowed to differ (recorded, not fixed -- see task notes) because add()
+# may differ because add()
 # emits the element in the device section (with a per-instance banner) while
 # add_passive() emits it in the passives section (single section banner).
 # ---------------------------------------------------------------------------
@@ -167,20 +167,27 @@ def test_inject_parasitics_identical_regardless_of_original_family(pdk, tmp_dir)
     from silk.layout.parasitics import inject_parasitics
     from silk.layout.estimator import LayoutEstimate, NetLayout
 
+    from tests.layout.test_parasitics import _routing_model, _with_test_identity
+
     m_add = _build(pdk, tmp_dir, 'add')
     m_ap = _build(pdk, tmp_dir, 'add_passive')
 
     est = LayoutEstimate(
-        computation_mode='statistical', routing_model_id='meas',
+        computation_mode='statistical', routing_model_id='synthetic',
         timestamp=time.time(),
         nets={
-            'a': NetLayout(length=1.0, width=1.0, r=10.0, c=1.0, equivalence_class=None),
-            'b': NetLayout(length=1.0, width=1.0, r=20.0, c=2.0, equivalence_class=None),
+            'a': NetLayout(length=1.0, width=1.0, r=10.0, c=1.0,
+                           equivalence_class=None, c_area=1.0, c_fringe=0),
+            'b': NetLayout(length=1.0, width=1.0, r=20.0, c=2.0,
+                           equivalence_class=None, c_area=2.0, c_fringe=0),
         },
         devices={}, bounding_box=(1.0, 1.0), equivalence_classes={}, warnings=(),
+        return_net='0', capacitance_basis='area_plus_fringe',
     )
-    inject_parasitics(m_add, est, mode='rc')
-    inject_parasitics(m_ap, est, mode='rc')
+    model = _routing_model()
+    for module in (m_add, m_ap):
+        inject_parasitics(module, _with_test_identity(module, est, model),
+                          mode='c_only', routing_model=model)
 
     def par_entries(mod):
         return {k: (type(v).__name__, v.value)

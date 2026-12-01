@@ -1,4 +1,4 @@
-*** TASK-330.5 gf180mcu-on-Xyce probe (ruling C). Real Xyce 7.10 run testing
+*** TASK-330.5 GF180MCU operating-point probe. Real Xyce 7.10 run testing
 *** whether N(<path>:PARAM)/ID(<path>) resolve for gf180mcu's nfet_03v3
 *** model using op_internal_name 'm0' as the leaf (per TASK-330.3's ngspice
 *** finding: the internal instance is literally 'm0', not 'm'+model_name).

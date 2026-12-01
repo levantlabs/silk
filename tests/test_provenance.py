@@ -23,6 +23,7 @@ import pytest
 from silk.simulation import provenance
 from silk.simulation.provenance import FIELDS, RunProvenance, SCHEME
 from tests._env import needs_ngspice, needs_pdk
+from tests.test_monte_carlo import events, fake_sim, sky130_tb  # pytest fixtures
 
 
 def _record(**overrides):
@@ -67,7 +68,7 @@ def test_to_dict_is_json_plain_and_round_trips_through_json():
                                      'steps': (1, 2)}, seed=np.int64(7))
     d = rec.to_dict()
     assert list(d) == list(FIELDS)
-    assert d['scheme'] == SCHEME == 'silk.provenance/v3'
+    assert d['scheme'] == SCHEME == 'silk.provenance/v4'
     _assert_json_plain(d)
     back = RunProvenance.from_dict(json.loads(json.dumps(d)))
     assert back.to_dict() == d
@@ -513,6 +514,10 @@ def test_run_is_silk_launch_and_handed_in_rawfile_claims_no_binary(tmp_path, mon
     tb.set_simulator_options(reltol=1e-4)
     tb.add_metric('vout_max', lambda ckt: float(np.max(ckt.load_signal('vout').y)))
 
+    from silk.layout import RoutingModel, estimate_layout, inject_parasitics
+
+    estimate = estimate_layout(inv, RoutingModel.from_pdk(pdk, 'met1'), return_net='vss')
+    inject_parasitics(inv, estimate)
     launched = tb.run('tt').provenance
     deck_bytes = Path(tb.netlist._run_files.netlist_path).read_bytes()
     prepared_sha = hashlib.sha256(deck_bytes).hexdigest()
@@ -522,6 +527,12 @@ def test_run_is_silk_launch_and_handed_in_rawfile_claims_no_binary(tmp_path, mon
     assert launched.simulator_binary and launched.simulator_binary_source in (
         'PATH', 'SILK_NGSPICE_BIN')
     assert launched.deck_sha256 == prepared_sha
+    assert launched.parasitics == [{
+        'owner_path': '$/dut', 'estimate_sha256': estimate.digest(),
+        'routing_model_id': estimate.routing_model_id, 'routing_files': estimate.routing_files,
+        'mode': 'c_only', 'element_counts': {'C': len(estimate.nets) - 1, 'R': 0},
+        'historical_replay': False,
+    }]
     assert launched.corner == 'tt' and launched.simulator_options == {'reltol': 1e-4}
     (lib,) = launched.pdk_libraries
     assert lib['section'] == 'tt' and lib['file'].endswith('sky130.lib.spice')
@@ -539,3 +550,95 @@ def test_run_is_silk_launch_and_handed_in_rawfile_claims_no_binary(tmp_path, mon
     assert external.simulator_binary_source is None
     assert external.simulator_version is None
     assert external.deck_sha256 == prepared_sha
+    assert external.parasitics is None
+
+
+def _application_stamp(digest='a', *, historical_replay=False):
+    return {
+        'estimate_sha256': digest * 64,
+        'routing_model_id': 'b' * 64,
+        'routing_files': None if historical_replay else [{
+            'routing_model_id': 'b' * 64, 'file_sha256': 'c' * 64,
+            'layer': 'met1', 'reference_layer': None,
+        }],
+        'mode': 'c_only',
+        'element_counts': {'C': 1, 'R': 0},
+        'historical_replay': historical_replay,
+    }
+
+
+def _attach_application_stamp(module, stamp, *, net='out'):
+    from silk.elements import elements
+    module.add_passive(elements.capacitor('injected', p=net, n='0', value=1e-15))
+    module._parasitic_ownership = ({'injected': module.passives_dict['injected']}, {})
+    module._parasitics_stamp = stamp
+
+
+def test_prepared_parasitics_inventory_is_detached_and_keeps_placed_paths(tmp_path):
+    from silk import Module
+    from silk.simulation.conditions import OperatingConditions
+
+    root = Module(None, str(tmp_path), 'root.cir', None)
+    child = Module(None, str(tmp_path), 'child.cir', None, module_name='child')
+    child.define_module_nets(['out'])
+    _attach_application_stamp(root, _application_stamp())
+    _attach_application_stamp(child, _application_stamp('d', historical_replay=True))
+    root.add_module(child, 'z', out='out')
+    root.add_module(child, 'a', out='out')
+    with pytest.warns(DeprecationWarning, match='add_submodule'):
+        root.add_submodule('unused', child)
+    prepared = provenance.prepared_deck_record(root, 'producing deck')
+    root._launch_record = {'prepared': prepared}
+    root._prepared_deck_record = {'parasitics': []}
+    root._parasitics_stamp['element_counts']['C'] = 5
+    conditions = OperatingConditions('silk', 'ngspice', None)
+    expected = [
+        dict(_application_stamp(), owner_path='$'),
+        dict(_application_stamp('d', historical_replay=True), owner_path='$/a'),
+        dict(_application_stamp('d', historical_replay=True), owner_path='$/z'),
+    ]
+    result = provenance.from_module(root, conditions)
+    assert result.parasitics == expected
+    assert provenance.from_module(root).parasitics is None
+    assert provenance.build(run_origin='silk-launch', launch={}, prepared=prepared,
+                            pdk_name=None, conditions=conditions).parasitics is None
+    result.parasitics[0]['routing_files'].clear()
+    assert provenance.from_module(root, conditions).parasitics == expected
+
+
+def test_prepared_inventory_omits_disowned_injection(tmp_path):
+    from silk import Module
+    from silk.elements import elements
+
+    module = Module(None, str(tmp_path), 'root.cir', None)
+    _attach_application_stamp(module, _application_stamp())
+    module.passives_dict['injected'] = elements.capacitor(
+        'injected', p='out', n='0', value=3e-15)
+    assert provenance.prepared_deck_record(module, '')['parasitics'] == []
+
+
+def test_applied_parasitics_survive_the_corner_and_sample_worker_handoff(
+        sky130_tb, fake_sim, monkeypatch):
+    from copy import deepcopy
+
+    from silk.circuit.module_test import ModuleTestbench
+    from silk.layout import RoutingModel, estimate_layout, inject_parasitics
+
+    dut = sky130_tb.module
+    estimate = estimate_layout(dut, RoutingModel.from_pdk(dut.pdk_details), return_net='s')
+    inject_parasitics(dut, estimate)
+    simulate = ModuleTestbench._simulate_run
+
+    def simulated_launch(spec):
+        result = simulate(spec)
+        prepared = deepcopy(result.netlist._prepared_deck_record)
+        result.netlist._launch_record = {'prepared': prepared}
+        return result
+
+    monkeypatch.setattr(ModuleTestbench, '_simulate_run', staticmethod(simulated_launch))
+    corners = sky130_tb.run_corners(['tt', 'ff'], n_workers=2)
+    samples = sky130_tb.set_monte_carlo(2, seed=19).run(n_workers=2)
+    expected = dict(deepcopy(dut._parasitics_stamp), owner_path='$/dut')
+    assert len(corners.reports) == len(samples.reports) == 2
+    for report in (*corners.reports.values(), *samples.reports.values()):
+        assert report.provenance.parasitics == [expected]

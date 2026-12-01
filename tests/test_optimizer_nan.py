@@ -7,6 +7,7 @@ import pytest
 
 from silk.circuit.variable import Variable
 from silk.circuit.spec_report import SpecReport
+from silk.exceptions import SimulationConfigurationError
 from silk.metrics.ac import q_from_peak
 from silk.optimize.optimizer import Optimizer
 from silk.optimize.parameter_space import VariableSpace
@@ -120,9 +121,11 @@ def test_all_nan_candidates_have_no_best(
     assert summary == {
         'total_evaluations': 2, 'by_status': {'success': 2},
         'feasible_count': 0 if constrained else 2, 'best': None,
-        'objectives': ([{'name': 'q', 'goal': 'maximize', 'value_source': 'metric'}]
+        'objectives': ([{'name': 'q', 'goal': 'maximize', 'value_source': 'metric',
+                             'reduction': 'worst', 'weight': 1.0}]
                        + ([{'name': 'power', 'goal': 'minimize',
-                            'value_source': 'metric'}] if multi_objective else [])),
+                            'value_source': 'metric', 'reduction': 'worst',
+                                'weight': 1.0}] if multi_objective else [])),
         'constraints': ([{'name': 'q', 'value_source': 'metric',
                           'min': 1.0, 'max': 10.0,
                           'source': 'explicit constraint', 'overrides': []}]
@@ -387,3 +390,288 @@ def test_incomplete_recorded_variable_objective_has_no_best(
     assert record['metrics'] == {}
     assert record['status'] == 'success'
     assert record['feasible'] is True
+
+
+@pytest.mark.parametrize('mixed_first', [False, True])
+def test_mixed_infinity_score_keeps_first_scalar_record(make_optimizer, mixed_first):
+    finite = {'gain': 1, 'power': 1}
+    mixed = {'gain': float('inf'), 'power': float('inf')}
+    measurements = [mixed, finite] if mixed_first else [finite, mixed]
+    opt = make_optimizer(*measurements).add_objective('gain', maximize=True).add_objective('power')
+    records = opt.sweep(2, method='grid')
+    assert opt.best is records[0]
+    assert opt.pareto == records
+
+
+@pytest.fixture
+def collection_optimizer(tmp_path, monkeypatch):
+    from silk.circuit.spec_report import CornerResults
+    from tests.test_run_split import _replacement_bench
+
+    def make(metrics, failures=None, abort=None):
+        tb = _replacement_bench(tmp_path)
+        tb.set_corners(['tt', 'ss'])
+
+        def run_plan(planned, **kwargs):
+            if abort is not None:
+                raise abort
+            reports = {key: SpecReport('op', 'amp', {'gain': 10, **values}) for key, values in metrics.items()}
+            return CornerResults(reports, failed=failures)
+
+        monkeypatch.setattr(tb, '_run_plan', run_plan)
+        return Optimizer(tb, VariableSpace([Variable('x', value=1, bounds=(1, 2))]))
+
+    return make
+
+
+@pytest.mark.parametrize('reduction', ['worst', 'mean'])
+@pytest.mark.parametrize('invalid', [float('nan'), None, 'unavailable', float('inf'), {}])
+def test_collection_missing_and_nonfinite_objectives(collection_optimizer, reduction, invalid):
+    metric = invalid if isinstance(invalid, dict) else {'reading': invalid}
+    opt = collection_optimizer({'tt': {'reading': 3, 'diagnostic': float('nan')}, 'ss': metric})
+    opt.add_objective('reading', reduction=reduction)
+    record = opt.evaluate({})
+    assert record['verification']['complete']
+    assert record['feasible']
+    objective, = record['objectives']
+    if invalid == float('inf') and reduction == 'worst':
+        assert objective['value'] == float('inf')
+        assert objective['condition'] == 'ss'
+        assert opt.best is record
+    else:
+        assert objective['value'] is None
+        assert 'ss' in objective['reason']
+        assert opt.best is None
+        assert opt.pareto == []
+
+
+def test_collection_complex_objective_requires_projection(collection_optimizer):
+    opt = collection_optimizer({'tt': {'reading': 1j}, 'ss': {'reading': 2}}).add_objective('reading')
+    with pytest.raises(ValueError, match='result.real or abs'):
+        opt.evaluate({})
+
+
+@pytest.mark.parametrize('kind', ['partial', 'all', 'missing', 'extra', 'aborted', 'extractor'])
+def test_incomplete_collection_cannot_rank(collection_optimizer, kind):
+    from silk.exceptions import SimulationError, SimulationConfigurationError
+
+    metrics = {'tt': {'reading': 1}}
+    failures = None
+    abort = None
+    if kind == 'partial':
+        failures = {'ss': 'recorded failure'}
+    elif kind == 'all':
+        abort = SimulationError('all failed', failed={'tt': 'first error', 'ss': 'second error'})
+    elif kind == 'extra':
+        metrics.update(ss={'reading': 2}, ff={'reading': 3})
+    elif kind == 'aborted':
+        abort = SimulationConfigurationError('late configuration error')
+    elif kind == 'extractor':
+        metrics['ss'] = {'reading': 'Error: measurement failed'}
+    opt = collection_optimizer(metrics, failures, abort).add_objective('reading', reduction='mean')
+    record = opt.evaluate({})
+    assert not record['verification']['complete']
+    assert record['metrics'] is None
+    assert opt.best is None
+    assert opt.pareto == []
+    rows = record['conditions']
+    assert [row['key'] for row in rows[:2]] == ['tt', 'ss']
+    if kind == 'extra':
+        assert record['coverage']['unexpected_keys'] == ['ff']
+        assert rows[-1]['metrics'] == {'gain': 10, 'reading': 3}
+    else:
+        assert record['objectives'][0]['value'] is None
+    if kind in ('partial', 'all'):
+        assert record['status'] == 'simulation_failure'
+        assert record['coverage']['complete']
+        assert record['coverage']['executed'] == 2
+        assert rows[1]['error'] == (failures or abort.failed)['ss']
+    elif kind == 'missing':
+        assert record['status'] == 'success'
+        assert record['feasible'] is None
+        assert record['coverage']['missing'] == [{'key': 'ss', 'reason': 'no_result'}]
+    elif kind == 'aborted':
+        assert record['error_type'] == 'SimulationConfigurationError'
+        assert all(record['coverage'][key] is None for key in ('executed', 'failed', 'skipped'))
+        assert all(item['reason'] == 'run_aborted_without_collection'
+                   for item in record['coverage']['missing'])
+    elif kind == 'extractor':
+        assert record['status'] == 'metric_error'
+        assert rows[1]['error_type'] == 'MetricExtractionError'
+
+
+def test_same_keys_with_different_coordinates_cannot_verify(collection_optimizer, monkeypatch):
+    from silk.circuit.spec_report import CornerResults
+
+    opt = collection_optimizer({}).add_objective('gain')
+    reports = {key: SpecReport('op', 'amp', {'gain': 10}) for key in ('tt', 'ss')}
+
+    def run_plan(planned, **kwargs):
+        inventory = [dict(key=run.key, corner=run.corner, temperature=120.0,
+                          supply=run.supply, supply_source=run.supply_source)
+                     for run in planned]
+        return CornerResults(reports, run_inventory=inventory)
+
+    monkeypatch.setattr(opt.test, '_run_plan', run_plan)
+    record = opt.evaluate({})
+    assert record['coverage']['complete']
+    assert not record['verification']['complete']
+    assert record['conditions'][0]['temperature'] == 120.0
+    assert opt.best is None
+
+
+@pytest.mark.parametrize('kind', ['partial', 'all', 'missing', 'extra', 'aborted', 'extractor'])
+def test_suite_retains_later_evidence_after_member_failure(
+        collection_optimizer, monkeypatch, kind):
+    from silk.exceptions import SimulationError
+
+    metrics = {'tt': {'reading': 1}}
+    failures = abort = None
+    if kind == 'partial':
+        failures = {'ss': 'recorded failure'}
+    elif kind == 'all':
+        abort = SimulationError('all failed', failed={'tt': 'first error', 'ss': 'second error'})
+    elif kind == 'extra':
+        metrics.update(ss={'reading': 2}, extra={'reading': 3})
+    elif kind == 'aborted':
+        abort = SimulationConfigurationError('late setup error')
+    elif kind == 'extractor':
+        metrics['ss'] = {'reading': 'Error: extraction failed'}
+    collection = collection_optimizer(metrics, failures, abort)
+    later = collection_optimizer({'tt': {}, 'ss': {}}).test
+    later.set_corners(None)
+    # The native method drives the scalar attempt. It accepts a cached report.
+    monkeypatch.setattr(later, '_prepare_run', lambda *args, **kwargs:
+                        SpecReport('op', 'amp', {'gain': 10, 'reading': 99, 'diagnostic': float('nan')}))
+    opt = (Optimizer({'collection': collection.test, 'later': later}, collection.space)
+           .add_objective('reading', test='collection'))
+    rec = opt.evaluate({})
+    assert rec['metrics'] is None
+    assert rec['conditions'][-1]['test'] == 'later'
+    assert rec['conditions'][-1]['metrics']['reading'] == 99
+    assert rec['conditions'][-1]['key'] is None
+    assert rec['verification']['tests'][1]['complete']
+    assert not rec['verification']['complete']
+    assert opt.best is None and opt.pareto == []
+    assert rec['status'] == {
+        'partial': 'simulation_failure', 'all': 'simulation_failure',
+        'missing': 'success', 'extra': 'success', 'aborted': 'simulation_failure',
+        'extractor': 'metric_error',
+    }[kind]
+    assert rec['feasible'] is None or kind == 'extra'
+    if kind == 'missing':
+        assert rec['objectives'][0]['value'] is None
+        assert rec['coverage']['missing'] == [
+            {'test': 'collection', 'key': 'ss', 'reason': 'no_result'}]
+    elif kind == 'aborted':
+        assert rec['coverage']['executed'] is None
+    elif kind == 'extra':
+        assert rec['coverage']['unexpected_keys'] == [{'test': 'collection', 'key': 'extra'}]
+
+
+@pytest.mark.parametrize('failure', [
+    SimulationConfigurationError('planner'), ValueError('planner'), UserWarning('planner'),
+])
+def test_suite_snapshots_all_targets_before_running(
+        collection_optimizer, monkeypatch, failure):
+    first = collection_optimizer({'tt': {}, 'ss': {}})
+    second = collection_optimizer({'tt': {}, 'ss': {}})
+
+    def refuse(**kwargs):
+        raise failure
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('a member ran before all targets were captured')
+
+    monkeypatch.setattr(first.test, '_run_plan', unexpected)
+    monkeypatch.setattr(second.test, '_plan_runs', refuse)
+    opt = Optimizer({'first': first.test, 'second': second.test}, first.space)
+    with pytest.raises(type(failure)) as caught:
+        opt.evaluate({'x': 2})
+    assert caught.value is failure
+    assert opt.history == []
+    assert first.space._vars['x'].value == 2
+
+
+def test_suite_scalar_numeric_policy_and_logged_failures(collection_optimizer, monkeypatch):
+    from silk.exceptions import CircuitError
+
+    first = collection_optimizer({}).test
+    second = collection_optimizer({}).test
+    for test in (first, second):
+        test.set_corners(None)
+
+    def prepare_failure(*args, **kwargs):
+        raise CircuitError('cannot prepare')
+
+    def synthetic_prepare(metrics):
+        return lambda *args, **kwargs: SpecReport('op', 'amp', {'gain': 10, **metrics})
+
+    monkeypatch.setattr(first, '_prepare_run', prepare_failure)
+    monkeypatch.setattr(second, '_prepare_run', synthetic_prepare({'reading': float('inf')}))
+    space = VariableSpace([Variable('x', value=1, bounds=(1, 2))])
+    opt = Optimizer({'first': first, 'second': second}, space)
+    opt.add_objective('reading', reduction='mean', test='second')
+    failed = opt.evaluate({})
+    assert failed['status'] == 'netlist_error'
+    assert failed['error_type'] == 'CircuitError'
+    assert "'first'" in failed['error']
+    assert failed['conditions'][1]['metrics']['reading'] == float('inf')
+    rejected = opt.evaluate({'x': 0})
+    assert rejected['status'] == 'parameter_error'
+    assert rejected['conditions'] == rejected['verification']['tests'] == []
+    assert rejected['coverage']['planned'] is None
+    assert opt.best is None
+
+    monkeypatch.setattr(first, '_prepare_run', synthetic_prepare({}))
+    success = opt.evaluate({})
+    assert success['objectives'][0]['value'] == float('inf')
+    assert success['objectives'][0]['condition'] is None
+    assert opt.best is success
+    opt.add_objective('reading', test='first')
+    assert opt.best is None and opt.pareto == []
+    assert len(opt.history) == 3
+
+
+@pytest.mark.parametrize('last', [float('nan'), True, 2j, float('inf')])
+def test_fixed_look_sigma_needs_two_finite_real_samples(tmp_path, pdk, last):
+    from silk.simulation.variation import Normal
+    from tests._variation_bench import chip
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, .001)}, n=1)
+    tb.set_monte_carlo(2, seed=11)
+    readings = iter((1.0, last))
+    tb.add_metric('reading', lambda ckt: next(readings))
+    opt = Optimizer(tb, VariableSpace([Variable('size', value=1, bounds=(1, 2))]))
+    opt.add_objective('reading', sigma=0)
+
+    record = opt.evaluate({'size': 1}, sampling='explore', sample_counts=(1, 2))
+    first, final = record['scheduling']['escalation']['observations']
+    assert first['provisional_values'] == final['provisional_values'] == [None]
+    assert record['verification']['complete']
+    assert record['objectives'][0]['value'] is None
+    assert opt.best is None and opt.pareto == []
+
+
+def test_weighted_ranking_retains_infinite_values_and_excludes_missing_evidence(make_optimizer):
+    opt = make_optimizer({'q': float('inf')}, {'q': float('nan')}, {}, {'q': float('-inf')})
+    opt.add_objective('q', weight=1e308)
+    positive, _, _, negative = [opt.evaluate({}) for _ in range(4)]
+    assert opt._weighted_score([positive['metrics']['q']]) == float('inf')
+    assert opt.best is negative
+    assert opt.pareto == [negative]
+
+
+@pytest.mark.parametrize(('readings', 'expected'), [
+    ([7], 7), ([1e308, 1e308], 1e308), ([1, 9], 5),
+    ([1, None], None), ([1, float('nan')], None), ([1, float('inf')], None),
+])
+def test_percentile_numeric_controls(make_optimizer, readings, expected):
+    opt = make_optimizer()
+    rows = [dict(point='tt', key=('tt', i), status='success', metrics={'q': value})
+            for i, value in enumerate(readings)]
+    points = [dict(key='tt', planned=len(rows), trials=len(rows))]
+    result, = opt._mc_objective_readings(
+        rows, points, 'q', 'metric', dict(statistic='percentile', percentile=50))
+    assert result['value'] == expected
+    assert (result['reason'] is None) == (expected is not None)

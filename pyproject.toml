@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "circuitsilk"
-version = "0.4.0"
+version = "0.5.0"
 description = "Custom circuit design in Python, from specs to layout"
 readme = "README.md"
 license = {text = "MIT"}
@@ -82,4 +82,5 @@ markers = [
     "requires_xyce: tests requiring the optional Xyce simulator",
     "requires_gf180: tests requiring an installed GF180MCU PDK",
     "requires_sg13g2: tests requiring an installed SG13G2 PDK with compiled OSDI plugins and an ngspice that loads them",
+    "requires_asap7: tests requiring the IIC-OSIC-TOOLS ASAP7 model installation",
 ]

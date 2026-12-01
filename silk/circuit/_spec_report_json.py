@@ -11,7 +11,7 @@ import numpy as np
 from silk.db.context import CharacterizationContext
 from silk.exceptions import CharacterizationContextError
 from silk.metrics.diagnostics import MetricWarningRecord
-from silk.simulation.provenance import RunProvenance, _report_field_names, _V3_FIELDS
+from silk.simulation.provenance import RunProvenance, _excluded_fields, _report_field_names
 from silk.simulation.conditions import (
     OperatingConditions, ConditionSweep, decode_condition, encode_condition,
 )
@@ -190,18 +190,65 @@ def _context(value):
     return _construct(CharacterizationContext, data, path)
 
 
+def _sha256(value, path, *, nullable=False):
+    _require(value, str, path, nullable=nullable)
+    if value is not None and (len(value) != 64 or any(c not in '0123456789abcdef' for c in value)):
+        raise ValueError(f'{path}: expected lowercase SHA-256 hex')
+
+
+def _parasitics_record(value, keys, path):
+    data = _record(value, keys, path)
+    if len(value) != len(data):
+        raise ValueError(f'{path}: unexpected fields')
+    return data
+
+
+def _parasitics(value, path):
+    if value is None:
+        return
+    _require(value, list, path)
+    for i, stamp in enumerate(value):
+        stamp_path = f'{path}[{i}]'
+        stamp = _parasitics_record(stamp, ('owner_path', 'estimate_sha256', 'routing_model_id',
+                                'routing_files', 'mode', 'element_counts',
+                                'historical_replay'), stamp_path)
+        for name in ('owner_path', 'routing_model_id', 'mode'):
+            _require(stamp[name], str, f'{stamp_path}.{name}')
+        _sha256(stamp['estimate_sha256'], f'{stamp_path}.estimate_sha256')
+        _require(stamp['historical_replay'], bool, f'{stamp_path}.historical_replay')
+        count_path = f'{stamp_path}.element_counts'
+        counts = stamp['element_counts']
+        _parasitics_record(counts, ('C', 'R'), count_path)
+        for kind, count in counts.items():
+            _require(count, int, f'{count_path}.{kind}')
+            if count < 0:
+                raise ValueError(f'{count_path}.{kind}: expected nonnegative count')
+        files = stamp['routing_files']
+        files_path = f'{stamp_path}.routing_files'
+        _require(files, list, files_path, nullable=True)
+        for j, origin in enumerate(files or ()):
+            origin_path = f'{files_path}[{j}]'
+            origin = _parasitics_record(origin, ('routing_model_id', 'file_sha256',
+                                      'layer', 'reference_layer'), origin_path)
+            _require(origin['routing_model_id'], str, f'{origin_path}.routing_model_id')
+            _sha256(origin['file_sha256'], f'{origin_path}.file_sha256', nullable=True)
+            for name in ('layer', 'reference_layer'):
+                _require(origin[name], str, f'{origin_path}.{name}', nullable=True)
+
+
 def _provenance(value):
     path = '$.provenance'
     _require(value, dict, path)
-    optional = (_V3_FIELDS if value.get('scheme') in {'silk.provenance/v1', 'silk.provenance/v2'}
-                else frozenset())
+    optional = _excluded_fields(value.get('scheme'))
     if value.get('scheme') == 'silk.provenance/v1':
         optional = optional | {'corner_kind', 'supply_kind'}
     names = [f.name for f in fields(RunProvenance)]
     data = _record(value, [name for name in names if name not in optional], path)
     data.update({name: value.get(name) for name in optional})
     structured = {'pdk_libraries', 'simulator_options', 'save_list', 'seed',
-                  'temperature_c', 'supply_voltage_v', 'producing_test'}
+                  'temperature_c', 'supply_voltage_v', 'producing_test', 'parasitics'}
+    if 'parasitics' not in optional:
+        _parasitics(data['parasitics'], f'{path}.parasitics')
     for name in data.keys() - structured:
         _require(data[name], str, f'{path}.{name}', nullable=name != 'scheme')
     for name in ('temperature_c', 'supply_voltage_v'):

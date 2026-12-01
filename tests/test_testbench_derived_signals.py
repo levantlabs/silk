@@ -30,7 +30,7 @@ def _attach_body(code):
 
 # --- the exported operation list (AC #3) -------------------------------------
 
-PINNED = {   # the reviewer-pinned vocabulary (task notes, 2026-10-01)
+PINNED = {
     'sum': (2, None, [], 'a + b (+ ...)'),
     'difference': (2, 2, [], 'a - b'),
     'product': (2, None, [], 'a * b (* ...)'),
@@ -390,3 +390,16 @@ def test_slow_generated_bench_checks_a_metric_of_a_derived_signal(tmp_path):
     vin = test.netlist.load_signal('vin')
     vout = test.netlist.load_signal('vout')
     assert got == pytest.approx(average(2.0 * (vin - vout)), rel=1e-12)
+
+
+def test_numpy_derived_params_execute_as_native_literals():
+    params = {'gain': np.float32(.3), 'offset': np.int16(2)}
+    code = generate_testbenches(_spec([
+        {'name': 'x', 'operation': 'scale', 'inputs': ['a'], 'params': params}
+    ]))
+    line = next(line for line in _attach_body(code) if line.startswith('x = '))
+    assert line == "x = 0.3 * tb.probe('a') + 2"
+    ns = {'tb': _FakeBench()}
+    exec(line, ns)
+    np.testing.assert_array_equal(ns['x'].y, .3 * A.y + 2)
+    assert isinstance(params['gain'], np.float32)

@@ -139,7 +139,7 @@ from silk.elements import elements
 nmos = export_schema(load_pdk('sky130'))['nmos1p8']
 assert nmos['pdk_model'] == 'sky130_fd_pr__nfet_01v8'
 assert [p['name'] for p in nmos['pins']] == ['d', 'g', 's', 'b']
-assert [p['name'] for p in nmos['parameters']] == ['m', 'w', 'l']
+assert [p['name'] for p in nmos['parameters']] == ['m', 'w', 'l', 'nf', 'ad', 'as', 'pd', 'ps']
 
 ideal = export_schema(elements, include_metadata=False)
 assert set(ideal) == {'capacitor', 'inductor', 'isource', 'resistor', 'vsource'}
@@ -155,6 +155,18 @@ The sky130 `nmos1p8` parameter values are:
 | `m` | `1` | `null` | `"1"` | `"-1"` |
 | `w` | `1.0` | `u` | `"0.42"` | `"-1"` |
 | `l` | `0.15` | `u` | `"0.15"` | `"-1"` |
+| `nf` | `1` | `null` | `"1"` | `"-1"` |
+| `ad`, `as` | `null` | `p` (µm²) | `"0"` | `"-1"` |
+| `pd`, `ps` | `null` | `u` (µm) | `"0"` | `"-1"` |
+
+Junction parameters include `quantity: "area"` or `"length"` and
+`emit_if_supplied: true`. The device's `junctionGeometry` contains only
+`mode: expressions` or `mode: model`. The formulas, inputs, constants and
+source references stay in the device-details catalog. PDK library metadata
+(`_library.junction_geometry`) holds the selected policy when metadata is
+enabled, including for direct PDK loads without corners. A symbolic simulation
+deck may contain instantiated formulas and should be handled as private
+PDK-derived material.
 
 The `vsource` and `isource` entries describe `VoltageSource` and
 `CurrentSource`. Their parameters include `dc` and `ac`; they also carry
@@ -347,6 +359,146 @@ The device catalog's `vsource`/`isource` entries in Part A expose this same
 waveform information using declarative factories and `p`/`n` pins. The source
 catalog uses constructor names and `positive`/`negative` pins.
 
+### Waveform simulator support
+
+Each waveform also has `simulator_support`. It describes SPICE version and
+parameter restrictions and behavioral transient/DC model availability. The
+entries are independent of the machine exporting the schema. Evaluate them
+using the simulator version the consumer will run and the waveform's parameters.
+Older schemas without this field provide no support information. The schema
+format version remains `"1.0"`.
+
+Each of `ngspice`, `xyce` and `behavioral` uses the same four keys.
+
+| Key | Meaning |
+|---|---|
+| `status` | `supported` means no waveform-specific restriction. `unsupported` means the backend cannot run the waveform. `conditional` requires the entry version requirement and every applicable condition. |
+| `versions` | A version object or `null` when there is no additional waveform-specific version gate. |
+| `conditions` | A list of conditions, empty when none apply. |
+| `reason` | A human-readable explanation or `null` when no explanation is supplied. |
+
+Each version object has exactly one key. `exact` takes a list of release
+strings and compares the original token literally. `min` and `below` take
+a release string and compare numeric release tuples, including the minimum
+and excluding the upper bound. For range comparisons, `42.0` and `42+` are
+equivalent to `42`. Only `42` matches an exact list containing `"42"`.
+The entry's `versions` is an admission requirement, a condition's
+`when.versions` selects the releases on which it applies, and
+`version_if_present.versions` is a requirement when a listed parameter is
+present.
+
+Every condition has `kind` and `reason`. Missing scalar and object values,
+including reasons, are JSON `null`. Each parameter condition uses a list
+named `parameters`, even when it names a single parameter. Omitted parameters
+take their constructor defaults.
+
+| Kind | Requirement |
+|---|---|
+| `resolved_zero` | Every listed parameter must resolve to numeric zero using Silk's expression and SI-token handling. |
+| `absent` | Every listed parameter must be unset or `None`. A value of zero is present. |
+| `version_if_present` | If any listed parameter is present, the condition's version requirement must hold. If all are unset, it is inactive even when the version is unknown. |
+| `continuous_repeat_join` | With `r` set, the interpolated repeat-start and final PWL values must be equal. With `r` unset, the condition is inactive. |
+| `analysis` | Every behavioral analysis that will execute must appear in `analyses`. An empty analysis plan runs transient by default. A mixed DC and transient plan requires both `dc` and `tran`. This condition concerns the engine's analyses. |
+
+Warn or require server validation when a selected release is unknown and
+needed to check a requirement or applicability. Do the same for unknown
+condition kinds and for predicates the consumer cannot evaluate, including
+unresolved expressions. AM requires an identifiable release even with zero
+phase. Installation, overall simulator version advice and ordinary waveform
+validation still apply, including pulse timing, finite values, PWL point order
+and initial-value calculations.
+
+SFFM and AM publish these entries in both voltage and current source catalogs.
+
+```json
+{
+  "sffm": {
+    "ngspice": {
+      "status": "conditional",
+      "versions": {
+        "exact": [
+          "42"
+        ]
+      },
+      "conditions": [],
+      "reason": "SFFM is verified only on the exact ngspice releases listed; use explicit PWL points on other releases."
+    },
+    "xyce": {
+      "status": "conditional",
+      "versions": null,
+      "conditions": [
+        {
+          "kind": "resolved_zero",
+          "parameters": [
+            "phasec",
+            "phases"
+          ],
+          "reason": "Both SFFM phases must resolve to zero."
+        }
+      ],
+      "reason": null
+    },
+    "behavioral": {
+      "status": "conditional",
+      "versions": null,
+      "conditions": [
+        {
+          "kind": "analysis",
+          "analyses": [
+            "dc"
+          ],
+          "reason": "This waveform has no NumPy transient model; use DC, SPICE or explicit PWL points."
+        }
+      ],
+      "reason": null
+    }
+  },
+  "am": {
+    "ngspice": {
+      "status": "conditional",
+      "versions": {
+        "min": "42"
+      },
+      "conditions": [
+        {
+          "kind": "resolved_zero",
+          "parameters": [
+            "phases"
+          ],
+          "when": {
+            "versions": {
+              "below": "43"
+            }
+          },
+          "reason": "This ngspice release ignores AM phase; phases must resolve to zero."
+        }
+      ],
+      "reason": "AM requires an identifiable ngspice release at or above the minimum."
+    },
+    "xyce": {
+      "status": "unsupported",
+      "versions": null,
+      "conditions": [],
+      "reason": "Xyce does not support AM; a DC clause can silently hide the waveform. Use ngspice."
+    },
+    "behavioral": {
+      "status": "conditional",
+      "versions": null,
+      "conditions": [
+        {
+          "kind": "analysis",
+          "analyses": [
+            "dc"
+          ],
+          "reason": "This waveform has no NumPy transient model; use DC, SPICE or explicit PWL points."
+        }
+      ],
+      "reason": null
+    }
+  }
+}
+```
+
 ### Dependent (controlled) sources
 
 The catalog includes `VoltageControlledVoltageSource` (VCVS),
@@ -401,7 +553,9 @@ metrics = export_metric_schema()
 assert metrics['_meta']['format_version'] == '2.0'
 gain = metric_schema(gain_at_freq)
 assert gain['unit'] == 'V/V'
-assert gain['signal_inputs'] == [{'name': 'sig', 'kind': 'frequency_response'}]
+assert gain['signal_inputs'] == [
+    {'name': 'sig', 'kind': 'frequency_response', 'accepts_complex': True}
+]
 ```
 
 `export_metric_schema(include_metadata=True)` imports `silk.metrics` and
@@ -470,9 +624,11 @@ result-object metrics must declare their scalar `outputs`.
 ### Schema v2 — signal-input kinds
 
 Check `_meta.format_version` before consuming a metric catalog.
-In version `2.0`, `signal_inputs` is an ordered array of `{name, kind}`
-objects. Version `1.0` used an array of names; a migrating consumer reads
+In version `2.0`, `signal_inputs` is an ordered array of
+`{name, kind, accepts_complex}` objects. Version `1.0` used an array of names; a migrating consumer reads
 `entry['name']` instead of treating `entry` itself as a name.
+
+Each signal input’s `accepts_complex` flag is true when the metric uses complex samples as complex values through testbench binding with its default options, and false when the caller must supply a real-valued projection.
 
 `_meta.signal_kinds` maps each kind to a `produced_by` list:
 

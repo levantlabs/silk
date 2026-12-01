@@ -198,7 +198,7 @@ def test_complete_nondivisible_sweep_grid(tmp_path, card, endpoint, noise):
 @pytest.mark.skipif(ngspice_missing, reason='ngspice not installed')
 @pytest.mark.parametrize('case,last', [('after_end', 10e-9), ('control_override', 2e-9), ('repeated', 10e-9)])
 def test_external_deck_false_abort_controls(tmp_path, case, last):
-    """Measured reviewer decks are unverified, and must keep usable data."""
+    """External decks without completion verification keep usable data."""
     card = '.tran 1n 10n\n'
     if case == 'repeated':
         card += '.tran 1n 20n\n'
@@ -261,7 +261,11 @@ def _legacy_serializer(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(ngspice_missing, reason='ngspice not installed')
 def test_pre540_serializer_certifies_and_rejects_partial_run(tmp_path, monkeypatch):
+    from silk.simulation._ngspice_version import ngspice_version
     from tests._env import pdk_available
+
+    if ngspice_version() != '42':
+        pytest.skip('frozen serializer partial-run evidence is pinned on ngspice 42')
     if not pdk_available():
         pytest.skip('needs installed sky130 models')
     mod = _legacy_serializer(tmp_path, monkeypatch)

@@ -34,7 +34,7 @@ from tests._env import needs_pdk
 
 _FIXTURE_RAW = Path(__file__).parent / 'fixtures/rawfiles/e_ng_tran.raw'
 # Resolve Xyce exactly the way silk does ($SILK_XYCE_BIN, then PATH), falling
-# back to the owner's install location that AGENTS.md documents.
+# back to the optional local Xyce 7.10.0 installation.
 _XYCE_BIN = (_xyce_executable() if (os.environ.get('SILK_XYCE_BIN')
                                     or shutil.which('Xyce'))
              else os.path.expanduser('~/xyce/Xyce-7.10.0/bin/Xyce'))

@@ -1,6 +1,9 @@
 """TASK-390: out-of-bounds values raise; off-grid values snap with a warning."""
 import warnings
+from decimal import Decimal
+from fractions import Fraction
 
+import numpy as np
 import pytest
 
 from silk.circuit.variable import Variable
@@ -57,3 +60,46 @@ def test_clip_still_clips_and_space_apply_unchanged():
     assert v.value == 1.0
     with pytest.raises(ValueError, match="Invalid value"):
         sp.apply({'w': 50})
+
+
+@pytest.mark.parametrize("var_type", ["continuous", "integer"])
+@pytest.mark.parametrize("bounds", [None, (0, None), (None, 10)])
+@pytest.mark.parametrize("candidate", [float('nan'), float('inf'), float('-inf')])
+def test_validate_and_assign_refuse_nonfinite_values(var_type, bounds, candidate):
+    v = Variable('w', 2, bounds=bounds, var_type=var_type)
+
+    assert v.validate(candidate) is False
+    with pytest.raises(ValueError, match="'w'"):
+        v.value = candidate
+    assert v.value == 2
+
+
+def test_assign_preserves_finite_values_and_can_unset_bounded_variable():
+    v = Variable('w', bounds=(0, None), var_type='integer')
+    assert v.value is None
+    v.value = 10**400
+    assert v.value == 10**400
+    v.value = None
+    assert v.value is None
+
+
+@pytest.mark.parametrize("candidate", [
+    Decimal('sNaN'), Decimal('NaN'), Decimal('Infinity'), Decimal('-Infinity'),
+    np.float32('nan'),
+])
+def test_assign_rejects_nonfinite_numeric_scalars(candidate):
+    v = Variable('w', 2, bounds=(0, None))
+    assert v.validate(candidate) is False
+    with pytest.raises(ValueError, match="'w'"):
+        v.value = candidate
+    assert v.value == 2
+
+
+@pytest.mark.parametrize("candidate", [
+    10**400, Decimal('1e400'), Fraction(10**400, 3), np.float32(1.25),
+])
+def test_assign_preserves_finite_numeric_scalars(candidate):
+    v = Variable('w', 2, bounds=(0, None))
+    assert v.validate(candidate) is True
+    v.value = candidate
+    assert v.value is candidate

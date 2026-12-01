@@ -682,3 +682,26 @@ def test_unicode_domain_bindings_preserve_distinct_authored_names(tmp_path, dire
         domain = ns['mod'].pin_list[f'p{i}'].domain
         assert domain.name == name
         assert domain.nominal == 1.0 + i
+
+
+@pytest.mark.parametrize('direct', [False, True])
+def test_numpy_internal_bus_and_voltage_domain(tmp_path, direct):
+    import numpy as np
+    from silk.codegen.generator import BusNetSpec
+
+    bits = np.uint64(3)
+    bus = BusNetSpec('bus', bits) if direct else {'name': 'bus', 'bits': bits}
+    options = dict(circuit_name='rails', output_dir=str(tmp_path), ports={},
+                   bus_nets=[bus])
+    domain = {'nominal': np.float32(.3), 'switchable': np.bool_(True)}
+    if direct:
+        options['voltage_domains'] = {'rail': VoltageDomain('rail', **domain)}
+        spec = CircuitSpec(**options)
+    else:
+        spec = dict(options, voltage_domains={'rail': domain})
+    namespace = {}
+    exec(compile(Generator().generate(spec), '<generated>', 'exec'), namespace)
+    assert namespace['mod']._buses['bus'].indices == (0, 1, 2)
+    assert type(namespace['rail'].nominal) is float
+    assert namespace['rail'].nominal == .3
+    assert namespace['rail'].switchable is True

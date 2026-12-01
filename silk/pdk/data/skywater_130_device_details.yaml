@@ -1,5 +1,47 @@
 nmos1p8:
   PDKDevice: sky130_fd_pr__nfet_01v8
+  symbol: NFet
+  category: transistor
+  layoutGeometry: &sky130_lv_nfet_core
+    mode: expressions
+    source: >-
+      open_pdks c6d73a35; libs.tech/magic/sky130A.tech.
+      nmos1p8 (nfet, 38), nmos1p8_lvt (nfetlvt, 42).
+      licon.11 (4479-4480), directional licon.5c (4509-4510), licon.14 (4474-4475),
+      licon.1 (4447-4453), poly.8 (4352), directional licon.8a (4554-4555).
+    length_unit: u
+    inputs: {w: positive_length, l: positive_length}
+    constants:
+      contact_size: {value: 0.17, quantity: length, pdk_unit: u}
+      sd_contact_to_gate: {value: 0.055, quantity: length, pdk_unit: u}
+      sd_end_enclosure: {value: 0.06, quantity: length, pdk_unit: u}
+      poly_end: {value: 0.13, quantity: length, pdk_unit: u}
+      gate_contact_to_active: {value: 0.19, quantity: length, pdk_unit: u}
+      gate_end_enclosure: {value: 0.08, quantity: length, pdk_unit: u}
+    expressions:
+      area: '(l+2*(sd_contact_to_gate+contact_size+sd_end_enclosure))*(w+poly_end+gate_contact_to_active+contact_size+gate_end_enclosure)'
+  # This rule serves the nine ordinary MOS families. A differing family needs its own block.
+  junctionGeometry: &sky130_junctions
+    mode: expressions
+    source: >-
+      libs.tech/xschem/sky130_fd_pr/nfet_01v8.sym:29-32
+      libs.tech/xschem/sky130_fd_pr/nfet_01v8_lvt.sym:29-32
+      libs.tech/xschem/sky130_fd_pr/nfet_03v3_nvt.sym:29-32
+      libs.tech/xschem/sky130_fd_pr/nfet_g5v0d10v5.sym:29-32
+      libs.tech/xschem/sky130_fd_pr/nfet_05v0_nvt.sym:29-32
+      libs.tech/xschem/sky130_fd_pr/pfet_01v8.sym:29-32
+      libs.tech/xschem/sky130_fd_pr/pfet_01v8_lvt.sym:29-32
+      libs.tech/xschem/sky130_fd_pr/pfet_01v8_hvt.sym:29-32
+      libs.tech/xschem/sky130_fd_pr/pfet_g5v0d10v5.sym:29-32
+    length_unit: u
+    inputs: {w: positive_length, nf: positive_integer}
+    constants:
+      ld: {value: 0.29, quantity: length, pdk_unit: u}
+    expressions:
+      ad: 'floor((nf+1)/2)*(w/nf)*ld'
+      as: 'floor((nf+2)/2)*(w/nf)*ld'
+      pd: '2*floor((nf+1)/2)*((w/nf)+ld)'
+      ps: '2*floor((nf+2)/2)*((w/nf)+ld)'
   derivedParams:
     mult: {from: m, omit_when: 1}
   paramList:
@@ -29,6 +71,10 @@ nmos1p8:
       simulator_options:
         ngspice: {wnflag: 1}
       backend_max: {xyce: 1}
+    ad: &sky130_junction_area {minval: 0, maxval: -1, default: null, pdk_unit: p, quantity: area, emit_if_supplied: true}
+    as: *sky130_junction_area
+    pd: &sky130_junction_perimeter {minval: 0, maxval: -1, default: null, pdk_unit: u, quantity: length, emit_if_supplied: true}
+    ps: *sky130_junction_perimeter
   fault_params:
     w:
       kind: continuous
@@ -74,8 +120,8 @@ nmos1p8:
   # TASK-330.3 (save_device_params): verified by real ngspice 42/47 runs
   # (tests/fixtures/op_point/, TASK-330.1's op_probe.sp and TASK-330.3's
   # tran_op_after17.sp) -- 14 of 17 names resolve without aborting 'write'.
-  # cgso/cgdo/cgbo are DELIBERATELY EXCLUDED (TASK-330.4 gate finding,
-  # 2026-09-27): BSIM4 only fills these overlap caps after a transient has
+  # cgso/cgdo/cgbo are omitted (TASK-330.4): BSIM4 fills these overlap
+  # capacitances only after a transient has
   # run in the same ngspice session -- an Op()-only, AC-only or one-point
   # DC bench reports them as a SILENT 0 (not a zero-length vector, which
   # op_table() would correctly read as nan/unavailable) even though every
@@ -104,16 +150,12 @@ nmos1p8:
   # tests/fixtures/op_point/xyce_probe_available.raw) plus TASK-330.5's own
   # real Op()-only Xyce end-to-end run against a silk-generated deck.
   op_backends: [ngspice, xyce]
-  schemdraw:
-    element: NFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 nmos1p8_lvt:
   PDKDevice: sky130_fd_pr__nfet_01v8_lvt
+  symbol: NFet
+  category: transistor
+  layoutGeometry: *sky130_lv_nfet_core
+  junctionGeometry: *sky130_junctions
   # TASK-491: Op-only real runs; see tests/test_op_table.py.
   op_params: [id, vgs, vds, vbs, vth, vdsat, gm, gds, gmbs, cgg, cgs, cgd, capbd, capbs]
   op_internal_name: msky130_fd_pr__nfet_01v8_lvt
@@ -146,6 +188,10 @@ nmos1p8_lvt:
       simulator_options:
         ngspice: {wnflag: 1}
       backend_max: {xyce: 1}
+    ad: *sky130_junction_area
+    as: *sky130_junction_area
+    pd: *sky130_junction_perimeter
+    ps: *sky130_junction_perimeter
   pinList:
     d: drain
     g: gate
@@ -179,16 +225,11 @@ nmos1p8_lvt:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: NFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 nmos3p3_native:
   PDKDevice: sky130_fd_pr__nfet_03v3_nvt
+  symbol: NFet
+  category: transistor
+  junctionGeometry: *sky130_junctions
   op_params: [id, vgs, vds, vbs, vth, vdsat, gm, gds, gmbs, cgg, cgs, cgd, capbd, capbs]
   op_internal_name: msky130_fd_pr__nfet_03v3_nvt
   op_backends: [ngspice, xyce]
@@ -220,6 +261,10 @@ nmos3p3_native:
       simulator_options:
         ngspice: {wnflag: 1}
       backend_max: {xyce: 1}
+    ad: *sky130_junction_area
+    as: *sky130_junction_area
+    pd: *sky130_junction_perimeter
+    ps: *sky130_junction_perimeter
   pinList:
     d: drain
     g: gate
@@ -250,16 +295,28 @@ nmos3p3_native:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: NFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 nmos5v:
   PDKDevice: sky130_fd_pr__nfet_g5v0d10v5
+  symbol: NFet
+  category: transistor
+  layoutGeometry:
+    mode: expressions
+    source: >-
+      open_pdks c6d73a35; libs.tech/magic/sky130A.tech; nmos5v (mvnfet, 53).
+      licon.11 (4487-4488), directional licon.5c (4534-4535), licon.14 (4474-4475),
+      licon.1 (4447-4453), poly.8 (4352), directional licon.8a (4554-4555).
+    length_unit: u
+    inputs: {w: positive_length, l: positive_length}
+    constants:
+      contact_size: {value: 0.17, quantity: length, pdk_unit: u}
+      sd_contact_to_gate: {value: 0.055, quantity: length, pdk_unit: u}
+      sd_end_enclosure: {value: 0.06, quantity: length, pdk_unit: u}
+      poly_end: {value: 0.13, quantity: length, pdk_unit: u}
+      gate_contact_to_active: {value: 0.19, quantity: length, pdk_unit: u}
+      gate_end_enclosure: {value: 0.08, quantity: length, pdk_unit: u}
+    expressions:
+      area: '(l+2*(sd_contact_to_gate+contact_size+sd_end_enclosure))*(w+poly_end+gate_contact_to_active+contact_size+gate_end_enclosure)'
+  junctionGeometry: *sky130_junctions
   op_params: [id, vgs, vds, vbs, vth, vdsat, gm, gds, gmbs, cgg, cgs, cgd, capbd, capbs]
   op_internal_name: msky130_fd_pr__nfet_g5v0d10v5
   op_backends: [ngspice, xyce]
@@ -291,6 +348,10 @@ nmos5v:
       simulator_options:
         ngspice: {wnflag: 1}
       backend_max: {xyce: 1}
+    ad: *sky130_junction_area
+    as: *sky130_junction_area
+    pd: *sky130_junction_perimeter
+    ps: *sky130_junction_perimeter
   pinList:
     d: drain
     g: gate
@@ -320,16 +381,11 @@ nmos5v:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: NFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 nmos5v_native:
   PDKDevice: sky130_fd_pr__nfet_05v0_nvt
+  symbol: NFet
+  category: transistor
+  junctionGeometry: *sky130_junctions
   op_params: [id, vgs, vds, vbs, vth, vdsat, gm, gds, gmbs, cgg, cgs, cgd, capbd, capbs]
   op_internal_name: msky130_fd_pr__nfet_05v0_nvt
   op_backends: [ngspice, xyce]
@@ -361,6 +417,10 @@ nmos5v_native:
       simulator_options:
         ngspice: {wnflag: 1}
       backend_max: {xyce: 1}
+    ad: *sky130_junction_area
+    as: *sky130_junction_area
+    pd: *sky130_junction_perimeter
+    ps: *sky130_junction_perimeter
   pinList:
     d: drain
     g: gate
@@ -397,16 +457,11 @@ nmos5v_native:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: NFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 nmos20v:
   PDKDevice: sky130_fd_pr__nfet_20v0
+  symbol: NFet
+  category: transistor
+  junctionGeometry: {mode: model, source: libs.ref/sky130_fd_pr/spice/sky130_fd_pr__nfet_20v0__subcircuit.pm3.spice}
   # TASK-491: internal MOS behind drift circuitry; Xyce model lookup fails.
   op_params: [id, vgs, vds, vbs, vth, vdsat, gm, gds, gmbs, cgg, cgs, cgd, capbd, capbs]
   op_internal_name: m1
@@ -458,16 +513,11 @@ nmos20v:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: NFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 nmos20v_native:
   PDKDevice: sky130_fd_pr__nfet_20v0_nvt
+  symbol: NFet
+  category: transistor
+  junctionGeometry: {mode: model, source: libs.ref/sky130_fd_pr/spice/sky130_fd_pr__nfet_20v0_nvt__subcircuit.pm3.spice}
   # Internal m1 only. capbd excluded: Op-only runs returned only zero.
   op_params: [id, vgs, vds, vbs, vth, vdsat, gm, gds, gmbs, cgg, cgs, cgd, capbs]
   op_internal_name: m1
@@ -519,16 +569,11 @@ nmos20v_native:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: NFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 nmos20v_zvt:
   PDKDevice: sky130_fd_pr__nfet_20v0_zvt
+  symbol: NFet
+  category: transistor
+  junctionGeometry: {mode: model, source: libs.ref/sky130_fd_pr/spice/sky130_fd_pr__nfet_20v0_zvt__subcircuit.pm3.spice}
   # Internal m1 only. capbd excluded: Op-only runs returned only zero.
   op_params: [id, vgs, vds, vbs, vth, vdsat, gm, gds, gmbs, cgg, cgs, cgd, capbs]
   op_internal_name: m1
@@ -580,16 +625,11 @@ nmos20v_zvt:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: NFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 nmos20v_iso:
   PDKDevice: sky130_fd_pr__nfet_20v0_iso
+  symbol: NFet5T
+  category: transistor
+  junctionGeometry: {mode: model, source: libs.ref/sky130_fd_pr/spice/sky130_fd_pr__nfet_20v0_iso__subcircuit.pm3.spice}
   op_params: [id, vgs, vds, vbs, vth, vdsat, gm, gds, gmbs, cgg, cgs, cgd, capbd, capbs]
   op_internal_name: m1
   op_backends: [ngspice]
@@ -641,16 +681,10 @@ nmos20v_iso:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: NFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 nmos_esd:
   PDKDevice: sky130_fd_pr__esd_nfet_g5v0d10v5
+  symbol: NFet
+  category: transistor
   op_params: [id, vgs, vds, vbs, vth, vdsat, gm, gds, gmbs, cgg, cgs, cgd, capbd, capbs]
   op_internal_name: msky130_fd_pr__esd_nfet_g5v0d10v5
   op_backends: [ngspice, xyce]
@@ -701,16 +735,30 @@ nmos_esd:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: NFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 pmos1p8:
   PDKDevice: sky130_fd_pr__pfet_01v8
+  symbol: PFet
+  category: transistor
+  layoutGeometry: &sky130_pfet_core
+    mode: expressions
+    source: >-
+      open_pdks c6d73a35; libs.tech/magic/sky130A.tech.
+      pmos1p8 (pfet, 45), pmos1p8_lvt (pfetlvt, 48), pmos1p8_hvt (pfethvt, 50),
+      pmos5v (mvpfet, 52). LV/MV licon.11 (4479-4480, 4487-4488),
+      directional licon.5c (4511-4513, 4536-4537), licon.9 + psdm.5a (4476-4477),
+      licon.1 (4447-4453), poly.8 (4352), directional licon.8a (4554-4555).
+    length_unit: u
+    inputs: {w: positive_length, l: positive_length}
+    constants:
+      contact_size: {value: 0.17, quantity: length, pdk_unit: u}
+      sd_contact_to_gate: {value: 0.055, quantity: length, pdk_unit: u}
+      sd_end_enclosure: {value: 0.06, quantity: length, pdk_unit: u}
+      poly_end: {value: 0.13, quantity: length, pdk_unit: u}
+      gate_contact_to_active: {value: 0.235, quantity: length, pdk_unit: u}
+      gate_end_enclosure: {value: 0.08, quantity: length, pdk_unit: u}
+    expressions:
+      area: '(l+2*(sd_contact_to_gate+contact_size+sd_end_enclosure))*(w+poly_end+gate_contact_to_active+contact_size+gate_end_enclosure)'
+  junctionGeometry: *sky130_junctions
   derivedParams:
     mult: {from: m, omit_when: 1}
   paramList:
@@ -738,6 +786,10 @@ pmos1p8:
       simulator_options:
         ngspice: {wnflag: 1}
       backend_max: {xyce: 1}
+    ad: *sky130_junction_area
+    as: *sky130_junction_area
+    pd: *sky130_junction_perimeter
+    ps: *sky130_junction_perimeter
   fault_params:
     w:
       kind: continuous
@@ -797,16 +849,12 @@ pmos1p8:
   # TASK-330.5: which simulator backends this device's op-point addressing
   # has been VERIFIED on by a real run -- see nmos1p8's op_backends comment.
   op_backends: [ngspice, xyce]
-  schemdraw:
-    element: PFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 pmos1p8_lvt:
   PDKDevice: sky130_fd_pr__pfet_01v8_lvt
+  symbol: PFet
+  category: transistor
+  layoutGeometry: *sky130_pfet_core
+  junctionGeometry: *sky130_junctions
   op_params: [id, vgs, vds, vbs, vth, vdsat, gm, gds, gmbs, cgg, cgs, cgd, capbd, capbs]
   op_internal_name: msky130_fd_pr__pfet_01v8_lvt
   op_backends: [ngspice, xyce]
@@ -838,6 +886,10 @@ pmos1p8_lvt:
       simulator_options:
         ngspice: {wnflag: 1}
       backend_max: {xyce: 1}
+    ad: *sky130_junction_area
+    as: *sky130_junction_area
+    pd: *sky130_junction_perimeter
+    ps: *sky130_junction_perimeter
   pinList:
     d: drain
     g: gate
@@ -874,16 +926,12 @@ pmos1p8_lvt:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: PFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 pmos1p8_hvt:
   PDKDevice: sky130_fd_pr__pfet_01v8_hvt
+  symbol: PFet
+  category: transistor
+  layoutGeometry: *sky130_pfet_core
+  junctionGeometry: *sky130_junctions
   op_params: [id, vgs, vds, vbs, vth, vdsat, gm, gds, gmbs, cgg, cgs, cgd, capbd, capbs]
   op_internal_name: msky130_fd_pr__pfet_01v8_hvt
   op_backends: [ngspice, xyce]
@@ -915,6 +963,10 @@ pmos1p8_hvt:
       simulator_options:
         ngspice: {wnflag: 1}
       backend_max: {xyce: 1}
+    ad: *sky130_junction_area
+    as: *sky130_junction_area
+    pd: *sky130_junction_perimeter
+    ps: *sky130_junction_perimeter
   pinList:
     d: drain
     g: gate
@@ -951,16 +1003,12 @@ pmos1p8_hvt:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: PFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 pmos5v:
   PDKDevice: sky130_fd_pr__pfet_g5v0d10v5
+  symbol: PFet
+  category: transistor
+  layoutGeometry: *sky130_pfet_core
+  junctionGeometry: *sky130_junctions
   op_params: [id, vgs, vds, vbs, vth, vdsat, gm, gds, gmbs, cgg, cgs, cgd, capbd, capbs]
   op_internal_name: msky130_fd_pr__pfet_g5v0d10v5
   op_backends: [ngspice, xyce]
@@ -992,6 +1040,10 @@ pmos5v:
       simulator_options:
         ngspice: {wnflag: 1}
       backend_max: {xyce: 1}
+    ad: *sky130_junction_area
+    as: *sky130_junction_area
+    pd: *sky130_junction_perimeter
+    ps: *sky130_junction_perimeter
   pinList:
     d: drain
     g: gate
@@ -1021,16 +1073,11 @@ pmos5v:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: PFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 pmos20v:
   PDKDevice: sky130_fd_pr__pfet_20v0
+  symbol: PFet
+  category: transistor
+  junctionGeometry: {mode: model, source: libs.ref/sky130_fd_pr/spice/sky130_fd_pr__pfet_20v0__subcircuit.pm3.spice}
   op_params: [id, vgs, vds, vbs, vth, vdsat, gm, gds, gmbs, cgg, cgs, cgd, capbd, capbs]
   op_internal_name: m1
   op_backends: [ngspice]
@@ -1081,16 +1128,10 @@ pmos20v:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: PFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 pmos_esd:
   PDKDevice: sky130_fd_pr__esd_pfet_g5v0d10v5
+  symbol: PFet
+  category: transistor
   op_params: [id, vgs, vds, vbs, vth, vdsat, gm, gds, gmbs, cgg, cgs, cgd, capbd, capbs]
   op_internal_name: msky130_fd_pr__esd_pfet_g5v0d10v5
   op_backends: [ngspice, xyce]
@@ -1141,16 +1182,10 @@ pmos_esd:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: PFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 res_hpo:
   PDKDevice: sky130_fd_pr__res_high_po
+  symbol: Resistor3T
+  category: passive
   paramList:
     m:
       maxval: -1
@@ -1170,14 +1205,10 @@ res_hpo:
     a: plus
     b: minus
     c: body
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 res_xhpo:
   PDKDevice: sky130_fd_pr__res_xhigh_po
+  symbol: Resistor3T
+  category: passive
   paramList:
     m:
       maxval: -1
@@ -1197,14 +1228,10 @@ res_xhpo:
     a: plus
     b: minus
     c: sub
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 res_generic_nd:
   PDKDevice: sky130_fd_pr__res_generic_nd
+  symbol: Resistor3T
+  category: passive
   paramList:
     m:
       maxval: -1
@@ -1224,14 +1251,10 @@ res_generic_nd:
     a: plus
     b: minus
     c: sub
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 res_generic_pd:
   PDKDevice: sky130_fd_pr__res_generic_pd
+  symbol: Resistor3T
+  category: passive
   paramList:
     m:
       maxval: -1
@@ -1251,14 +1274,10 @@ res_generic_pd:
     a: plus
     b: minus
     c: sub
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 res_iso_pw:
   PDKDevice: sky130_fd_pr__res_iso_pw
+  symbol: Resistor3T
+  category: passive
   paramList:
     m:
       maxval: -1
@@ -1278,14 +1297,10 @@ res_iso_pw:
     a: plus
     b: minus
     c: sub
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 cap_mim1:
   PDKDevice: sky130_fd_pr__cap_mim_m3_1
+  symbol: Capacitor
+  category: passive
   paramList:
     m:
       maxval: -1
@@ -1304,14 +1319,10 @@ cap_mim1:
   pinList:
     plus: plus
     minus: minus
-  schemdraw:
-    element: Capacitor
-    category: passive
-    terminalMap:
-      plus: start
-      minus: end
 cap_mim2:
   PDKDevice: sky130_fd_pr__cap_mim_m3_2
+  symbol: Capacitor
+  category: passive
   paramList:
     m:
       maxval: -1
@@ -1330,14 +1341,11 @@ cap_mim2:
   pinList:
     plus: plus
     minus: minus
-  schemdraw:
-    element: Capacitor
-    category: passive
-    terminalMap:
-      plus: start
-      minus: end
 varactor_nmos:
+  mosDerived: true
   PDKDevice: sky130_fd_pr__cap_var_lvt
+  symbol: Capacitor3T
+  category: passive
   paramList:
     m:
       maxval: -1
@@ -1357,14 +1365,11 @@ varactor_nmos:
     plus: plus
     minus: minus
     bulk: bulk
-  schemdraw:
-    element: Capacitor
-    category: passive
-    terminalMap:
-      plus: start
-      minus: end
 varactor_pmos:
+  mosDerived: true
   PDKDevice: sky130_fd_pr__cap_var_hvt
+  symbol: Capacitor3T
+  category: passive
   paramList:
     m:
       maxval: -1
@@ -1384,14 +1389,10 @@ varactor_pmos:
     plus: plus
     minus: minus
     bulk: bulk
-  schemdraw:
-    element: Capacitor
-    category: passive
-    terminalMap:
-      plus: start
-      minus: end
 cap_vpp_11p5x11p7:
   PDKDevice: sky130_fd_pr__cap_vpp_11p5x11p7_m1m2_noshield
+  symbol: Capacitor3T
+  category: passive
   paramList:
     m:
       maxval: -1
@@ -1401,14 +1402,10 @@ cap_vpp_11p5x11p7:
     c0: cap0
     c1: cap1
     b: body
-  schemdraw:
-    element: Capacitor
-    category: passive
-    terminalMap:
-      c0: start
-      c1: end
 diode_std:
   PDKDevice: sky130_fd_pr__diode_pw2nd_05v5
+  symbol: Diode
+  category: diode
   paramList:
     m:
       maxval: -1
@@ -1440,14 +1437,10 @@ diode_std:
       for the _11v0 diodes; rules/hv.rst gives 11.0 V only as the HV junction
       BREAKDOWN ("points of failure, not operating voltages"), which is not a
       rating.
-  schemdraw:
-    element: Diode
-    category: diode
-    terminalMap:
-      a: anode
-      k: cathode
 diode_pwnd:
   PDKDevice: sky130_fd_pr__diode_pw2nd_11v0
+  symbol: Diode
+  category: diode
   paramList:
     m:
       maxval: -1
@@ -1479,14 +1472,10 @@ diode_pwnd:
       for the _11v0 diodes; rules/hv.rst gives 11.0 V only as the HV junction
       BREAKDOWN ("points of failure, not operating voltages"), which is not a
       rating.
-  schemdraw:
-    element: Diode
-    category: diode
-    terminalMap:
-      a: anode
-      k: cathode
 diode_nw:
   PDKDevice: sky130_fd_pr__diode_pd2nw_11v0
+  symbol: Diode
+  category: diode
   paramList:
     m:
       maxval: -1
@@ -1518,14 +1507,10 @@ diode_nw:
       for the _11v0 diodes; rules/hv.rst gives 11.0 V only as the HV junction
       BREAKDOWN ("points of failure, not operating voltages"), which is not a
       rating.
-  schemdraw:
-    element: Diode
-    category: diode
-    terminalMap:
-      a: anode
-      k: cathode
 npn_std:
   PDKDevice: sky130_fd_pr__npn_05v5_W1p00L1p00
+  symbol: BJT_NPN4T
+  category: transistor
   paramList:
     m:
       maxval: -1
@@ -1554,16 +1539,10 @@ npn_std:
         Vce, and with reverse-active operation "neither modeled nor permitted"
         (same page) |Vbc| cannot exceed |Vce| while |Vbe| <= |Vce|; both are
         bounded at 5.0 V.
-  schemdraw:
-    element: BJT_NPN
-    category: transistor
-    terminalMap:
-      c: collector
-      b: base
-      e: emitter
-      s: substrate
 npn_11v:
   PDKDevice: sky130_fd_pr__npn_11v0_W1p00L1p00
+  symbol: BJT_NPN4T
+  category: transistor
   paramList:
     m:
       maxval: -1
@@ -1592,16 +1571,10 @@ npn_11v:
         Vce, and with reverse-active operation "neither modeled nor permitted"
         (same page) |Vbc| cannot exceed |Vce| while |Vbe| <= |Vce|; both are
         bounded at 5.0 V.
-  schemdraw:
-    element: BJT_NPN
-    category: transistor
-    terminalMap:
-      c: collector
-      b: base
-      e: emitter
-      s: substrate
 pnp_small:
   PDKDevice: sky130_fd_pr__pnp_05v5_W0p68L0p68
+  symbol: BJT_PNP
+  category: transistor
   paramList:
     m:
       maxval: -1
@@ -1627,15 +1600,10 @@ pnp_small:
         Vce, and with reverse-active operation "neither modeled nor permitted"
         (same page) |Vbc| cannot exceed |Vce| while |Vbe| <= |Vce|; both are
         bounded at 5.0 V.
-  schemdraw:
-    element: BJT_PNP
-    category: transistor
-    terminalMap:
-      c: collector
-      b: base
-      e: emitter
 pnp_large:
   PDKDevice: sky130_fd_pr__pnp_05v5_W3p40L3p40
+  symbol: BJT_PNP
+  category: transistor
   paramList:
     m:
       maxval: -1
@@ -1661,10 +1629,3 @@ pnp_large:
         Vce, and with reverse-active operation "neither modeled nor permitted"
         (same page) |Vbc| cannot exceed |Vce| while |Vbe| <= |Vce|; both are
         bounded at 5.0 V.
-  schemdraw:
-    element: BJT_PNP
-    category: transistor
-    terminalMap:
-      c: collector
-      b: base
-      e: emitter

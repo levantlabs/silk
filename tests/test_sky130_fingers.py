@@ -15,7 +15,7 @@ FAMILIES = ('nmos1p8', 'nmos1p8_lvt', 'nmos3p3_native', 'nmos5v',
 
 @pytest.fixture
 def pdk():
-    return load_pdk('sky130')
+    return load_pdk('sky130', junction_geometry='pdk_default')
 
 
 def device(pdk, family='nmos1p8', name='mn', **params):
@@ -448,3 +448,547 @@ def test_derived_mapping_guard_survives_copy_and_pickle(pdk, api, transport):
     else:
         text = restored.to_spice()
     assert text.endswith('mult=4\n')
+
+
+@pytest.mark.parametrize('family', FAMILIES)
+@pytest.mark.parametrize('nf, expected', [
+    (1, (1.16, 1.16, 8.58, 8.58)),
+    (2, (.58, 1.16, 4.58, 9.16)),
+    (3, (.7733333333333333, .7733333333333333, 6.493333333333333, 6.493333333333333)),
+    (4, (.58, .87, 5.16, 7.74)),
+])
+def test_junction_geometry(family, nf, expected):
+    dev = device(load_pdk('sky130'), family, w=4, nf=nf)
+    keys = ('ad', 'as', 'pd', 'ps')
+    assert not dev.params.keys() & set(keys)
+    params = dict(token.split('=') for token in dev.to_spice().split() if '=' in token)
+    assert tuple(float(params[key]) for key in keys) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize('api', ['factory', 'legacy'])
+@pytest.mark.parametrize('units, width, area, length', [
+    ('u', 4, .25, .75), ('si', 4e-6, .25e-12, .75e-6),
+])
+@pytest.mark.parametrize('policy', ['estimate', 'pdk_default'])
+def test_junction_overrides_and_live_width(tmp_path, api, units, width, area, length, policy):
+    pdk = load_pdk('sky130', user_units=units, junction_geometry=policy)
+    w = Variable('width', value=width)
+    params = dict(w=w, nf=4, ad=0, ps=length, **{'as': area})
+    mod = Module('sky130', str(tmp_path), 'geom', pdk)
+    if api == 'factory':
+        mod.add(device(pdk, **params))
+    else:
+        mod.add_element(pdk.nmos1p8, 'mn', nets=dict(d='d', g='g', s='0', b='0'),
+                        parameters=params)
+
+    def line():
+        return next(s for s in deck(mod).splitlines() if s.startswith('XMmn '))
+
+    assert 'ad=0 as=0.25 ps=0.75' in line()
+    if policy == 'estimate':
+        assert line().endswith(' pd=5.16')
+        w.value = width / 2
+        assert line().endswith(' pd=3.16')
+    else:
+        assert ' pd=' not in line()
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('api', ['factory', 'legacy'])
+@pytest.mark.parametrize('pdk_name, family', [
+    ('sky130', 'nmos1p8'), ('gf180mcu', 'nmos6p0_nvt'),
+])
+def test_junction_policy_survives_transfers(reverse, api, pdk_name, family):
+    import pickle
+    modes = ['estimate', 'pdk_default']
+    if reverse:
+        modes.reverse()
+    built = []
+    for mode in modes:
+        pdk = load_pdk(pdk_name, junction_geometry=mode)
+        if api == 'factory':
+            dev = device(pdk, family, w=4, nf=4)
+        else:
+            dev = copy.deepcopy(pdk._devices[family])
+            for p, net in zip(dev.pin_list, ('d', 'g', '0', '0')):
+                dev.pin_list[p].net = net
+        built.append((mode, dev))
+    for mode, original in built:
+        for dev in (copy.copy(original), copy.deepcopy(original), pickle.loads(pickle.dumps(original))):
+            line = (dev.to_spice() if api == 'factory'
+                    else pdk.generate_netlist_entry('mn', {'device': dev}))
+            assert (' ad=' in line) == (mode == 'estimate')
+
+
+@pytest.mark.parametrize('api', ['factory', 'legacy'])
+@pytest.mark.parametrize('pdk_name, family, width, tail', [
+    ('sky130', 'nmos1p8', 4, ' ad=0 as=0.87 pd=5.16 ps=7.74\n'),
+    ('gf180mcu', 'nmos6p0_nvt', 4e-6, ' ad=0 as=540f pd=4.72u ps=7.08u\n'),
+])
+def test_junction_geometry_tracks_fault_width(api, pdk_name, family, width, tail):
+    from types import SimpleNamespace
+    from silk.circuit.spice_netlister import _derive_faulted_instance, _derive_faulted_pdk_device
+    pdk = load_pdk(pdk_name)
+    fault = SimpleNamespace(name=None, nets={}, params={'w': width, 'nf': 4})
+    if api == 'factory':
+        original = device(pdk, family, ad=0)
+        line = _derive_faulted_instance(original, fault).to_spice()
+    else:
+        original = copy.deepcopy(pdk._devices[family])
+        for p, net in zip(original.pin_list, ('d', 'g', '0', '0')):
+            original.pin_list[p].net = net
+        original.param_list['ad'].value = 0
+        line = pdk.generate_netlist_entry('mn', {'device': _derive_faulted_pdk_device(original, fault)})
+    assert line.endswith(tail)
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_mixed_junction_policies_use_neutral_wrapper_defaults(tmp_path, reverse):
+    from silk.simulation import Transient
+    estimated = load_pdk('sky130')
+    native = load_pdk('sky130', junction_geometry='pdk_default')
+    mod = Module('sky130', str(tmp_path), 'junction', estimated)
+    devices = [device(estimated, name='estimated', w=4, nf=4),
+               device(native, name='native')]
+    for dev in devices[::-1] if reverse else devices:
+        mod.add(dev)
+    mod.add_sim_type(Transient(step=1e-9, stop=1e-8))
+    mod.save_device_currents = True
+    mod.terminal_current_method = 'ammeter_wrapper'
+    lines = deck(mod).splitlines()
+    header = next(line for line in lines if line.startswith('.subckt amm_'))
+    inner = next(line for line in lines if line.startswith('XMdev '))
+    assert 'ad=0 as=0 pd=0 ps=0' in header
+    assert 'ad={ad} as={as} pd={pd} ps={ps}' in inner
+    assert 'ad=0.58 as=0.87 pd=5.16 ps=7.74' in next(
+        line for line in lines if line.startswith('XMestimated '))
+    assert ' ad=' not in next(line for line in lines if line.startswith('XMnative '))
+
+
+def test_junction_rule_and_policy_schema():
+    from silk.elements.schema import export_schema
+    from silk.pdk import BasePDK
+
+    opt_out = load_pdk('sky130', junction_geometry='pdk_default')
+    with pytest.raises(ValueError, match='junction_geometry'):
+        load_pdk('sky130', junction_geometry='off')
+    with pytest.raises(ValueError, match='junction_geometry'):
+        BasePDK(opt_out.model_list, opt_out.library_location, junction_geometry=None)
+    schema = export_schema(opt_out)
+    assert schema['_library']['junction_geometry'] == 'pdk_default'
+    assert {k for k, v in schema.items() if v.get('junctionGeometry', {}).get('mode') == 'expressions'} == set(FAMILIES)
+    assert {k for k, v in schema.items() if v.get('junctionGeometry', {}).get('mode') == 'model'} == {
+        'nmos20v', 'nmos20v_native', 'nmos20v_zvt', 'nmos20v_iso', 'pmos20v'}
+    assert {k for k, v in export_schema(load_pdk('sg13g2')).items()
+            if v.get('junctionGeometry', {}).get('mode') == 'model'} == {
+                'nmos_lv', 'pmos_lv', 'nmos_hv', 'pmos_hv'}
+    geo = {p['name']: p for p in schema['nmos1p8']['parameters']}
+    assert geo['as']['default'] is None
+    assert geo['as']['quantity'] == 'area'
+    assert geo['ps']['quantity'] == 'length'
+
+
+@pytest.mark.parametrize('bad', [
+    {'constants': []}, {'expressions': {}},
+    {'inputs': {'no_such_param': 'positive_length'}}, {'length_unit': 'n'}, {'inputs': []},
+])
+def test_invalid_junction_catalog(tmp_path, pdk, bad):
+    import yaml
+    from silk.exceptions import PDKError
+    from silk.pdk import BasePDK
+
+    device_spec = yaml.safe_load(Path(pdk.model_list).read_text())['nmos1p8']
+    device_spec['junctionGeometry'].update(bad)
+    path = tmp_path / 'catalog.yaml'
+    path.write_text(yaml.safe_dump({'nmos1p8': device_spec}, sort_keys=False))
+    with pytest.raises(PDKError, match='junctionGeometry'):
+        BasePDK(path, '/dev/null')
+
+
+@pytest.mark.parametrize('backend', ['ngspice', 'xyce'])
+@pytest.mark.parametrize('nf', [None, 1])
+def test_junction_deck_keeps_optional_nf(tmp_path, backend, nf):
+    mod = bench(tmp_path, load_pdk('sky130'), w=4, **({} if nf is None else {'nf': nf}))
+    mod.simulator = backend
+    text = deck(mod)
+    line = next(s for s in text.splitlines() if s.startswith('XMmn '))
+    assert line.endswith(' ad=1.16 as=1.16 pd=8.58 ps=8.58')
+    assert (' nf=' in line) == (nf is not None)
+    assert ('wnflag=' in text) == (backend == 'ngspice' and nf is not None)
+
+
+@pytest.mark.parametrize('api', ['factory', 'legacy'])
+def test_junction_spice_expressions(tmp_path, api):
+    pdk = load_pdk('sky130', user_units='si')
+    params = dict(w='{2 * width}', nf="'n + 1'", **{'as': '{source_area}'})
+    mod = Module('sky130', str(tmp_path), 'symbolic', pdk)
+    if api == 'factory':
+        mod.add(device(pdk, **params))
+    else:
+        with pytest.warns(DeprecationWarning):
+            mod.add_element(pdk.nmos1p8, 'mn', nets=dict(d='d', g='g', s='0', b='0'),
+                            parameters=params)
+    line = next(s for s in deck(mod).splitlines() if s.startswith('XMmn '))
+    assert ' w={2 * width} ' in line
+    assert ' as={source_area} ' in line
+    assert ' ad={floor(((n + 1)+1)/2)*((2 * width)/(n + 1))*0.29}' in line
+    assert ' ps={2*floor(((n + 1)+2)/2)*(((2 * width)/(n + 1))+0.29)}' in line
+
+
+def _worker_junction_policy(pickled, pdk_name, worker_policy):
+    import pickle
+
+    load_pdk(pdk_name, junction_geometry=worker_policy)
+    return pickle.loads(pickled).to_spice()
+
+
+@pytest.mark.parametrize('mode, worker_policy', [
+    ('estimate', 'pdk_default'), ('pdk_default', 'estimate'),
+])
+@pytest.mark.parametrize('pdk_name, family', [
+    ('sky130', 'nmos1p8'), ('gf180mcu', 'nmos6p0_nvt'),
+])
+def test_junction_policy_crosses_spawn_worker(mode, worker_policy, pdk_name, family):
+    import multiprocessing
+    import pickle
+    from concurrent.futures import ProcessPoolExecutor
+
+    original = device(load_pdk(pdk_name, junction_geometry=mode), family, w=4, nf=4)
+    with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context('spawn')) as pool:
+        future = pool.submit(_worker_junction_policy, pickle.dumps(original),
+                             pdk_name, worker_policy)
+        line = future.result(timeout=30)
+    assert line == original.to_spice()
+
+
+@pytest.mark.parametrize('pdk_name, family', [
+    ('sky130', 'nmos1p8'), ('gf180mcu', 'nmos6p0_nvt'),
+])
+def test_same_name_junction_policy_conflict_refuses_merge(tmp_path, pdk_name, family):
+    top = Module(pdk_name, str(tmp_path), 'top', load_pdk(pdk_name))
+    for i, policy in enumerate(('estimate', 'pdk_default')):
+        pdk = load_pdk(pdk_name, junction_geometry=policy)
+        child = Module(pdk_name, str(tmp_path), 'child', pdk, module_name='child')
+        child.define_module_ports({'d': 'out', 'g': 'in'})
+        child.add(device(pdk, family))
+        top.add_module(child, f'u{i}', d=f'd{i}', g='g')
+    with pytest.raises(CircuitError, match='u0.*u1|u1.*u0'):
+        deck(top)
+
+
+@pytest.mark.parametrize('policy', ['estimate', 'pdk_default'])
+@pytest.mark.parametrize('api', ['factory', 'legacy'])
+@pytest.mark.parametrize('value', ['{-1}', '1e309', True, 10**350])
+def test_invalid_junction_overrides_fail_in_both_modes(tmp_path, policy, api, value):
+    pdk = load_pdk('sky130', junction_geometry=policy, user_units='si')
+    mod = Module('sky130', str(tmp_path), 'geometry', pdk)
+    if api == 'factory':
+        mod.add(device(pdk, **{'as': value}))
+    else:
+        with pytest.warns(DeprecationWarning):
+            mod.add_element(pdk.nmos1p8, 'mn', nets=dict(d='d', g='g', s='0', b='0'))
+        mod.elem_dict['mn']['device'].param_list['as'].value = value
+    with pytest.raises(CircuitError, match=r'mn.*\bas\b'):
+        deck(mod)
+
+
+
+@pytest.mark.parametrize('scalar', ['float16', 'float32'])
+def test_junction_estimate_preserves_numpy_width_token(scalar):
+    import numpy as np
+
+    number = getattr(np, scalar)
+    for mode in ('estimate', 'pdk_default'):
+        pdk = load_pdk('sky130', junction_geometry=mode)
+        line = device(pdk, w=number(1.8), ad=number(.25)).to_spice()
+        assert ' w=1.8 ' in line and ' ad=0.25' in line
+        if mode == 'estimate':
+            assert line.endswith(' as=0.522 pd=4.18 ps=4.18\n')
+
+
+def test_junction_estimate_uses_exact_numpy_si_tokens():
+    import numpy as np
+
+    pdk = load_pdk('sky130', user_units='si')
+    line = device(pdk, w=np.float32(4e-6), ad=np.float32(.25e-12)).to_spice()
+    assert line.endswith(' w=4 l=0.15 ad=0.25 as=1.16 pd=8.58 ps=8.58\n')
+
+
+@pytest.mark.parametrize('api', ['factory', 'legacy'])
+@pytest.mark.parametrize('units, expected_width', [('u', '4'), ('si', None)])
+@pytest.mark.parametrize('mode', ['estimate', 'pdk_default'])
+def test_decimal_junction_geometry_tokens(tmp_path, api, units, expected_width, mode):
+    from decimal import Decimal
+
+    pdk = load_pdk('sky130', user_units=units, junction_geometry=mode)
+    mod = Module('sky130', str(tmp_path), 'decimal', pdk)
+    width = Decimal('4' if units == 'u' else '0.000004')
+    area = Decimal('0.25' if units == 'u' else '0.00000000000025')
+    if api == 'factory':
+        mod.add(device(pdk, w=width, ad=area))
+    else:
+        with pytest.warns(DeprecationWarning):
+            mod.add_element(pdk.nmos1p8, 'mn', nets=dict(d='d', g='g', s='0', b='0'),
+                            parameters={'w': width, 'ad': area})
+    line = next(row for row in deck(mod).splitlines() if row.startswith('XMmn '))
+    if expected_width is None:
+        expected_width = '0.000004' if api == 'factory' else '4'
+    assert f' w={expected_width} ' in line and ' ad=0.25' in line
+    if mode == 'estimate':
+        source_area = '1.16' if expected_width == '4' else '1.16u'
+        assert f' as={source_area} ' in line
+
+
+@pytest.mark.parametrize('policy', ['estimate', 'pdk_default'])
+def test_junction_geometry_leaves_layout_area_based_on_channel(policy):
+    from silk.layout.area_model import compute_device_area
+
+    pdk = load_pdk('sky130', junction_geometry=policy)
+    dev = device(pdk, w=4, l=.5, nf=4, m=3, ad=0, ps=100)
+    assert compute_device_area(dev, packing_factor=2, pdk=pdk) == pytest.approx(12)
+
+
+@pytest.mark.parametrize('catalog, family', [('sky130', 'nmos20v'), ('sg13g2', 'nmos_lv')])
+def test_model_owned_junctions_add_no_parameters(catalog, family):
+    for policy in ('estimate', 'pdk_default'):
+        pdk = load_pdk(catalog, junction_geometry=policy)
+        tokens = device(pdk, family).to_spice().split()
+        assert not {'ad', 'as', 'pd', 'ps'} & {t.partition('=')[0] for t in tokens}
+
+
+@pytest.mark.parametrize('api', ['factory', 'legacy'])
+@pytest.mark.parametrize('parameter', ['w', 'ad'])
+@pytest.mark.parametrize('literal', ['NaN', 'Infinity'])
+def test_nonfinite_decimal_junction_input_is_refused(tmp_path, api, parameter, literal):
+    from decimal import Decimal
+
+    pdk = load_pdk('sky130')
+    mod = Module('sky130', str(tmp_path), 'decimal', pdk)
+    value = Decimal(literal)
+    if api == 'factory':
+        mod.add(device(pdk, **{parameter: value}))
+    else:
+        with pytest.warns(DeprecationWarning):
+            mod.add_element(pdk.nmos1p8, 'mn', nets=dict(d='d', g='g', s='0', b='0'),
+                            parameters={parameter: value})
+    with pytest.raises(CircuitError, match=rf'mn.*\b{parameter}\b'):
+        deck(mod)
+
+
+_PRIVATE_FACTOR = 'private_junction_sentinel_ld'
+
+
+def _private_junction_spec():
+    """One self-contained catalog entry with independently chosen equations."""
+    native = dict(minval=0, maxval=-1, default=1, pdk_unit='u')
+    area = dict(minval=0, maxval=-1, default=None, pdk_unit='p',
+                quantity='area', emit_if_supplied=True)
+    perimeter = dict(area, pdk_unit='u', quantity='length')
+    return {
+        'PDKDevice': 'private_fet', 'pinList': dict(d='d', g='g', s='s', b='b'),
+        'paramList': {'wide': native,
+                      'fins': dict(minval=1, maxval=-1, default=2,
+                                   emit_if_supplied=True, strict=True),
+                      'ad': area, 'as': area, 'pd': perimeter, 'ps': perimeter},
+        'junctionGeometry': {
+            'mode': 'expressions', 'source': 'private-symbol:10-13',
+            'length_unit': 'u', 'inputs': dict(wide='positive_length', fins='positive_integer'),
+            'constants': {_PRIVATE_FACTOR: dict(value=.5, quantity='length', pdk_unit='u')},
+            'expressions': {
+                'ps': f'floor((fins+1)/2)*wide+{_PRIVATE_FACTOR}',
+                'pd': f'wide+2*{_PRIVATE_FACTOR}',
+                'as': f'(wide+{_PRIVATE_FACTOR})*{_PRIVATE_FACTOR}',
+                'ad': f'3*wide*{_PRIVATE_FACTOR}/fins',
+            },
+        },
+    }
+
+
+def _write_private_catalog(path, entries=None):
+    import yaml
+
+    path.write_text(yaml.safe_dump(entries or {'generic_fet': _private_junction_spec()}, sort_keys=False))
+    return path
+
+
+@pytest.mark.parametrize('api', ['factory', 'legacy'])
+@pytest.mark.parametrize('units, width', [('u', 4), ('si', 4e-6)])
+def test_private_junction_catalog_is_generic_and_uses_live_units(tmp_path, api, units, width):
+    from silk.pdk import BasePDK
+
+    pdk = BasePDK(_write_private_catalog(tmp_path / 'private.yaml'), '/dev/null', user_units=units)
+    mod = Module('private', str(tmp_path), 'generic', pdk)
+    w = Variable('dimension', value=width)
+    kwargs = {'wide': w, 'as': 0}
+    nets = dict(d='d', g='g', s='0', b='0')
+    if api == 'factory':
+        mod.add(pdk.generic_fet('mn', **nets, **kwargs))
+    else:
+        with pytest.warns(DeprecationWarning):
+            mod.add_element(pdk.generic_fet, 'mn', nets=nets, parameters=kwargs)
+    prefix = 'XMmn d g 0 0 private_fet'
+    assert prefix + ' wide=4 as=0 ad=3 pd=5 ps=4.5\n' in deck(mod)
+    w.value = width / 2
+    assert prefix + ' wide=2 as=0 ad=1.5 pd=3 ps=2.5\n' in deck(mod)
+
+
+@pytest.mark.parametrize('width, fins, expected', [
+    ('{w_param}', 4, 'ad={3*(w_param)*0.5/4} as={((w_param)+0.5)*0.5} '
+     'pd={(w_param)+2*0.5} ps={2*(w_param)+0.5}'),
+    ('4u', 4, 'ad=1.5u as=0.250002 pd=1.000004 ps=0.500008'),
+    (4, '{finger_count}', 'ad={3*4.0*0.5/(finger_count)} as=2.25 pd=5 '
+     'ps={floor(((finger_count)+1)/2)*4.0+0.5}'),
+])
+def test_private_junction_numeric_and_symbolic_tokens(tmp_path, width, fins, expected):
+    from silk.pdk import BasePDK
+
+    pdk = BasePDK(_write_private_catalog(tmp_path / 'private.yaml'), '/dev/null')
+    assert pdk.generic_fet('mn', d='d', g='g', s='0', b='0', wide=width, fins=fins).to_spice().endswith(
+        f' {expected}\n')
+
+
+@pytest.mark.parametrize('field, expression, kwargs', [
+    ('ad', f'wide*{_PRIVATE_FACTOR}/(fins-2)', dict(wide=4, fins=2)),
+    ('ps', '1e308*wide', dict(wide=4)),
+    ('pd', '-wide', dict(wide=4)),
+    ('wide', None, dict(wide='0')),
+    ('fins', None, dict(fins='1.5')),
+])
+def test_private_junction_runtime_errors_name_field(tmp_path, field, expression, kwargs):
+    from silk.pdk import BasePDK
+
+    entry = _private_junction_spec()
+    if expression is not None:
+        entry['junctionGeometry']['expressions'][field] = expression
+    pdk = BasePDK(_write_private_catalog(tmp_path / 'private.yaml', {'generic_fet': entry}), '/dev/null')
+    dev = pdk.generic_fet('mn', d='d', g='g', s='0', b='0', **kwargs)
+    with pytest.raises(CircuitError, match=rf'mn.*\b{field}\b'):
+        dev.to_spice()
+
+
+def test_symbolic_geometry_keeps_large_integral_floor_exact():
+    dev = device(load_pdk('sky130'), w='{width}', nf='20000000000000000')
+    assert dev.to_spice().endswith(
+        ' ad={10000000000000000*((width)/20000000000000000)*0.29}'
+        ' as={10000000000000001*((width)/20000000000000000)*0.29}'
+        ' pd={2*10000000000000000*(((width)/20000000000000000)+0.29)}'
+        ' ps={2*10000000000000001*(((width)/20000000000000000)+0.29)}\n')
+
+
+def test_private_junction_literal_spelling_in_symbolic_card(tmp_path):
+    from silk.pdk import BasePDK
+
+    entry = _private_junction_spec()
+    entry['junctionGeometry']['expressions']['ad'] = f'(0x3+1_000)*wide*{_PRIVATE_FACTOR}/fins'
+    path = _write_private_catalog(tmp_path / 'private.yaml', {'generic_fet': entry})
+    pdk = BasePDK(path, '/dev/null')
+    dev = pdk.generic_fet('mn', d='d', g='g', s='0', b='0', wide='{width}')
+    assert ' ad={(3+1000)*(width)*0.5/2} ' in dev.to_spice()
+
+
+def _private_layout_spec():
+    return {
+        'PDKDevice': 'private_transistor',
+        'pinList': {'d': 'drain', 'g': 'gate', 's': 'source', 'b': 'bulk'},
+        'paramList': {
+            name: {'default': 1.0, 'minval': 0, 'maxval': -1, 'pdk_unit': 'u'}
+            for name in ('w', 'l')
+        },
+        'layoutGeometry': {
+            'mode': 'expressions',
+            'source': 'private-layout-source',
+            'length_unit': 'u',
+            'inputs': {'w': 'positive_length', 'l': 'positive_length'},
+            'constants': {'private_landing': {'value': 0.789123, 'quantity': 'length', 'pdk_unit': 'u'}},
+            'expressions': {'area': 'w * (l + private_landing)'},
+        },
+    }
+
+
+@pytest.mark.parametrize('api', ['factory', 'legacy'])
+@pytest.mark.parametrize('policy', ['estimate', 'pdk_default'])
+@pytest.mark.parametrize('param, number', [
+    ('w', .3), ('w', .42), ('w', -1), ('l', 0), ('m', 1.5), ('w', 1e6),
+])
+def test_numpy_generic_constraints_match_python(tmp_path, capsys, api, policy, param, number):
+    import numpy as np
+
+    pdk = load_pdk('sky130', junction_geometry=policy)
+
+    def result(value):
+        mod = Module('sky130', str(tmp_path), 'scalar', pdk)
+        if api == 'factory':
+            mod.add(device(pdk, **{param: value}))
+        else:
+            with pytest.warns(DeprecationWarning):
+                mod.add_element(pdk.nmos1p8, 'mn', nets=dict(d='d', g='g', s='0', b='0'),
+                                parameters={param: value})
+        capsys.readouterr()
+        try:
+            outcome = next(line for line in deck(mod).splitlines() if line.startswith('XMmn '))
+        except CircuitError as exc:
+            outcome = (type(exc), str(exc))
+        warnings = [line for line in capsys.readouterr().out.splitlines()
+                    if line.startswith('WARNING:')]
+        return outcome, warnings
+
+    assert result(np.float32(number)) == result(number)
+
+
+@pytest.mark.parametrize('api', ['factory', 'legacy'])
+@pytest.mark.parametrize('units', ['u', 'si'])
+@pytest.mark.parametrize('kind', ['float16', 'float32', 'float64', 'int32', 'uint64'])
+@pytest.mark.parametrize('entry', ['direct', 'variable', 'update'])
+def test_numpy_parameter_emission_and_storage(tmp_path, api, units, kind, entry):
+    import numpy as np
+
+    from silk.db.structure_tracker import CircuitStructureTracker
+
+    pdk = load_pdk('sky130', user_units=units, junction_geometry='pdk_default')
+    dtype = getattr(np, kind)
+    # Integral SI widths are valid because the catalog leaves width unbounded above.
+    value = dtype(4e-6 if units == 'si' and kind.startswith('float') else 4)
+    if kind in ('float16', 'float32'):
+        native = float(str(value))
+    elif kind == 'float64':
+        native = float(value)
+    else:
+        native = int(value)
+
+    def build(width):
+        mod = Module('sky130', str(tmp_path), 'scalar', pdk)
+        supplied = {} if entry == 'update' else {
+            'w': Variable('width', width) if entry == 'variable' else width,
+        }
+        if api == 'factory':
+            mod.add(device(pdk, **supplied))
+        else:
+            with pytest.warns(DeprecationWarning):
+                mod.add_element(pdk.nmos1p8, 'mn', nets=dict(d='d', g='g', s='0', b='0'),
+                                parameters=supplied)
+        if entry == 'update':
+            mod._element_mgr.update_element('mn', ['w'], [width])
+        return mod
+
+    actual, expected = build(value), build(native)
+    dev = actual.elem_dict['mn']['device']
+    stored = dev.params['w'] if api == 'factory' else dev.param_list['w'].value
+    wraps_numeric = api == 'legacy' and isinstance(value, (int, float))
+    assert isinstance(stored, Variable) == (entry == 'variable' or wraps_numeric)
+    assert type(stored.value if isinstance(stored, Variable) else stored) is dtype
+    assert [line for line in deck(actual).splitlines() if line.startswith('XMmn ')] == [
+        line for line in deck(expected).splitlines() if line.startswith('XMmn ')
+    ]
+    tracker = CircuitStructureTracker(None, None)
+    assert tracker.extract_structure(actual) == tracker.extract_structure(expected)
+
+
+def test_layout_refuses_boolean_width(pdk):
+    import numpy as np
+
+    from silk.layout.area_model import compute_device_area
+    from silk.pdk.basepdk import ValidationError
+
+    for width in (True, np.bool_(True)):
+        with pytest.raises(ValidationError, match='requires resolved, finite positive W'):
+            compute_device_area(device(pdk, w=width), packing_factor=2, pdk=pdk)

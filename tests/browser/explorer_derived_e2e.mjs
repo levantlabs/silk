@@ -66,7 +66,7 @@ try {
         SILK_WAVEFORM_CORE.build_pyramid = (...args) => {
             const result = build(...args); built.push(result); return result;
         };
-        window.loadFixture = async (n = 4) => {
+        window.loadFixture = async (n = 4, inverseTime = false) => {
             const x = Float64Array.from({length: n}, (_, i) => i);
             const signal = (name, unit, values) => ({name, unit, type: 'fixture', part: null,
                 group: null, nonfinite: values.filter(v => !Number.isFinite(v)).length,
@@ -85,6 +85,16 @@ try {
                     x: {name: 'time', unit: 's', levels: [{stride: 1, n, dt: 'f64', x}]},
                     signals: [signal('other', 'V', [7])],
                 }]};
+            if (inverseTime) {
+                x[2] = 1 + 1 / 1024;
+                const plot = input.plots[0];
+                plot.complex = true;
+                plot.signals.push(
+                    {...signal('gm (mag)', 'S', [6]), group: 'gm', part: 'mag'},
+                    {...signal('gm (phase)', 'deg', [0]), group: 'gm', part: 'phase'},
+                    signal('cgg', 'F', [5e-9]), signal('clock', 'Hz', [4]),
+                );
+            }
             await silkView.load(input);
             await command('clearPanel', {panel: 0});
         };
@@ -532,6 +542,51 @@ try {
     assert.ok(clicked, 'AC part exposes integral context-menu operation');
     await page.waitForFunction(() => charts.some(u => u.root.isConnected &&
         u.series.some(s => s.label === 'integral(v(out)) (phase)')));
+    const unitTraces = await page.evaluate(async () => {
+        await loadFixture(4, true);
+        const ft = await derive('quotient', ['gm', 'cgg'], {name: 'ft'});
+        const power = await derive('product', ['v(top.a)', 'i(load)']);
+        const charge = await derive('integral', ['i(load)']);
+        const slew = await derive('derivative', ['v(top.a)']);
+        const voltage = await derive('integral', [slew.name]);
+        const names = [ft.name + ' (mag)', ft.name + ' (phase)',
+            power.name, charge.name, slew.name, voltage.name, 'clock'];
+        await command('addSignal', {panel: 0, signals: names});
+        await command('placeCursor', {which: 'A', x: 1});
+        await command('placeCursor', {which: 'B', x: 1 + 1 / 1024});
+        await command('addMarker', {name: 'Measure', x: 1});
+        return names;
+    });
+    const marker = await page.$$eval('[data-silk="markers-table"] tr', rows => {
+        const names = Array.from(rows[0].cells, cell => cell.textContent);
+        const row = Array.from(rows).find(r => r.cells[0].textContent === 'Measure');
+        return Object.fromEntries(names.map((name, i) => [name, row.cells[i].textContent]));
+    });
+    assert.equal(marker[unitTraces[0]], '1.200×10⁹ s⁻¹ (S/F)');
+    assert.equal(marker[unitTraces[1]], '0 deg');
+    assert.equal(marker.x, '1.000 s');
+    assert.equal(await page.$eval('.cursor-readout-extra', node => node.textContent),
+        'Δx=976.6 µs   1/Δx=1.024×10³ s⁻¹');
+    const legend = await page.$$eval('.chip .cname', nodes => nodes.map(node =>
+        node.textContent + (node.nextSibling.nodeType === Node.TEXT_NODE ? node.nextSibling.textContent : '')));
+    assert.deepEqual(legend, [unitTraces[0] + ' [s⁻¹ (S/F)]', ...unitTraces.slice(1)]);
+    const readouts = await page.$$eval('.panel-table tr', rows => rows.slice(1).map(row =>
+        Array.from(row.querySelectorAll('td'), cell => cell.textContent)));
+    assert.equal(readouts.find(row => row[0] === unitTraces[0])[1], '1.200×10⁹ s⁻¹ (S/F)');
+    for (const [index, unit] of ['s⁻¹ (S/F)', 'deg', 'W', 'C', 'V/s', 'V', 'Hz'].entries()) {
+        const values = readouts.find(row => row[0] === unitTraces[index]).slice(1);
+        assert.ok(values.slice(0, 6).every(value => /^-?\d/.test(value) && value.endsWith(unit)), values);
+        if (index > 0) assert.ok(values.every(value => !value.includes('(')), values);
+    }
+    await page.evaluate(async () => {
+        input.plots[1].x.unit = 'V';
+        await silkView.load(input);
+        await command('setPlot', {index: 1});
+        await command('placeCursor', {which: 'A', x: 1});
+        await command('placeCursor', {which: 'B', x: 1 + 1 / 1024});
+    });
+    assert.equal(await page.$eval('.cursor-readout-extra', node => node.textContent),
+        'Δx=976.6 µV   1/Δx=1.024 k/V');
     assert.deepEqual(errors, []);
     console.log('Derived signal arithmetic, identity, units, picker, readouts, exports and level-0 pyramid: PASS');
 } finally {

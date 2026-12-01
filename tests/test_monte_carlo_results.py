@@ -453,3 +453,113 @@ def test_corner_summary_names_floor_verdicts_and_informational_pooled_yield():
     assert 'corner=tt: 4 run, 0 failed, 4 used — PASS' in text
     assert 'aggregate yield gain > 1: 0.875' in text
     assert '(informational)' in text
+
+
+@pytest.mark.parametrize(('k', 'n', 'lower', 'upper'), [
+    (0, 10, 0.0, 0.25886555089305228268),
+    (10, 10, 0.74113444910694771732, 1.0),
+    (3, 10, 0.08726443391415030637, 0.60662421610541342555),
+    (197, 200, 0.96169029150143065265, 0.99589938666493008805),
+])
+def test_exact_binomial_bounds(k, n, lower, upper):
+    from silk.circuit.monte_carlo import clopper_pearson_bound
+
+    lo = clopper_pearson_bound(k, n, alpha=.05, side='lower')
+    hi = clopper_pearson_bound(k, n, alpha=.05, side='upper')
+    assert lo == pytest.approx(lower, rel=1e-14)
+    assert hi == pytest.approx(upper, rel=1e-14)
+
+
+@pytest.mark.parametrize(('k', 'n', 'alpha', 'side', 'argument'), [
+    (True, 2, .05, 'lower', 'k'),
+    (0, True, .05, 'lower', 'n'),
+    (0, -1, .05, 'lower', 'n'),
+    (1, 0, .05, 'lower', 'k'),
+    (0.0, 2, .05, 'lower', 'k'),
+    (0, 2, True, 'lower', 'alpha'),
+    (0, 2, 0, 'lower', 'alpha'),
+    (0, 2, math.nan, 'lower', 'alpha'),
+    (0, 2, .05, 'both', 'side'),
+])
+def test_exact_binomial_bound_rejects_invalid_inputs(k, n, alpha, side, argument):
+    from silk.circuit.monte_carlo import clopper_pearson_bound
+
+    with pytest.raises(MonteCarloError, match=rf'\b{argument}\b'):
+        clopper_pearson_bound(k, n, alpha=alpha, side=side)
+
+
+def test_exact_binomial_bound_handles_extreme_tails():
+    from decimal import Decimal, localcontext
+    from silk.circuit.monte_carlo import clopper_pearson_bound
+
+    assert math.isnan(clopper_pearson_bound(0, 0, alpha=.05, side='upper'))
+    all_pass = clopper_pearson_bound(200, 200, alpha=.05, side='lower')
+    assert all_pass == pytest.approx(.9851329608)
+    assert all_pass < .99
+    n = 10**6
+    alpha = 1e-300
+    lo = clopper_pearson_bound(np.int64(n), n, alpha=alpha, side='lower')
+    hi = clopper_pearson_bound(0, n, alpha=alpha, side='upper')
+    with localcontext() as ctx:
+        ctx.prec = 80
+        exact = Decimal.from_float(alpha) ** (Decimal(1) / n)
+        assert Decimal.from_float(lo) <= exact
+        assert Decimal.from_float(hi) >= 1 - exact
+        assert math.nextafter(lo, math.inf) >= float(exact)
+        assert math.nextafter(hi, 0) <= float(1 - exact)
+
+    lower = [clopper_pearson_bound(k, 20, alpha=alpha, side='lower')
+             for k in range(1, 20)]
+    assert all(a < b for a, b in zip(lower, lower[1:]))
+    upper = clopper_pearson_bound(12, 20, alpha=.001, side='upper')
+    lower = clopper_pearson_bound(8, 20, alpha=.001, side='lower')
+    assert upper + lower == pytest.approx(1, abs=1e-15)
+
+
+def test_joint_checks_require_simultaneous_passes_and_count_executed_failures():
+    from silk.circuit.monte_carlo import _joint_check_counts
+
+    def row(index, status, a='PASS', b='PASS'):
+        return {'run.key': ('tt', index), 'run.status': status,
+                'check.a': a, 'check.b': b}
+
+    rows = [row(0, 'PASS'), row(1, 'PASS', a='FAIL'),
+            row(2, 'PASS', b='FAIL'), row(3, 'FAIL'),
+            row(4, 'UNAVAILABLE'), row(0, 'PASS')]
+    assert _joint_check_counts(rows, ['a', 'b']) == {
+        'successes': 1, 'trials': 4, 'missing': [('tt', 4)],
+    }
+
+
+def test_optimizer_fixed_look_tail_allocations_are_conservative():
+    from decimal import Decimal, localcontext
+    from silk import Variable
+    from silk.circuit.monte_carlo import clopper_pearson_bound
+    from silk.optimize import Optimizer, VariableSpace
+
+    width = Variable('width', value=1, bounds=(1, 2))
+    opt = Optimizer(None, VariableSpace([width]))
+    opt.add_constraint(None, statistic='yield', min=.95, confidence=.95)
+    looks = (20, 60, 200)
+    targets = [(None, {'report_key': 'yield', 'samples': [
+        {'key': (point, 0), 'base_seed': None, 'seed': point + 1}
+        for point in range(45)]})]
+
+    with localcontext() as ctx:
+        ctx.prec = 65
+        exact = Decimal(1) - Decimal.from_float(.95)
+        for j in (1, 2):
+            invocation = dict(confidence=.95, count=20, allocation=None, prior=set(),
+                              used=set(), contract=None, sample_counts=looks)
+            alphas = []
+            for candidate in range(20):
+                cert = opt._mc_candidate_allocation(invocation, candidate, targets)
+                assert cert['call_index'] == j and cert['candidate_count'] == 20
+                assert cert['tail_count'] == 45
+                alphas.extend(Decimal.from_float(tail['alpha']) for tail in cert['tails'])
+            assert sum(alphas) * len(looks) <= exact / (j * (j + 1))
+            assert float(sum(alphas) * len(looks)) == pytest.approx(.05 / (j * (j + 1)))
+            if j == 1:
+                lower = clopper_pearson_bound(200, 200, alpha=float(alphas[0]), side='lower')
+                assert lower == pytest.approx(.943697666633, abs=1e-12, rel=0)
+                assert lower < .95

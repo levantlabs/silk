@@ -109,10 +109,10 @@ class TestDesignObject:
     def test_layout_estimate_uses_micron_geometry(self, tmp_path):
         """The factory-built devices must estimate a µm-scale footprint (the
         area-model unit bug this walkthrough exposed made it 1e12 too big)."""
-        from silk.layout import estimate_layout
+        from silk.layout import RoutingModel, estimate_layout
         mod, _tests = dl.build_sampling_buffer(dl.size_from_intent(),
                                                work_dir=str(tmp_path))
-        est = estimate_layout(mod, dl.MET1)
+        est = estimate_layout(mod, RoutingModel.from_pdk(mod.pdk_details), return_net='VSS')
         assert 1.0 < est.nets['VOUT'].length < 100.0
         assert est.nets['VOUT'].c < 10.0                      # fF
 
@@ -143,20 +143,21 @@ def test_walkthrough_end_to_end(tmp_path):
     assert restored.current_set_id
     assert restored.current_count > 0 and restored.measurement_count == 1
 
-    # Restored currents drove EM sizing above min width on the two internal
-    # nets; port nets stayed at min width by design.
-    em = summary['em']
+    # Current evidence survives restore; sourced routing uses minimum width.
+    routing = summary['routing']
+    layout = summary['layout']
+    assert layout.return_net == 'VSS'
+    assert layout.capacitance_basis == 'area_plus_fringe'
     for net in ('tail', 'vint'):
-        assert em[net]['peak_a'] is not None
-        assert em[net]['width_um'] == pytest.approx(
-            min(dl.MET1.max_width, em[net]['peak_a'] / dl.MET1.j_max))
-        assert em[net]['width_um'] > dl.MET1.min_width
+        assert routing[net]['peak_a'] is not None
+    assert routing['tail']['peak_a'] == pytest.approx(prov[dl.T_STEP_LIGHT]['tail_peak_a'])
     for net in ('VOUT', 'VDD', 'VSS', 'VINP', 'VINM', 'IBIAS'):
-        assert em[net]['peak_a'] is None
-        assert em[net]['width_um'] == pytest.approx(dl.MET1.min_width)
+        assert routing[net]['peak_a'] is None
+    for net in layout.nets.values():
+        assert net.width == pytest.approx(0.14)
+        assert net.c == pytest.approx(net.c_area + net.c_fringe)
 
-    # Injected parasitics changed a measured result in the physical direction
-    # and by more than the sweep's 1.2 % grid (measured ~7.7 %).
+    # Sourced capacitance should lower bandwidth by more than the sweep resolution.
     bw_pre, bw_post = summary['bw_pre_hz'], summary['bw_post_hz']
     assert bw_pre > dl.INTENT['bw_hz_min']
     drop = (bw_pre - bw_post) / bw_pre
@@ -182,7 +183,7 @@ def test_walkthrough_end_to_end(tmp_path):
                         'bw_post_layout': 'PASS'}
     netlist = open(summary['netlist_path']).read()
     assert netlist.startswith('.subckt sampling_buffer ')
-    assert 'R__par_R_VOUT' in netlist and 'XMM1 ' in netlist
+    assert 'C__par_C_VOUT VOUT VSS ' in netlist and 'XMM1 ' in netlist
 
 
 # --------------------------------------------------------------------------- #
@@ -217,8 +218,28 @@ def test_walkthrough_runs_from_installed_wheel(tmp_path):
         [sys.executable, '-m', 'silk.examples.design_loop_walkthrough', str(out)],
         cwd=str(cwd), env=env, capture_output=True, text=True, timeout=900)
     assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-3000:]
-    assert 'EM: above min width' in run.stdout
+    assert 'Routing uses PDK minimum widths. Capacitance reference: VSS.' in run.stdout
     assert 'EvidenceMismatchError' in run.stdout
     assert run.stdout.rstrip().splitlines()[-1].startswith('Done.')
     assert (out / 'sampling_buffer_post_layout.cir').stat().st_size > 0
     assert (out / 'report_post_layout.html').stat().st_size > 0
+
+
+def test_layout_feedback_uses_the_design_pdk(tmp_path, monkeypatch):
+    from silk.layout import RoutingModel
+
+    mod, tests = dl.build_sampling_buffer(dl.size_from_intent(), work_dir=str(tmp_path))
+    expected = RoutingModel.from_pdk(mod.pdk_details)
+
+    class ReachedEstimate(Exception):
+        pass
+
+    def check_estimate(module, model, *, return_net=None):
+        assert module is mod
+        assert model.id == expected.id
+        assert return_net == 'VSS'
+        raise ReachedEstimate
+
+    monkeypatch.setattr(dl, 'estimate_layout', check_estimate)
+    with pytest.raises(ReachedEstimate):
+        dl.layout_feedback(mod, tests, {}, None, None, None, str(tmp_path))

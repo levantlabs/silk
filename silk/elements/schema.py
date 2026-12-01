@@ -147,7 +147,9 @@ def device_schema(cls) -> dict:
     dict
         Keys: ``name``, ``is_pdk_device``, ``pdk_model``, ``spice_prefix``,
         ``category``, ``pins``, ``parameters``, ``code_template``,
-        ``source_class``. Source entries (those with a truthy
+        ``source_class``. Catalog devices also carry ``derivedParams`` or
+        ``junctionGeometry`` when their catalog declares them. Junction geometry
+        exposes only its mode. Source entries (those with a truthy
         ``source_class``) additionally carry ``symbol``, ``waveforms``, and
         ``waveform_exclusive``; for these, the base ``parameters`` and
         ``code_template`` are overridden — ``parameters`` becomes the
@@ -163,6 +165,7 @@ def device_schema(cls) -> dict:
                if hasattr(cls, '_pin_descriptions') else pin_name
         pins.append({"name": pin_name, "description": desc})
 
+    emission = getattr(cls, '_emission_spec', {})
     parameters = []
     for param_name in cls._param_names:
         constraint = cls._param_constraints.get(param_name)
@@ -177,7 +180,11 @@ def device_schema(cls) -> dict:
             entry["unit"]    = None
             entry["min"]     = None
             entry["max"]     = None
-        rule = getattr(cls, '_emission_spec', {}).get('paramList', {}).get(param_name, {})
+        rule = emission.get('paramList', {}).get(param_name, {})
+        if param_name in emission.get('junction_outputs', ()):
+            entry['quantity'] = rule['quantity']
+        if 'allowed' in rule:
+            entry['allowed'] = list(rule['allowed'])
         if rule.get('emit_if_supplied'):
             entry['emit_if_supplied'] = True
         parameters.append(entry)
@@ -215,9 +222,15 @@ def device_schema(cls) -> dict:
         "code_template":  code_template,
         "source_class":   getattr(cls, '_source_class', None),
     }
-    derived = getattr(cls, '_emission_spec', {}).get('derivedParams')
+    derived = emission.get('derivedParams')
     if derived:
         result['derivedParams'] = derived
+    junction_rule = emission.get('junctionGeometry')
+    if junction_rule:
+        result['junctionGeometry'] = {'mode': junction_rule['mode']}
+    layout_rule = emission.get('layoutGeometry')
+    if layout_rule:
+        result['layoutGeometry'] = {'mode': layout_rule['mode']}
     if result["source_class"]:
         result.update(_source_catalog_fields(result["source_class"], pins))
     return result
@@ -373,11 +386,16 @@ def export_schema(source, include_metadata: bool = True) -> dict:
             continue
         result[name] = device_schema(cls)
 
-    if include_metadata and getattr(source, 'corners', None):
+    from silk.pdk.basepdk import BasePDK
+    if include_metadata and isinstance(source, BasePDK):
+        has_routing = getattr(source, '_routing_details', None) is not None
         result['_library'] = {
             'pdk_name': getattr(source, 'pdk_name', None),
             'default_corner': getattr(source, 'default_corner', None),
+            'junction_geometry': source.junction_geometry,
             'corners': source.corners,
+            'routing_available': has_routing,
+            'routing_model_kind': 'area_plus_fringe' if has_routing else None,
         }
 
     if include_metadata:

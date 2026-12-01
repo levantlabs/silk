@@ -9,6 +9,7 @@ there is no separate per-simulator Signal registry.
 import math
 import re
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -17,6 +18,9 @@ from silk.utils._utils import _fmt
 from silk.simulation.analysis import Transient, AC, DC, Noise, Op
 from silk.simulation.run_files import RunFiles
 from silk.exceptions import NotSupportedError
+
+
+_capture_measurement_waveforms = ContextVar('_capture_measurement_waveforms', default=None)
 
 
 # Terminal-current vector suffixes ngspice emits under `savecurrents`
@@ -33,12 +37,7 @@ DEVICE_OP_PARAMS = (
     'cgg', 'cgs', 'cgd', 'cgso', 'cgdo', 'cgbo', 'capbd', 'capbs',
 )
 
-#: The fixed subset, verified on Xyce 7.10, of :data:`DEVICE_OP_PARAMS` Xyce's
-#: ``N(<dev>:PARAM)``/``ID(<dev>)`` forms expose at all. ``gmbs`` and every
-#: capacitance (``cgg``/``cgs``/``cgd``/``cgso``/``cgdo``/``cgbo``) are
-#: confirmed UNAVAILABLE ("Function or variable ... " refusal, measured
-#: directly) — not a documentation gap, a real absence. Order is the
-#: :data:`DEVICE_OP_PARAMS` subsequence, not semantic.
+#: Operating-point parameters Silk currently reads on Xyce, verified on 7.10.
 XYCE_OP_CAPABILITY = tuple(
     p for p in DEVICE_OP_PARAMS
     if p in {'id', 'vgs', 'vds', 'vbs', 'vth', 'vdsat', 'gm', 'gds'}
@@ -76,16 +75,21 @@ _CHECKVALID_WARNING = re.compile(
     re.MULTILINE)
 
 
-def _checkvalid_warned(raw, vector_name: str) -> bool:
-    """True if THIS run's own ngspice log recorded a ``Warning from
-    checkvalid: vector <vector_name> is not available or has zero
-    length.`` line.
+def _ngspice_device_vector_name(name):
+    name = name.lower()
+    if name.startswith(('i(@', 'v(@')) and name.endswith(')'):
+        return name[2:-1]
+    return name
+
+
+def _checkvalid_vectors(raw) -> set:
+    """Names reported unavailable or zero-length in the run's ngspice log.
 
     Build-time finding: ngspice can populate such a vector with a filler
     ``0.`` (length 1, never actually zero-length) while still printing
     this exact warning — vector *length* alone cannot tell a genuine 0
-    apart from this filler, so every read checks the log too. Silent
-    (returns ``False``) when there is no log to check — an externally
+    apart from this filler, so reads check the log too. Returns an empty set
+    when there is no log to check — an externally
     supplied :class:`RawResult`, or a backend/launch mode with no log
     file — so a probe never fails *because* it cannot find a log; it
     only ever fails because the log it DOES have says so.
@@ -93,17 +97,41 @@ def _checkvalid_warned(raw, vector_name: str) -> bool:
     from silk.simulation.generation import artifact_read
     with artifact_read(raw, 'logfile_path') as log_path:
         if log_path is None:
-            return False
+            return set()
         try:
             text = Path(log_path).read_text(errors='replace')
         except OSError as exc:
             if getattr(raw, '_generation', None) is not None:
                 from silk.exceptions import SimulationError
                 raise SimulationError(f'Cannot read retained log {log_path!r}: {exc}') from exc
-            return False
-    target = vector_name.lower()
-    return any(m.group(1).lower() == target
-              for m in _CHECKVALID_WARNING.finditer(text))
+            return set()
+    return {_ngspice_device_vector_name(match.group(1))
+            for match in _CHECKVALID_WARNING.finditer(text)}
+
+
+def _checkvalid_warned(raw, vector_name: str) -> bool:
+    return _ngspice_device_vector_name(vector_name) in _checkvalid_vectors(raw)
+
+
+def _probe_physical_param(address, param):
+    from silk.circuit.modules_results import _device_op_aliases
+
+    return _device_op_aliases(getattr(address, 'device', None)).get(param, param)
+
+
+def _ngspice_probe_matches(vectors, address, token, param):
+    if getattr(address, 'has_backend_path', False):
+        expected = address.vector_name('ngspice', param).lower()
+        return [vec for vec in vectors if _ngspice_device_vector_name(vec.name) == expected]
+    tail = f'[{_probe_physical_param(address, param)}]'
+    matches = []
+    for vec in vectors:
+        inner = _ngspice_device_vector_name(vec.name)
+        if inner.startswith('@') and inner.endswith(tail):
+            body = inner[1:-len(tail)]
+            if _contiguous_sublist(token, body.split('.')):
+                matches.append(vec)
+    return matches
 
 
 def _ngspice_provided_device_params(raw, plot, address, exclude_param) -> list:
@@ -116,24 +144,17 @@ def _ngspice_provided_device_params(raw, plot, address, exclude_param) -> list:
     leaf = address.leaf.lower()
     path = address.instance_path.lower().strip('.')
     token = (path.split('.') if path else []) + [leaf]
+    unavailable = None
     provided = []
     for candidate in DEVICE_OP_PARAMS:
         if candidate == exclude_param:
             continue
-        ctail = f'[{candidate}]'
-        cmatches = []
-        for vec in plot.vectors:
-            inner = vec.name.lower()
-            if (inner.startswith('i(') or inner.startswith('v(')) and inner.endswith(')'):
-                inner = inner[2:-1]
-            if not inner.startswith('@') or not inner.endswith(ctail):
-                continue
-            body = inner[1:-len(ctail)]
-            if _contiguous_sublist(token, body.split('.')):
-                cmatches.append(vec)
-        if (len(cmatches) == 1 and len(cmatches[0].data)
-                and not _checkvalid_warned(raw, cmatches[0].name)):
-            provided.append(candidate)
+        cmatches = _ngspice_probe_matches(plot.vectors, address, token, candidate)
+        if len(cmatches) == 1 and len(cmatches[0].data):
+            if unavailable is None:
+                unavailable = _checkvalid_vectors(raw)
+            if _ngspice_device_vector_name(cmatches[0].name) not in unavailable:
+                provided.append(candidate)
     return provided
 
 
@@ -826,6 +847,13 @@ class SimulatorBackend(ABC):
             return raw
         except BaseException as exc:
             from silk.simulation.generation import abandon, publish_failure_log
+            measurement_cleanup = _capture_measurement_waveforms.get()
+            if (measurement_cleanup is not None and generation is not None
+                    and getattr(generation, 'launched', False)):
+                exc._silk_measurement_launched = True
+                if measurement_cleanup:
+                    from silk.simulation.generation import _capture_waveforms
+                    exc._silk_measurement_waveforms = _capture_waveforms(generation=generation)
             publish_failure_log(generation, exc)
             abandon(generation)
             raise
@@ -1299,7 +1327,8 @@ class SpiceBackend(SimulatorBackend):
         raise NotSupportedError(
             f"{type(self).__name__} does not support ammeter terminal currents.")
 
-    def device_op_vectors(self, raw, instance_path, leaf_name, polarity=None) -> dict:
+    def device_op_vectors(self, raw, instance_path, leaf_name, polarity=None, *,
+                          aliases=None, internal=None) -> dict:
         """Map each operating-point parameter to its value for one emitted MOS device.
 
         Values are read from the rawfile's dedicated operating-point plot
@@ -1319,6 +1348,10 @@ class SpiceBackend(SimulatorBackend):
             ``id`` reading is not already sign-normalised to the positive
             magnitude convention. Ignored by ngspice, whose readings are
             already normalised.
+        aliases : dict of str to str, optional
+            Canonical parameter names mapped to saved simulator identifiers.
+        internal : str, optional
+            Selected backend-specific inner instance path.
 
         Returns
         -------
@@ -1528,7 +1561,8 @@ class NgspiceBackend(SpiceBackend):
         names = {raw.native.vectors[i].name.lower() for i in range(raw.native.nvars)}
         return target if target in names else None
 
-    def device_op_vectors(self, raw, instance_path, leaf_name, polarity=None) -> dict:
+    def device_op_vectors(self, raw, instance_path, leaf_name, polarity=None, *,
+                          aliases=None, internal=None) -> dict:
         # polarity is accepted for interface parity with the base signature
         # but unused: ngspice's own '@' vectors already read PMOS id/vgs/vds
         # as positive source-referenced magnitudes (TASK-330.1's spike), so
@@ -1543,33 +1577,37 @@ class NgspiceBackend(SpiceBackend):
         out = {}
         match_counts = {}
         candidates = set()
+        unavailable = None
+        aliases = aliases or {}
+        from silk.circuit.modules_results import ngspice_device_op_line
         for param in DEVICE_OP_PARAMS:
-            tail = f'[{param}]'
+            physical = aliases.get(param, param)
+            tail = f'[{physical}]'
+            expected = (ngspice_device_op_line(instance_path, leaf_name, internal, physical).lower()
+                        if internal else None)
             matches = []
             for vec in plot.vectors:
-                inner = vec.name.lower()
-                # Wrapper spelling is param-type-dependent (TASK-330.3 probe):
-                # 'id' comes back i(@...), five voltage-type params
-                # (vgs/vds/vbs/vdsat/vth) come back v(@...), the rest (gm/gds/
-                # gmbs, the capacitances) stay bare '@...'. Strip either wrapper
-                # before matching; a param never wears both.
-                if (inner.startswith('i(') or inner.startswith('v(')) and inner.endswith(')'):
-                    inner = inner[2:-1]
+                inner = _ngspice_device_vector_name(vec.name)
+                if expected:
+                    if inner == expected:
+                        matches.append(vec)
+                    continue
                 if not inner.startswith('@') or not inner.endswith(tail):
                     continue
                 body = inner[1:-len(tail)]           # strip '@' and '[param]'
-                if body.startswith('m.') and body.split('.')[1:1 + len(token)] == token:
+                device_type, *placement = body.split('.')
+                if (len(device_type) == 1 and 'a' <= device_type <= 'z'
+                        and placement[:len(token)] == token):
                     matches.append(vec)
             match_counts[param] = len(matches)
             if len(matches) > 1:
                 candidates.update(v.name for v in matches)
+            out[param] = float('nan')
             if len(matches) == 1 and len(matches[0].data):
-                out[param] = float(matches[0].data[0].real)
-            else:
-                # 0 matches (absent), >1 (ambiguous), or a zero-length vector
-                # (measured for sky130 BSIM4's cgdo/cgso, TASK-330.1) — all
-                # "unreadable", never a missing key and never a silent 0.
-                out[param] = float('nan')
+                if unavailable is None:
+                    unavailable = _checkvalid_vectors(raw)
+                if _ngspice_device_vector_name(matches[0].name) not in unavailable:
+                    out[param] = float(matches[0].data[0].real)
         # TASK-439: a declared device the matcher cannot find at all (every
         # parameter has 0 matches) or finds ambiguously (any parameter has
         # >1) yields nan rows; say so instead of failing silently. A single
@@ -1625,24 +1663,14 @@ class NgspiceBackend(SpiceBackend):
         leaf = address.leaf.lower()
         path = address.instance_path.lower().strip('.')
         token = (path.split('.') if path else []) + [leaf]
-        tail = f'[{param}]'
-        matches = []
-        for vec in plot.vectors:
-            inner = vec.name.lower()
-            if (inner.startswith('i(') or inner.startswith('v(')) and inner.endswith(')'):
-                inner = inner[2:-1]
-            if not inner.startswith('@') or not inner.endswith(tail):
-                continue
-            body = inner[1:-len(tail)]
-            if _contiguous_sublist(token, body.split('.')):
-                matches.append(vec)
+        matches = _ngspice_probe_matches(plot.vectors, address, token, param)
         checkvalid_warned = (len(matches) == 1
-                            and _checkvalid_warned(raw, matches[0].name))
+                            and _ngspice_device_vector_name(matches[0].name)
+                            in _checkvalid_vectors(raw))
         if len(matches) == 1 and len(matches[0].data) and not checkvalid_warned:
             sig = NgspiceSignal.from_rawfile(plot, matches[0].name, 'V', plot=None)
             # ngspice writes '@' vectors in an AC plot as complex with a 0
-            # imaginary part (measured, TASK-330.8's spike + reviewer's
-            # MISSING 3) — an operating-point parameter is not meaningfully
+            # imaginary part (TASK-330.8). An operating-point parameter is not meaningfully
             # complex, so this always returns real values, same xlabel as
             # any other probe on this analysis.
             sig.y = np.asarray(sig.y).real
@@ -1884,7 +1912,8 @@ class XyceBackend(SpiceBackend):
         *declared*'s own order."""
         return tuple(p for p in declared if p in XYCE_OP_CAPABILITY)
 
-    def device_op_vectors(self, raw, instance_path, leaf_name, polarity=None) -> dict:
+    def device_op_vectors(self, raw, instance_path, leaf_name, polarity=None, *,
+                          aliases=None, internal=None) -> dict:
         """Xyce's op-point vectors for one device, read from its ``N()``/
         ``ID()`` ``.print`` columns.
 
@@ -1895,8 +1924,7 @@ class XyceBackend(SpiceBackend):
 
         Only ``XYCE_OP_CAPABILITY`` names are ever looked up; every other
         :data:`DEVICE_OP_PARAMS` name comes back ``nan`` unconditionally —
-        Xyce never had a column for it to find (``gmbs``, the capacitances),
-        confirmed unavailable by a real run.
+        Silk only requests its verified global subset.
 
         Saved operating-point output is classified as ``dc`` on Xyce.
         Return ``{}`` if no DC plot exists; otherwise select that plot through
@@ -1926,19 +1954,28 @@ class XyceBackend(SpiceBackend):
         plot = select_plot(raw.native, 'dc') or raw.native
         vectors = plot.vectors
         out = {}
+        aliases = aliases or {}
+        from silk.circuit.modules_results import xyce_device_op_term
         for param in DEVICE_OP_PARAMS:
             if param not in XYCE_OP_CAPABILITY:
                 out[param] = float('nan')
                 continue
+            expected = (xyce_device_op_term(instance_path, leaf_name, internal, param,
+                                            physical_param=aliases.get(param))
+                        if internal else None)
             matches = []
             for vec in vectors:
                 inner = vec.name.upper()
+                if expected:
+                    if inner == expected:
+                        matches.append(vec)
+                    continue
                 if param == 'id':
                     if not (inner.startswith('ID(') and inner.endswith(')')):
                         continue
                     body = inner[len('ID('):-1]
                 else:
-                    tail = f':{param.upper()})'
+                    tail = f':{aliases.get(param, param).upper()})'
                     if not (inner.startswith('N(') and inner.endswith(tail)):
                         continue
                     body = inner[len('N('):-len(tail)]
@@ -1963,12 +2000,16 @@ class XyceBackend(SpiceBackend):
         step plots of the same kind are ambiguous; save the intended result
         in a separate rawfile. Xyce operating-point output classifies as ``dc``.
         """
+        from silk.circuit.modules_results import unrecognized_device_param_error
         from silk.signals.spice import NgspiceSignal
+        if param not in DEVICE_OP_PARAMS:
+            raise unrecognized_device_param_error(address.designer_name, param)
         plot = select_plot(raw.native, analysis) or raw.native
         leaf = address.leaf.upper()
         path = address.instance_path.upper().strip('.')
         token = (path.split('.') if path else []) + [leaf]
-        matches = self._xyce_probe_matches(plot.vectors, token, param)
+        matches = self._xyce_probe_matches(
+            plot.vectors, token, address, param)
         if len(matches) == 1 and len(matches[0].data):
             sig = NgspiceSignal.from_rawfile(raw.native, matches[0].name, 'V', plot=plot)
             if param == 'id' and address.polarity == 'p':
@@ -1980,7 +2021,11 @@ class XyceBackend(SpiceBackend):
         raise self._device_probe_read_error(raw, address, param, analysis, matches)
 
     @staticmethod
-    def _xyce_probe_matches(vectors, token, param):
+    def _xyce_probe_matches(vectors, token, address, param):
+        if getattr(address, 'has_backend_path', False):
+            expected = address.vector_name('xyce', param)
+            return [vec for vec in vectors if vec.name.upper() == expected]
+        physical_param = _probe_physical_param(address, param)
         matches = []
         for vec in vectors:
             inner = vec.name.upper()
@@ -1989,7 +2034,7 @@ class XyceBackend(SpiceBackend):
                     continue
                 body = inner[len('ID('):-1]
             else:
-                tail = f':{param.upper()})'
+                tail = f':{physical_param.upper()})'
                 if not (inner.startswith('N(') and inner.endswith(tail)):
                     continue
                 body = inner[len('N('):-len(tail)]
@@ -2001,8 +2046,7 @@ class XyceBackend(SpiceBackend):
         """Device-parameter availability diagnostic on Xyce: names the device, the
         parameter, the analysis, this Xyce RELEASE as read from THIS run's
         own transcript, and what the run DID provide (within
-        ``XYCE_OP_CAPABILITY`` — Xyce can never provide anything
-        outside it, whatever the device declares)."""
+        ``XYCE_OP_CAPABILITY``, Silk’s verified global subset)."""
         import difflib
         from silk.exceptions import SimulationError
         from silk.circuit.modules_results import device_probe_spelling
@@ -2015,7 +2059,8 @@ class XyceBackend(SpiceBackend):
         for candidate in XYCE_OP_CAPABILITY:
             if candidate == param:
                 continue
-            cmatches = self._xyce_probe_matches(plot.vectors, token, candidate)
+            cmatches = self._xyce_probe_matches(
+                plot.vectors, token, address, candidate)
             if len(cmatches) == 1 and len(cmatches[0].data):
                 provided.append(candidate)
         state = ('ambiguous (multiple matching vectors)' if len(matches) > 1

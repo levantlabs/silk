@@ -196,9 +196,15 @@ def test_ordinary_ideal_values_emit_unchanged(value, card):
 
 
 def test_ordinary_pdk_values_emit_unchanged(pdk):
-    mn = pdk.nmos1p8('mn', d='d', g='g', s='0', b='0', w='{wn}', l=0.15)
-    assert mn.to_spice() == (
-        'XMmn d g 0 0 sky130_fd_pr__nfet_01v8 m=1 w={wn} l=0.15\n')
+    from silk.pdk.basepdk import BasePDK
+
+    params = dict(d='d', g='g', s='0', b='0', w='{wn}', l=0.15)
+    legacy_line = 'XMmn d g 0 0 sky130_fd_pr__nfet_01v8 m=1 w={wn} l=0.15'
+    native = BasePDK(pdk.model_list, pdk.library_location, junction_geometry='pdk_default')
+    assert native.nmos1p8('mn', **params).to_spice() == legacy_line + '\n'
+    assert pdk.nmos1p8('mn', **params).to_spice() == (
+        legacy_line + ' ad={1*((wn)/1)*0.29} as={1*((wn)/1)*0.29}'
+        ' pd={2*1*(((wn)/1)+0.29)} ps={2*1*(((wn)/1)+0.29)}\n')
 
 
 # ---------------------------------------------------------------------------
@@ -426,7 +432,7 @@ def test_validate_corner_name_refuses(corner):
                                     '...x', 'a/b', 'tt_mm'])
 def test_validate_corner_name_passes_other_names(corner):
     """Only line breaks, control characters and the exact names '.' and
-    '..' are refused (reviewer ruling). Spaces and separators are left alone:
+    '..' are refused. Spaces and separators are left alone:
     the output folder name is percent-encoded."""
     assert validate_corner_name(corner) == corner
 
@@ -823,7 +829,14 @@ def test_backend_timing_checks_keep_the_refusal_type(monkeypatch, brk):
         waveforms_verified = True
         release = 40
         below_minimum = False
-        minimum = 40
+        minimum = '40'
+
+        def __init__(self, version=None):
+            pass
+
+        def since(self, feature):
+            assert feature == 'am_new_order'
+            return '43'
 
         def has(self, feature):
             return False
@@ -849,10 +862,15 @@ def test_passive_refusal_names_the_instance(brk):
     _exactly(exc)
 
 
-def test_custom_source_emitter_keeps_its_own_text():
+def test_custom_source_emitter_keeps_its_own_text(request):
     """A subclass with its own to_spice() owns its text: silk does not
     inspect it, at assignment or at emission (AC3)."""
-    from silk.sources.classes import BehavioralVoltage, SourceBase
+    import gc
+    from silk.sources.classes import BehavioralVoltage, SourceBase, _builtin_card_fields
+
+    # Finalizers run LIFO, after the test releases its locals.
+    request.addfinalizer(gc.collect)
+    request.addfinalizer(_builtin_card_fields.cache_clear)
 
     class Block(SourceBase):
         _spice_prefix = 'X'

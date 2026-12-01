@@ -53,6 +53,44 @@
 
 nmos3p3:
   PDKDevice: nfet_03v3
+  symbol: NFet
+  category: transistor
+  layoutGeometry: &gf180_lv_mos_core
+    mode: expressions
+    source: >-
+      open_pdks c6d73a35; libs.tech/magic/gf180mcuD.tech:
+      nmos3p3 (nfet, 3791), pmos3p3 (pfet, 3789).
+      libs.tech/klayout/drc/rule_decks/contact.drc: CO.1 (32-35), CO.3/4 (58-73),
+      CO.7/8 (158-167), and libs.tech/klayout/drc/rule_decks/poly2.drc:
+      PL.4_LV (91-95).
+    length_unit: u
+    inputs: {w: positive_length, l: positive_length}
+    constants:
+      contact_size: {value: 0.22, quantity: length, pdk_unit: u}
+      sd_contact_to_gate: {value: 0.15, quantity: length, pdk_unit: u}
+      sd_end_enclosure: {value: 0.07, quantity: length, pdk_unit: u}
+      poly_end: {value: 0.22, quantity: length, pdk_unit: u}
+      gate_contact_to_active: {value: 0.17, quantity: length, pdk_unit: u}
+      gate_end_enclosure: {value: 0.07, quantity: length, pdk_unit: u}
+    expressions:
+      area: '(l+2*(sd_contact_to_gate+contact_size+sd_end_enclosure))*(w+poly_end+gate_contact_to_active+contact_size+gate_end_enclosure)'
+  junctionGeometry: &gf180_single_finger_junctions
+    mode: expressions
+    source: >-
+      libs.tech/xschem/symbols/nfet_03v3.sym:30-33
+      libs.tech/xschem/symbols/pfet_03v3.sym:30-33
+      libs.tech/xschem/symbols/nfet_06v0.sym:30-33
+      libs.tech/xschem/symbols/pfet_06v0.sym:30-33
+      libs.tech/ngspice/sm141064.ngspice (corresponding model subcircuits).
+    length_unit: base
+    inputs: {w: positive_length}
+    constants:
+      ld: {value: 1.8e-7, quantity: length, pdk_unit: base}
+    expressions:
+      ad: 'w*ld'
+      as: 'w*ld'
+      pd: '2*(w+ld)'
+      ps: '2*(w+ld)'
   paramList:
     m:
       minval: 1
@@ -68,6 +106,10 @@ nmos3p3:
       maxval: -1
       default: 2.8e-07
       pdk_unit: base
+    ad: &gf180_junction_area {minval: 0, maxval: -1, default: null, pdk_unit: base, quantity: area, emit_if_supplied: true}
+    as: *gf180_junction_area
+    pd: &gf180_junction_length {minval: 0, maxval: -1, default: null, pdk_unit: base, quantity: length, emit_if_supplied: true}
+    ps: *gf180_junction_length
   pinList:
     d: drain
     g: gate
@@ -98,8 +140,8 @@ nmos3p3:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  # TASK-330.3 (save_device_params), gate finding: measured with a real
-  # ngspice run (tests/fixtures/op_point/gf180mcu/ngspice{42,47}_nmos3p3_op_params.*)
+  # TASK-330.3 (save_device_params): measured with ngspice
+  # (tests/fixtures/op_point/gf180mcu/ngspice{42,47}_nmos3p3_op_params.*)
   # against sm141064.ngspice's own nfet_03v3 subckt body. 14 of the 17
   # DEVICE_OP_PARAMS resolve; cgso/cgdo/cgbo are unavailable/zero-length on
   # this model and are dropped. op_internal_name is 'm0' -- this model's OWN
@@ -121,16 +163,12 @@ nmos3p3:
   # 'noise_corner' sub-includes, unrelated to op columns), measured with a
   # real run: tests/fixtures/op_point/gf180mcu/xyce_probe_gf180mcu_nmos3p3.log.
   op_backends: [ngspice]
-  schemdraw:
-    element: NFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 pmos3p3:
   PDKDevice: pfet_03v3
+  symbol: PFet
+  category: transistor
+  layoutGeometry: *gf180_lv_mos_core
+  junctionGeometry: *gf180_single_finger_junctions
   paramList:
     m:
       minval: 1
@@ -146,6 +184,10 @@ pmos3p3:
       maxval: -1
       default: 2.8e-07
       pdk_unit: base
+    ad: *gf180_junction_area
+    as: *gf180_junction_area
+    pd: *gf180_junction_length
+    ps: *gf180_junction_length
   pinList:
     d: drain
     g: gate
@@ -176,7 +218,7 @@ pmos3p3:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  # TASK-330.3 (save_device_params), gate finding: same measurement as
+  # TASK-330.3 (save_device_params): same measurement as
   # nmos3p3 above (tests/fixtures/op_point/gf180mcu/ngspice{42,47}_pmos3p3_op_params.*),
   # same model family (pfet_03v3's subckt body also names its internal
   # MOSFET instance 'm0'). Same 14/17 result.
@@ -189,16 +231,30 @@ pmos3p3:
   # TASK-330.5: ngspice only -- see nmos3p3's op_backends comment
   # (gf180mcu-wide Xyce library-parse failure, not device-specific).
   op_backends: [ngspice]
-  schemdraw:
-    element: PFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 nmos6p0:
   PDKDevice: nfet_06v0
+  symbol: NFet
+  category: transistor
+  layoutGeometry: &gf180_mv_mos_core
+    mode: expressions
+    source: >-
+      open_pdks c6d73a35; libs.tech/magic/gf180mcuD.tech:
+      nmos6p0 (mvnfet, 3797), pmos6p0 (mvpfet, 3793).
+      libs.tech/klayout/drc/rule_decks/contact.drc: CO.1 (32-35), CO.3/4 (58-73),
+      CO.7/8 (158-167), and libs.tech/klayout/drc/rule_decks/poly2.drc:
+      PL.4_MV (97-101).
+    length_unit: u
+    inputs: {w: positive_length, l: positive_length}
+    constants:
+      contact_size: {value: 0.22, quantity: length, pdk_unit: u}
+      sd_contact_to_gate: {value: 0.15, quantity: length, pdk_unit: u}
+      sd_end_enclosure: {value: 0.07, quantity: length, pdk_unit: u}
+      poly_end: {value: 0.22, quantity: length, pdk_unit: u}
+      gate_contact_to_active: {value: 0.17, quantity: length, pdk_unit: u}
+      gate_end_enclosure: {value: 0.07, quantity: length, pdk_unit: u}
+    expressions:
+      area: '(l+2*(sd_contact_to_gate+contact_size+sd_end_enclosure))*(w+poly_end+gate_contact_to_active+contact_size+gate_end_enclosure)'
+  junctionGeometry: *gf180_single_finger_junctions
   paramList:
     m:
       minval: 1
@@ -214,6 +270,10 @@ nmos6p0:
       maxval: -1
       default: 7e-07
       pdk_unit: base
+    ad: *gf180_junction_area
+    as: *gf180_junction_area
+    pd: *gf180_junction_length
+    ps: *gf180_junction_length
   pinList:
     d: drain
     g: gate
@@ -247,16 +307,12 @@ nmos6p0:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: NFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 pmos6p0:
   PDKDevice: pfet_06v0
+  symbol: PFet
+  category: transistor
+  layoutGeometry: *gf180_mv_mos_core
+  junctionGeometry: *gf180_single_finger_junctions
   paramList:
     m:
       minval: 1
@@ -272,6 +328,10 @@ pmos6p0:
       maxval: -1
       default: 5.5e-07
       pdk_unit: base
+    ad: *gf180_junction_area
+    as: *gf180_junction_area
+    pd: *gf180_junction_length
+    ps: *gf180_junction_length
   pinList:
     d: drain
     g: gate
@@ -305,16 +365,28 @@ pmos6p0:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: PFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 nmos6p0_nvt:
   PDKDevice: nfet_06v0_nvt
+  symbol: NFet
+  category: transistor
+  junctionGeometry: &gf180_fingered_junctions
+    mode: expressions
+    source: >-
+      libs.tech/xschem/symbols/nfet_06v0_nvt.sym:30-33
+      libs.tech/xschem/symbols/nfet_03v3_dss.sym:30-33
+      libs.tech/xschem/symbols/pfet_03v3_dss.sym:30-33
+      libs.tech/xschem/symbols/nfet_06v0_dss.sym:30-33
+      libs.tech/xschem/symbols/pfet_06v0_dss.sym:30-33
+      libs.tech/ngspice/sm141064.ngspice (corresponding model subcircuits).
+    length_unit: base
+    inputs: {w: positive_length, nf: positive_integer}
+    constants:
+      ld: {value: 1.8e-7, quantity: length, pdk_unit: base}
+    expressions:
+      ad: 'floor((nf+1)/2)*(w/nf)*ld'
+      as: 'floor((nf+2)/2)*(w/nf)*ld'
+      pd: '2*floor((nf+1)/2)*((w/nf)+ld)'
+      ps: '2*floor((nf+2)/2)*((w/nf)+ld)'
   paramList:
     m:
       minval: 1
@@ -333,7 +405,13 @@ nmos6p0_nvt:
     nf:
       minval: 1
       maxval: -1
+      default: 1
       resolution: 1
+      backend_max: {xyce: 1}
+    ad: *gf180_junction_area
+    as: *gf180_junction_area
+    pd: *gf180_junction_length
+    ps: *gf180_junction_length
   pinList:
     d: drain
     g: gate
@@ -367,16 +445,11 @@ nmos6p0_nvt:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: NFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 nmos3p3_dss:
   PDKDevice: nfet_03v3_dss
+  symbol: NFet
+  category: transistor
+  junctionGeometry: *gf180_fingered_junctions
   paramList:
     m:
       minval: 1
@@ -395,7 +468,13 @@ nmos3p3_dss:
     nf:
       minval: 1
       maxval: -1
+      default: 1
       resolution: 1
+      backend_max: {xyce: 1}
+    ad: *gf180_junction_area
+    as: *gf180_junction_area
+    pd: *gf180_junction_length
+    ps: *gf180_junction_length
   pinList:
     d: drain
     g: gate
@@ -426,16 +505,11 @@ nmos3p3_dss:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: NFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 pmos3p3_dss:
   PDKDevice: pfet_03v3_dss
+  symbol: PFet
+  category: transistor
+  junctionGeometry: *gf180_fingered_junctions
   paramList:
     m:
       minval: 1
@@ -454,7 +528,13 @@ pmos3p3_dss:
     nf:
       minval: 1
       maxval: -1
+      default: 1
       resolution: 1
+      backend_max: {xyce: 1}
+    ad: *gf180_junction_area
+    as: *gf180_junction_area
+    pd: *gf180_junction_length
+    ps: *gf180_junction_length
   pinList:
     d: drain
     g: gate
@@ -485,16 +565,11 @@ pmos3p3_dss:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: PFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 nmos6p0_dss:
   PDKDevice: nfet_06v0_dss
+  symbol: NFet
+  category: transistor
+  junctionGeometry: *gf180_fingered_junctions
   paramList:
     m:
       minval: 1
@@ -513,7 +588,13 @@ nmos6p0_dss:
     nf:
       minval: 1
       maxval: -1
+      default: 1
       resolution: 1
+      backend_max: {xyce: 1}
+    ad: *gf180_junction_area
+    as: *gf180_junction_area
+    pd: *gf180_junction_length
+    ps: *gf180_junction_length
   pinList:
     d: drain
     g: gate
@@ -547,16 +628,11 @@ nmos6p0_dss:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: NFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 pmos6p0_dss:
   PDKDevice: pfet_06v0_dss
+  symbol: PFet
+  category: transistor
+  junctionGeometry: *gf180_fingered_junctions
   paramList:
     m:
       minval: 1
@@ -575,7 +651,13 @@ pmos6p0_dss:
     nf:
       minval: 1
       maxval: -1
+      default: 1
       resolution: 1
+      backend_max: {xyce: 1}
+    ad: *gf180_junction_area
+    as: *gf180_junction_area
+    pd: *gf180_junction_length
+    ps: *gf180_junction_length
   pinList:
     d: drain
     g: gate
@@ -609,14 +691,6 @@ pmos6p0_dss:
         = Vds_max; no separate Vbd operating limit is published. Vbd equals
         Vds with the body at source potential (the source-tied body every
         shipped example uses).
-  schemdraw:
-    element: PFet
-    category: transistor
-    terminalMap:
-      d: drain
-      g: gate
-      s: source
-      b: bulk
 
 # ===========================================================================
 # PASSIVES, DIODES AND BIPOLARS
@@ -706,6 +780,8 @@ pmos6p0_dss:
 
 res_nplus_u:
   PDKDevice: nplus_u
+  symbol: Resistor3T
+  category: passive
   paramList:
     m:
       minval: 1
@@ -725,15 +801,11 @@ res_nplus_u:
     a: plus
     b: minus
     c: sub
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_pplus_u:
   PDKDevice: pplus_u
+  symbol: Resistor3T
+  category: passive
   paramList:
     m:
       minval: 1
@@ -753,17 +825,13 @@ res_pplus_u:
     a: plus
     b: minus
     c: nwell
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_nplus_s:
   # GF ships no xschem symbol for this device, so the PDK states no
   # default geometry: the 1 um square below is silk's, NOT a design rule.
   PDKDevice: nplus_s
+  symbol: Resistor3T
+  category: passive
   paramList:
     m:
       minval: 1
@@ -783,17 +851,13 @@ res_nplus_s:
     a: plus
     b: minus
     c: sub
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_pplus_s:
   # GF ships no xschem symbol for this device, so the PDK states no
   # default geometry: the 1 um square below is silk's, NOT a design rule.
   PDKDevice: pplus_s
+  symbol: Resistor3T
+  category: passive
   paramList:
     m:
       minval: 1
@@ -813,15 +877,11 @@ res_pplus_s:
     a: plus
     b: minus
     c: nwell
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_nwell:
   PDKDevice: nwell
+  symbol: Resistor3T
+  category: passive
   paramList:
     m:
       minval: 1
@@ -841,15 +901,11 @@ res_nwell:
     a: plus
     b: minus
     c: sub
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_npolyf_u:
   PDKDevice: npolyf_u
+  symbol: Resistor3T
+  category: passive
   paramList:
     m:
       minval: 1
@@ -869,15 +925,11 @@ res_npolyf_u:
     a: plus
     b: minus
     c: sub
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_ppolyf_u:
   PDKDevice: ppolyf_u
+  symbol: Resistor3T
+  category: passive
   paramList:
     m:
       minval: 1
@@ -897,15 +949,11 @@ res_ppolyf_u:
     a: plus
     b: minus
     c: sub
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_npolyf_s:
   PDKDevice: npolyf_s
+  symbol: Resistor3T
+  category: passive
   paramList:
     m:
       minval: 1
@@ -925,15 +973,11 @@ res_npolyf_s:
     a: plus
     b: minus
     c: sub
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_ppolyf_s:
   PDKDevice: ppolyf_s
+  symbol: Resistor3T
+  category: passive
   paramList:
     m:
       minval: 1
@@ -953,15 +997,11 @@ res_ppolyf_s:
     a: plus
     b: minus
     c: sub
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_ppolyf_1k:
   PDKDevice: ppolyf_u_1k
+  symbol: Resistor3T
+  category: passive
   paramList:
     m:
       minval: 1
@@ -981,15 +1021,11 @@ res_ppolyf_1k:
     a: plus
     b: minus
     c: sub
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_ppolyf_2k:
   PDKDevice: ppolyf_u_2k
+  symbol: Resistor3T
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1009,15 +1045,11 @@ res_ppolyf_2k:
     a: plus
     b: minus
     c: sub
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_ppolyf_3k:
   PDKDevice: ppolyf_u_3k
+  symbol: Resistor3T
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1037,15 +1069,11 @@ res_ppolyf_3k:
     a: plus
     b: minus
     c: sub
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_ppolyf_1k_6p0:
   PDKDevice: ppolyf_u_1k_6p0
+  symbol: Resistor3T
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1065,15 +1093,11 @@ res_ppolyf_1k_6p0:
     a: plus
     b: minus
     c: sub
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_ppolyf_2k_6p0:
   PDKDevice: ppolyf_u_2k_6p0
+  symbol: Resistor3T
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1093,15 +1117,11 @@ res_ppolyf_2k_6p0:
     a: plus
     b: minus
     c: sub
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_rm1:
   PDKDevice: rm1
+  symbol: Resistor
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1120,15 +1140,11 @@ res_rm1:
   pinList:
     a: plus
     b: minus
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_rm2:
   PDKDevice: rm2
+  symbol: Resistor
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1147,15 +1163,11 @@ res_rm2:
   pinList:
     a: plus
     b: minus
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_rm3:
   PDKDevice: rm3
+  symbol: Resistor
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1174,17 +1186,13 @@ res_rm3:
   pinList:
     a: plus
     b: minus
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_rm4:
   # GF ships no xschem symbol for this device, so the PDK states no
   # default geometry: the 1 um square below is silk's, NOT a design rule.
   PDKDevice: rm4
+  symbol: Resistor
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1203,17 +1211,13 @@ res_rm4:
   pinList:
     a: plus
     b: minus
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_tm6k:
   # GF ships no xschem symbol for this device, so the PDK states no
   # default geometry: the 1 um square below is silk's, NOT a design rule.
   PDKDevice: tm6k
+  symbol: Resistor
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1232,17 +1236,13 @@ res_tm6k:
   pinList:
     a: plus
     b: minus
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_tm9k:
   # GF ships no xschem symbol for this device, so the PDK states no
   # default geometry: the 1 um square below is silk's, NOT a design rule.
   PDKDevice: tm9k
+  symbol: Resistor
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1261,17 +1261,13 @@ res_tm9k:
   pinList:
     a: plus
     b: minus
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_tm11k:
   # GF ships no xschem symbol for this device, so the PDK states no
   # default geometry: the 1 um square below is silk's, NOT a design rule.
   PDKDevice: tm11k
+  symbol: Resistor
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1290,17 +1286,13 @@ res_tm11k:
   pinList:
     a: plus
     b: minus
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 res_tm30k:
   # GF ships no xschem symbol for this device, so the PDK states no
   # default geometry: the 1 um square below is silk's, NOT a design rule.
   PDKDevice: tm30k
+  symbol: Resistor
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1319,15 +1311,11 @@ res_tm30k:
   pinList:
     a: plus
     b: minus
-  schemdraw:
-    element: Resistor
-    category: passive
-    terminalMap:
-      a: start
-      b: end
 
 cap_mim_1f0:
   PDKDevice: cap_mim_1f0fF
+  symbol: Capacitor
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1346,15 +1334,11 @@ cap_mim_1f0:
   pinList:
     plus: plate1
     minus: plate2
-  schemdraw:
-    element: Capacitor
-    category: passive
-    terminalMap:
-      plus: start
-      minus: end
 
 cap_mim_1f5:
   PDKDevice: cap_mim_1f5fF
+  symbol: Capacitor
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1373,15 +1357,11 @@ cap_mim_1f5:
   pinList:
     plus: plate1
     minus: plate2
-  schemdraw:
-    element: Capacitor
-    category: passive
-    terminalMap:
-      plus: start
-      minus: end
 
 cap_mim_2f0:
   PDKDevice: cap_mim_2f0fF
+  symbol: Capacitor
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1400,15 +1380,12 @@ cap_mim_2f0:
   pinList:
     plus: plate1
     minus: plate2
-  schemdraw:
-    element: Capacitor
-    category: passive
-    terminalMap:
-      plus: start
-      minus: end
 
 cap_nmos3p3:
+  mosDerived: true
   PDKDevice: cap_nmos_03v3
+  symbol: Capacitor
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1427,15 +1404,12 @@ cap_nmos3p3:
   pinList:
     g: gate
     b: bulk
-  schemdraw:
-    element: Capacitor
-    category: passive
-    terminalMap:
-      g: start
-      b: end
 
 cap_pmos3p3:
+  mosDerived: true
   PDKDevice: cap_pmos_03v3
+  symbol: Capacitor
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1454,15 +1428,12 @@ cap_pmos3p3:
   pinList:
     g: gate
     b: bulk
-  schemdraw:
-    element: Capacitor
-    category: passive
-    terminalMap:
-      g: start
-      b: end
 
 cap_nmos6p0:
+  mosDerived: true
   PDKDevice: cap_nmos_06v0
+  symbol: Capacitor
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1481,15 +1452,12 @@ cap_nmos6p0:
   pinList:
     g: gate
     b: bulk
-  schemdraw:
-    element: Capacitor
-    category: passive
-    terminalMap:
-      g: start
-      b: end
 
 cap_pmos6p0:
+  mosDerived: true
   PDKDevice: cap_pmos_06v0
+  symbol: Capacitor
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1508,15 +1476,12 @@ cap_pmos6p0:
   pinList:
     g: gate
     b: bulk
-  schemdraw:
-    element: Capacitor
-    category: passive
-    terminalMap:
-      g: start
-      b: end
 
 cap_nmos3p3_b:
+  mosDerived: true
   PDKDevice: cap_nmos_03v3_b
+  symbol: Capacitor
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1535,15 +1500,12 @@ cap_nmos3p3_b:
   pinList:
     g: gate
     b: bulk
-  schemdraw:
-    element: Capacitor
-    category: passive
-    terminalMap:
-      g: start
-      b: end
 
 cap_pmos3p3_b:
+  mosDerived: true
   PDKDevice: cap_pmos_03v3_b
+  symbol: Capacitor
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1562,15 +1524,12 @@ cap_pmos3p3_b:
   pinList:
     g: gate
     b: bulk
-  schemdraw:
-    element: Capacitor
-    category: passive
-    terminalMap:
-      g: start
-      b: end
 
 cap_nmos6p0_b:
+  mosDerived: true
   PDKDevice: cap_nmos_06v0_b
+  symbol: Capacitor
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1589,15 +1548,12 @@ cap_nmos6p0_b:
   pinList:
     g: gate
     b: bulk
-  schemdraw:
-    element: Capacitor
-    category: passive
-    terminalMap:
-      g: start
-      b: end
 
 cap_pmos6p0_b:
+  mosDerived: true
   PDKDevice: cap_pmos_06v0_b
+  symbol: Capacitor
+  category: passive
   paramList:
     m:
       minval: 1
@@ -1616,15 +1572,11 @@ cap_pmos6p0_b:
   pinList:
     g: gate
     b: bulk
-  schemdraw:
-    element: Capacitor
-    category: passive
-    terminalMap:
-      g: start
-      b: end
 
 diode_nd2ps_3p3:
   PDKDevice: diode_nd2ps_03v3
+  symbol: Diode
+  category: diode
   spice_prefix: D
   paramList:
     m:
@@ -1645,15 +1597,11 @@ diode_nd2ps_3p3:
   pinList:
     a: anode
     k: cathode
-  schemdraw:
-    element: Diode
-    category: diode
-    terminalMap:
-      a: anode
-      k: cathode
 
 diode_pd2nw_3p3:
   PDKDevice: diode_pd2nw_03v3
+  symbol: Diode
+  category: diode
   spice_prefix: D
   paramList:
     m:
@@ -1674,15 +1622,11 @@ diode_pd2nw_3p3:
   pinList:
     a: anode
     k: cathode
-  schemdraw:
-    element: Diode
-    category: diode
-    terminalMap:
-      a: anode
-      k: cathode
 
 diode_nd2ps_6p0:
   PDKDevice: diode_nd2ps_06v0
+  symbol: Diode
+  category: diode
   spice_prefix: D
   paramList:
     m:
@@ -1703,15 +1647,11 @@ diode_nd2ps_6p0:
   pinList:
     a: anode
     k: cathode
-  schemdraw:
-    element: Diode
-    category: diode
-    terminalMap:
-      a: anode
-      k: cathode
 
 diode_pd2nw_6p0:
   PDKDevice: diode_pd2nw_06v0
+  symbol: Diode
+  category: diode
   spice_prefix: D
   paramList:
     m:
@@ -1732,15 +1672,11 @@ diode_pd2nw_6p0:
   pinList:
     a: anode
     k: cathode
-  schemdraw:
-    element: Diode
-    category: diode
-    terminalMap:
-      a: anode
-      k: cathode
 
 diode_nw2ps_3p3:
   PDKDevice: diode_nw2ps_03v3
+  symbol: Diode
+  category: diode
   spice_prefix: D
   paramList:
     m:
@@ -1761,15 +1697,11 @@ diode_nw2ps_3p3:
   pinList:
     a: anode
     k: cathode
-  schemdraw:
-    element: Diode
-    category: diode
-    terminalMap:
-      a: anode
-      k: cathode
 
 diode_nw2ps_6p0:
   PDKDevice: diode_nw2ps_06v0
+  symbol: Diode
+  category: diode
   spice_prefix: D
   paramList:
     m:
@@ -1790,15 +1722,11 @@ diode_nw2ps_6p0:
   pinList:
     a: anode
     k: cathode
-  schemdraw:
-    element: Diode
-    category: diode
-    terminalMap:
-      a: anode
-      k: cathode
 
 diode_pw2dw:
   PDKDevice: diode_pw2dw
+  symbol: Diode
+  category: diode
   spice_prefix: D
   paramList:
     m:
@@ -1819,15 +1747,11 @@ diode_pw2dw:
   pinList:
     a: anode
     k: cathode
-  schemdraw:
-    element: Diode
-    category: diode
-    terminalMap:
-      a: anode
-      k: cathode
 
 diode_dw2ps:
   PDKDevice: diode_dw2ps
+  symbol: Diode
+  category: diode
   spice_prefix: D
   paramList:
     m:
@@ -1848,15 +1772,11 @@ diode_dw2ps:
   pinList:
     a: anode
     k: cathode
-  schemdraw:
-    element: Diode
-    category: diode
-    terminalMap:
-      a: anode
-      k: cathode
 
 diode_schottky:
   PDKDevice: sc_diode
+  symbol: Diode
+  category: diode
   spice_prefix: D
   paramList:
     m:
@@ -1877,15 +1797,11 @@ diode_schottky:
   pinList:
     a: anode
     k: cathode
-  schemdraw:
-    element: Diode
-    category: diode
-    terminalMap:
-      a: anode
-      k: cathode
 
 npn_10x10:
   PDKDevice: npn_10p00x10p00
+  symbol: BJT_NPN4T
+  category: transistor
   paramList:
     m:
       minval: 1
@@ -1896,17 +1812,11 @@ npn_10x10:
     b: base
     e: emitter
     s: substrate
-  schemdraw:
-    element: BJT_NPN
-    category: transistor
-    terminalMap:
-      c: collector
-      b: base
-      e: emitter
-      s: substrate
 
 npn_05x05:
   PDKDevice: npn_05p00x05p00
+  symbol: BJT_NPN4T
+  category: transistor
   paramList:
     m:
       minval: 1
@@ -1917,17 +1827,11 @@ npn_05x05:
     b: base
     e: emitter
     s: substrate
-  schemdraw:
-    element: BJT_NPN
-    category: transistor
-    terminalMap:
-      c: collector
-      b: base
-      e: emitter
-      s: substrate
 
 npn_0p54x16:
   PDKDevice: npn_00p54x16p00
+  symbol: BJT_NPN4T
+  category: transistor
   paramList:
     m:
       minval: 1
@@ -1938,17 +1842,11 @@ npn_0p54x16:
     b: base
     e: emitter
     s: substrate
-  schemdraw:
-    element: BJT_NPN
-    category: transistor
-    terminalMap:
-      c: collector
-      b: base
-      e: emitter
-      s: substrate
 
 npn_0p54x08:
   PDKDevice: npn_00p54x08p00
+  symbol: BJT_NPN4T
+  category: transistor
   paramList:
     m:
       minval: 1
@@ -1959,17 +1857,11 @@ npn_0p54x08:
     b: base
     e: emitter
     s: substrate
-  schemdraw:
-    element: BJT_NPN
-    category: transistor
-    terminalMap:
-      c: collector
-      b: base
-      e: emitter
-      s: substrate
 
 npn_0p54x04:
   PDKDevice: npn_00p54x04p00
+  symbol: BJT_NPN4T
+  category: transistor
   paramList:
     m:
       minval: 1
@@ -1980,17 +1872,11 @@ npn_0p54x04:
     b: base
     e: emitter
     s: substrate
-  schemdraw:
-    element: BJT_NPN
-    category: transistor
-    terminalMap:
-      c: collector
-      b: base
-      e: emitter
-      s: substrate
 
 npn_0p54x02:
   PDKDevice: npn_00p54x02p00
+  symbol: BJT_NPN4T
+  category: transistor
   paramList:
     m:
       minval: 1
@@ -2001,17 +1887,11 @@ npn_0p54x02:
     b: base
     e: emitter
     s: substrate
-  schemdraw:
-    element: BJT_NPN
-    category: transistor
-    terminalMap:
-      c: collector
-      b: base
-      e: emitter
-      s: substrate
 
 pnp_10x10:
   PDKDevice: pnp_10p00x10p00
+  symbol: BJT_PNP
+  category: transistor
   paramList:
     m:
       minval: 1
@@ -2021,16 +1901,11 @@ pnp_10x10:
     c: collector
     b: base
     e: emitter
-  schemdraw:
-    element: BJT_PNP
-    category: transistor
-    terminalMap:
-      c: collector
-      b: base
-      e: emitter
 
 pnp_05x05:
   PDKDevice: pnp_05p00x05p00
+  symbol: BJT_PNP
+  category: transistor
   paramList:
     m:
       minval: 1
@@ -2040,16 +1915,11 @@ pnp_05x05:
     c: collector
     b: base
     e: emitter
-  schemdraw:
-    element: BJT_PNP
-    category: transistor
-    terminalMap:
-      c: collector
-      b: base
-      e: emitter
 
 pnp_10x0p42:
   PDKDevice: pnp_10p00x00p42
+  symbol: BJT_PNP
+  category: transistor
   paramList:
     m:
       minval: 1
@@ -2059,16 +1929,11 @@ pnp_10x0p42:
     c: collector
     b: base
     e: emitter
-  schemdraw:
-    element: BJT_PNP
-    category: transistor
-    terminalMap:
-      c: collector
-      b: base
-      e: emitter
 
 pnp_05x0p42:
   PDKDevice: pnp_05p00x00p42
+  symbol: BJT_PNP
+  category: transistor
   paramList:
     m:
       minval: 1
@@ -2078,10 +1943,3 @@ pnp_05x0p42:
     c: collector
     b: base
     e: emitter
-  schemdraw:
-    element: BJT_PNP
-    category: transistor
-    terminalMap:
-      c: collector
-      b: base
-      e: emitter

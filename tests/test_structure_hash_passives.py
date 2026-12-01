@@ -1,4 +1,7 @@
 """Structure hash must see passives (R/C/L) at every level."""
+import numpy as np
+import pytest
+
 from silk.circuit.modules import Module
 from silk.circuit.circuit_elements import Port
 from silk.elements.passives import Resistor, Capacitor
@@ -55,7 +58,7 @@ def test_submodule_passive_changes_parent_hash(pdk, tmp_dir):
 # ---------------------------------------------------------------------------
 # TASK-299: hand-written passives.* and YAML-built elements.* share ONE
 # silk.structure/v3 identity for the same R/C, and today's hand-written-only
-# hash is unchanged (owner ruling 2026-09-26).
+# hash is unchanged.
 # ---------------------------------------------------------------------------
 
 _HARDCODED_HASH = 'aeba187148f8018b4eab1fb03765304cf880f7c6465014ff8ca2c5cf5eb7bd65'
@@ -116,3 +119,49 @@ def test_yaml_ideal_passive_differs_from_pdk_device(pdk):
     into the passives canonicalization — only ideal, non-PDK R/C/L qualify."""
     mn = pdk.nmos1p8('mn1', d='d', g='g', s='s', b='b', w=1.0, l=0.15, m=1)
     assert _ideal_passive_canonical_entry('mn1', mn) is None
+
+
+def _single_resistor(pdk, directory, value, legacy, nested):
+    block = Module('sky130', directory, 'resistor.cir', pdk_details=pdk,
+                   module_name='resistor' if nested else None)
+    block.define_module_ports({'a': 'inout', 'b': 'inout'})
+    if legacy:
+        device = Resistor('r1', pos='a', neg='b', resistance=value)
+        block.add_passive(device)
+    else:
+        device = ideal.resistor('r1', p='a', n='b', value=value)
+        block.add(device)
+    if not nested:
+        return block, device
+    top = Module('sky130', directory, 'top.cir', pdk_details=pdk)
+    top.add_module(block, 'x1', a='out', b='0')
+    return top, device
+
+
+@pytest.mark.parametrize('legacy', [False, True], ids=['factory', 'legacy'])
+@pytest.mark.parametrize('nested', [False, True], ids=['top', 'nested'])
+@pytest.mark.parametrize(('numpy_type', 'value'), [
+    (np.float16, 0.3),
+    (np.float32, 0.3),
+    (np.float64, 0.3),
+    (np.int64, 1),
+    (np.uint64, 2**63 + 1),
+    (np.bool_, True),
+])
+def test_numpy_passive_matches_python_hash(pdk, tmp_dir, legacy, nested, numpy_type, value):
+    scalar = numpy_type(value)
+    numpy_mod, device = _single_resistor(pdk, tmp_dir, scalar, legacy, nested)
+    python_mod, _ = _single_resistor(pdk, tmp_dir, value, legacy, nested)
+    assert _hash(numpy_mod) == _hash(python_mod)
+    assert type(device.value) is numpy_type
+
+
+@pytest.mark.parametrize(('value', 'expected'), [
+    (1, '0c69f229d9b1314e55896ff3134d1b278a84b0a38684e95df300428014fc09d1'),
+    (1.0, 'd75debdb010feca3bae39b2c8a02d5f52bd889cb9547a231f5c7b782fb71a341'),
+    (True, '9b61cd6c77aa051d3bda9ef2ce460100c6fe4d53c4314d4cd251ab37b80a0f15'),
+    ('1', '5b2d1ae8d5148e536d3537ea0304cff9e2ebde2e37523ffa12d16365b4539ea2'),
+])
+def test_python_passive_hash_is_preserved(pdk, tmp_dir, value, expected):
+    mod, _ = _single_resistor(pdk, tmp_dir, value, legacy=False, nested=False)
+    assert _hash(mod) == expected

@@ -118,8 +118,7 @@ def test_every_analysis_word_table_agrees_with_the_vocabulary():
     ``add_sim_type`` files an analysis under). A test may import the leaf, so
     the drift is pinned here instead of at runtime.
 
-    REVIEWER BINDING (2026-09-27, TASK-330.2, commit 178250ed, amended same
-    day): ``'op'`` (analysis.Op) is a real, selectable silk analysis but is
+    ``'op'`` (analysis.Op) is a selectable Silk analysis that is
     deliberately kept OUT of ``SILK_ANALYSES`` — the published metric-schema
     analysis/domain vocabulary
     (``tran|ac|dc|noise`` exactly). 'op' lives on the SIMULATION/selection

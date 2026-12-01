@@ -1,0 +1,13 @@
+Title: operating point for a nested n-type device
+Date: Fri Nov 27 18:15:29  2026
+Command: ngspice-47, Build Sat Aug 15 02:04:13 UTC 2026
+Plotname: Operating Point
+Flags: real
+No. Variables: 2
+No. Points: 1
+Variables:
+	0	@n.x1.xmdev.n1[gm]	admittance
+	1	@n.x10.xmdev.n1[gm]	admittance
+Values:
+ 0	3.064769612648887e-04
+	2.975272440317651e-04

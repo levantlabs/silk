@@ -28,6 +28,7 @@ from silk.metrics.waveform import (
     _crossing_window,
     _interpolated_window,
     _magnitude_samples,
+    _magnitude_y,
     _select_crossings,
     _timing_details,
     _window_span,
@@ -844,8 +845,8 @@ def _delay_threshold(sig: Signal, threshold: Optional[float], lo: int,
                               stop_idx=hi + 1):
         return None
     x = np.asarray(sig.x, dtype=float)
-    return _window_threshold(x[lo:hi + 1], _magnitude_samples(sig)[lo:hi + 1],
-                             start, end)
+    y = _magnitude_samples(sig, metric, role)
+    return _window_threshold(x[lo:hi + 1], y[lo:hi + 1], start, end)
 
 
 def _crossings_from(sig: Signal, threshold: float, edge: str,
@@ -863,7 +864,7 @@ def _crossings_from(sig: Signal, threshold: float, edge: str,
     consumed NaN sample makes the answer unknown (warning emitted).
     """
     x = np.asarray(sig.x, dtype=float)
-    y = _magnitude_samples(sig)
+    y = _magnitude_samples(sig, metric, role)
     first = lo
     if after is not None:
         first = min(max(lo, int(_axis(sig, 'crossing').search(after, side='left')) - 1),
@@ -997,7 +998,8 @@ def _propagation_delay_core(sig_in: Signal, sig_out: Signal,
 
 @metric(domain='tran', unit='s',
         param_units={'in_threshold': 'V', 'out_threshold': 'V',
-                     'start': 's', 'end': 's'})
+                     'start': 's', 'end': 's'},
+        complex_readers={'sig_in': _magnitude_y, 'sig_out': _magnitude_y})
 def propagation_delay(sig_in: Transient, sig_out: Transient, *,
                       in_threshold: Optional[float] = None,
                       out_threshold: Optional[float] = None,
@@ -1349,7 +1351,7 @@ def undershoot(sig: Transient, initial: float, target: float) -> float:
 
 def _cycle_edges(sig: Signal, threshold: Optional[float], edge: str,
                  start: Optional[float], end: Optional[float], *,
-                 metric: str) -> Optional[np.ndarray]:
+                 metric: str, slot: str = 'sig') -> Optional[np.ndarray]:
     """Validated crossings for the period family, or ``None`` on NaN data.
 
     The crossings contract: ``threshold=None`` is the midpoint of
@@ -1368,7 +1370,8 @@ def _cycle_edges(sig: Signal, threshold: Optional[float], edge: str,
     ):
         return None
     return _select_crossings(
-        sig, _magnitude_samples(sig), threshold, edge, None, start, end,
+        sig, _magnitude_samples(sig, metric, slot), threshold, edge,
+        None, start, end,
         metric=metric, lo=lo, hi=hi, details=_timing_details(sig),
     )
 
@@ -1431,7 +1434,8 @@ def _cycle_period(sig: Signal, threshold, edge, start, end, *,
 
 
 @metric(domain='tran', unit='s',
-        param_units={'threshold': '[y]', 'start': 's', 'end': 's'})
+        param_units={'threshold': '[y]', 'start': 's', 'end': 's'},
+        complex_readers={'sig': _magnitude_y})
 def average_period(sig: Transient, threshold: Optional[float] = None, *,
                    edge: Literal['rising', 'falling', 'any'] = 'rising',
                    start: Optional[float] = None,
@@ -1480,7 +1484,8 @@ def average_period(sig: Transient, threshold: Optional[float] = None, *,
 
 
 @metric(domain='tran', unit='Hz',
-        param_units={'threshold': '[y]', 'start': 's', 'end': 's'})
+        param_units={'threshold': '[y]', 'start': 's', 'end': 's'},
+        complex_readers={'sig': _magnitude_y})
 def average_frequency(sig: Transient, threshold: Optional[float] = None, *,
                       edge: Literal['rising', 'falling', 'any'] = 'rising',
                       start: Optional[float] = None,
@@ -1641,7 +1646,7 @@ def _level_crossings(sig: Signal, threshold: Optional[float],
     ):
         return None
     x = np.asarray(sig.x, dtype=float)
-    y = _magnitude_samples(sig)
+    y = _magnitude_samples(sig, metric)
     if threshold is None:
         level = _window_threshold(x[lo:hi + 1], y[lo:hi + 1], start, end)
     else:
@@ -1690,7 +1695,8 @@ def _cycle_duty(sig: Signal, threshold, edge, start, end, *, metric: str):
 
 
 @metric(domain='tran', unit='',
-        param_units={'threshold': '[y]', 'start': 's', 'end': 's'})
+        param_units={'threshold': '[y]', 'start': 's', 'end': 's'},
+        complex_readers={'sig': _magnitude_y})
 def average_duty(sig: Transient, threshold: Optional[float] = None, *,
                  edge: Literal['rising', 'falling', 'any'] = 'rising',
                  start: Optional[float] = None,
@@ -1825,7 +1831,8 @@ def _pulse_widths(sig: Signal, threshold, polarity, start, end, *,
 
 
 @metric(domain='tran', unit='s',
-        param_units={'threshold': '[y]', 'start': 's', 'end': 's'})
+        param_units={'threshold': '[y]', 'start': 's', 'end': 's'},
+        complex_readers={'sig': _magnitude_y})
 def pulse_width(sig: Transient, threshold: Optional[float] = None, *,
                 polarity: Literal['positive', 'negative'] = 'positive',
                 n: int = 1,
@@ -1944,7 +1951,9 @@ def pulse_widths(sig: Signal, threshold: Optional[float] = None, *,
 
 
 @metric(domain='tran', unit='V',
-        param_units={'out_threshold': 'V', 'start': 's', 'end': 's'})
+        param_units={'out_threshold': 'V', 'start': 's', 'end': 's'},
+        complex_readers={'sig_out_rising': _magnitude_y,
+                         'sig_out_falling': _magnitude_y})
 def hysteresis(sig_in_rising: Transient, sig_out_rising: Transient,
                sig_in_falling: Transient, sig_out_falling: Transient, *,
                out_threshold: Optional[float] = None,
@@ -2119,7 +2128,7 @@ def hysteresis(sig_in_rising: Transient, sig_out_rising: Transient,
 
 def _time_above(sig: Signal, threshold: Optional[float],
                 start: Optional[float], end: Optional[float], *,
-                metric: str) -> tuple[float, float]:
+                metric: str, reader_metric: str | None = None) -> tuple[float, float]:
     """``(time above threshold, window duration)`` over ``[start, end]``.
 
     Shared by :func:`on_time` and :func:`off_time`. The window is clipped
@@ -2140,7 +2149,7 @@ def _time_above(sig: Signal, threshold: Optional[float],
         start_idx=lo, stop_idx=hi + 1,
     ):
         return float('nan'), b - a
-    y = _magnitude_samples(sig)
+    y = _magnitude_samples(sig, reader_metric or metric)
     if threshold is None:
         threshold = _window_threshold(x[lo:hi + 1], y[lo:hi + 1], start, end)
     xw, yw = _interpolated_window(x, y, lo, hi, start, end)
@@ -2149,7 +2158,8 @@ def _time_above(sig: Signal, threshold: Optional[float],
 
 
 @metric(domain='tran', unit='s',
-        param_units={'threshold': '[y]', 'start': 's', 'end': 's'})
+        param_units={'threshold': '[y]', 'start': 's', 'end': 's'},
+        complex_readers={'sig': _magnitude_y})
 def on_time(sig: Transient, threshold: Optional[float] = None, *,
             start: Optional[float] = None,
             end: Optional[float] = None) -> float:
@@ -2202,7 +2212,8 @@ def on_time(sig: Transient, threshold: Optional[float] = None, *,
 
 
 @metric(domain='tran', unit='s',
-        param_units={'threshold': '[y]', 'start': 's', 'end': 's'})
+        param_units={'threshold': '[y]', 'start': 's', 'end': 's'},
+        complex_readers={'sig': _magnitude_y})
 def off_time(sig: Transient, threshold: Optional[float] = None, *,
              start: Optional[float] = None,
              end: Optional[float] = None) -> float:
@@ -2238,5 +2249,5 @@ def off_time(sig: Transient, threshold: Optional[float] = None, *,
     _check_transient(sig, 'off_time')
     _crossing_window(sig, start, end, 'off_time')
     above, duration = _time_above(sig, threshold, start, end,
-                                  metric='on_time')
+                                  metric='on_time', reader_metric='off_time')
     return duration - above

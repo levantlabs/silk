@@ -138,6 +138,7 @@ class Invocation:
         self.failures = {}
         self.observed = {}
         self.locations = {}
+        self.completion_callbacks = []
 
     def prepare(self, spec):
         if spec.execution_prepared:
@@ -181,8 +182,12 @@ def invocation():
         yield value
     finally:
         from silk.circuit.test_placement import finish_invocation
-        finish_invocation(value)
-        _current.reset(token)
+        try:
+            finish_invocation(value)
+            for callback in value.completion_callbacks:
+                callback()
+        finally:
+            _current.reset(token)
 
 
 def current_invocation():

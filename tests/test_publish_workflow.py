@@ -66,7 +66,7 @@ def test_build_checks_and_keeps_the_distributions():
     runs = [step.get('run', '') for step in steps]
     check = runs.index('twine check --strict dist/*')
     upload = next(i for i, step in enumerate(steps)
-                  if step.get('uses') == 'actions/upload-artifact@v4')
+                  if step.get('uses') == 'actions/upload-artifact@v7')
     assert check < upload
     assert steps[upload]['with'] == {
         'name': 'dist', 'path': 'dist/', 'if-no-files-found': 'error'}
@@ -76,7 +76,7 @@ def test_build_checks_and_keeps_the_distributions():
 def test_publishers_upload_the_built_files_without_rebuilding(name):
     steps = JOBS[name]['steps']
     assert [step.get('uses') for step in steps] == [
-        'actions/download-artifact@v4', 'pypa/gh-action-pypi-publish@release/v1']
+        'actions/download-artifact@v8', 'pypa/gh-action-pypi-publish@release/v1']
     assert steps[0]['with'] == {'name': 'dist', 'path': 'dist/'}
     assert not any('run' in step for step in steps)
 

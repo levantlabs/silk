@@ -646,10 +646,8 @@ class TestAddElementModule:
     def test_body_net_not_declared_as_port_reported_by_struct013(self, pdk, tmp_path):
         """REPORTED (TASK-93, default lint). The body wires the PMOS to 'vdd'
         but the port list has no vdd: '.subckt leaky vin vout vss' with an
-        internal floating supply node. ngspice-42: v(y)=0.0, no error. This
-        cell tracked the fix through three stages — SILENT-GAP before
-        TASK-38, then the opt-in STRUCT-009 report, and since the TASK-93
-        owner ruling the DEFAULT registry names the rail and the terminals on
+        internal floating supply node. ngspice-42: v(y)=0.0, no error. The
+        DEFAULT registry names the rail and the terminals on
         it (STRUCT-013 HIDDEN_SUPPLY_NET, which keys on the wiring). The
         opt-in STRUCT-009 still reports the same block from the other side —
         the missing POWER port declaration — and both are asserted here so a

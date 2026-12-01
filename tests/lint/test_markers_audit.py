@@ -6,6 +6,8 @@ gone stale? The first half is proven here on real sky130 modules; the
 second half checks the stale-marker reporting provided by ``LintReport.no_connect_ports`` and
 ``LintReport.stale_markers``.
 """
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -16,7 +18,7 @@ from silk.lint.registry import RuleRegistry
 from silk.lint.rules.stress import JunctionOverrangeRule
 from silk.lint.rules.structural import DanglingPortRule, FloatingNetRule
 from silk.lint.waivers import Waiver, WaiverFile, WaiverMatcher, apply_waivers
-from silk.lint_markers import NoConnect, NoConnectPort
+from silk.lint_markers import NoConnect, NoConnectPort, find_stale_markers
 
 
 def _mod(pdk, tmp_path, fname, name=None):
@@ -272,6 +274,46 @@ def test_pre_task_51_json_without_kind_still_loads_as_net_markers(pdk, tmp_path)
     assert back.no_connect_ports == [] and back.stale_markers == []
 
 
+def test_stale_port_marker_reads_each_placement(pdk, tmp_path):
+    child = _inverter_with_enable(pdk, tmp_path)
+    top = _mod(pdk, tmp_path, 'top.cir')
+    for instance in ('u1', 'u2'):
+        top.add_module(child, instance)
+        top.add_no_connect_port(instance, 'en', reason='enable unused')
+    assert find_stale_markers(top) == []
+
+    top.connect_module('u1', en='en_wired')
+    stale = find_stale_markers(top)
+    assert [(m.instance, m.port, m.wired_to) for m in stale] == [
+        ('u1', 'en', ('en_wired',)),
+    ]
+
+    child.pin_list['en'].net = 'definition_only'
+    assert find_stale_markers(top) == stale
+
+
+def test_stale_port_marker_falls_back_only_without_placement_pins(pdk, tmp_path):
+    top = _top_with_two_dangling_ports(pdk, tmp_path)
+    marker = top.add_no_connect_port('u1', 'en', reason='enable unused')
+    entry = dict(top.elem_dict['u1'])
+    # Live Module views fill in missing placement pins when read.
+    legacy = SimpleNamespace(elem_dict={'u1': entry}, _no_connect_ports=[marker])
+    entry['device'].pin_list['en'].net = 'definition_only'
+    entry['pin_list'] = {}
+    assert find_stale_markers(legacy) == []
+
+    del entry['pin_list']
+    stale = find_stale_markers(legacy)
+    assert [(m.instance, m.port, m.wired_to) for m in stale] == [
+        ('u1', 'en', ('definition_only',)),
+    ]
+
+    del entry['device'].pin_list['en']
+    assert find_stale_markers(legacy) == []
+    del legacy.elem_dict['u1']
+    assert find_stale_markers(legacy) == []
+
+
 def test_stale_markers_surface_in_the_report(pdk, tmp_path):
     """Pre-fix: a NoConnect whose net later became a real node, or a
     NoConnectPort whose pin later got wired, was silently kept — nothing in
@@ -290,7 +332,7 @@ def test_stale_markers_surface_in_the_report(pdk, tmp_path):
     top = _mod(pdk, tmp_path, 'top.cir')
     top.add_module(inv, 'u1', nets={'in': 'a', 'vdd': 'vdd', 'gnd': '0'})
     top.add_no_connect_port('u1', 'en', reason='enable unused')
-    top.elem_dict['u1']['device'].pin_list['en'].net = 'en_wired'   # later wired
+    top.connect_module('u1', en='en_wired')
     stale_nets = generate_report(inv, auto_discover_config=False).lint.stale_markers
     stale_ports = generate_report(top, auto_discover_config=False).lint.stale_markers
     assert [m.net_name for m in stale_nets] == ['probe_a']
@@ -298,6 +340,10 @@ def test_stale_markers_surface_in_the_report(pdk, tmp_path):
     assert [(m.instance, m.port) for m in stale_ports] == [('u1', 'en')]
     assert stale_ports[0].wired_to == ('en_wired',)
     assert [m.target() for m in stale_nets + stale_ports] == ['net probe_a', 'port u1.en']
+    assert [m.describe() for m in stale_nets + stale_ports] == [
+        "stale NoConnect on net probe_a ('test tap'): wired to mtap.d, mload.g",
+        "stale NoConnectPort on port u1.en ('enable unused'): wired to en_wired",
+    ]
 
 
 def test_no_connect_on_a_one_pin_net_is_not_stale(pdk, tmp_path):
@@ -344,7 +390,7 @@ def test_stale_markers_survive_json_and_render_as_warning_rows(pdk, tmp_path):
     top.add_module(_inverter_with_enable(pdk, tmp_path), 'u1',
                     nets={'in': 'a', 'vdd': 'vdd', 'gnd': '0'})
     top.add_no_connect_port('u1', 'en', reason='enable unused')
-    top.elem_dict['u1']['device'].pin_list['en'].net = 'en_wired'
+    top.connect_module('u1', en='en_wired')
     rep = generate_report(top, auto_discover_config=False)
     p = tmp_path / 'lint.json'
     rep.lint.save_json(p)
@@ -458,6 +504,6 @@ def test_wired_target_with_reregistered_marker_yields_one_stale_row(pdk, tmp_pat
                     nets={'in': 'a', 'vdd': 'vdd', 'gnd': '0'})
     top.add_no_connect_port('u1', 'en', reason='enable unused')
     top.add_no_connect_port('u1', 'en', reason='enable unused')   # re-registered, no-op
-    top.elem_dict['u1']['device'].pin_list['en'].net = 'en_wired'
+    top.connect_module('u1', en='en_wired')
     stale = generate_report(top, auto_discover_config=False).lint.stale_markers
     assert [(m.instance, m.port) for m in stale] == [('u1', 'en')]

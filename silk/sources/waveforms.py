@@ -10,6 +10,8 @@
 import functools
 from enum import Enum, IntEnum
 
+import numpy as np
+
 from silk.elements.factory import ParamDescriptor
 from silk.utils._utils import _parse_si, _resolve_value
 from silk.utils.deck_text import card_text, refuse_line_breaks
@@ -541,7 +543,7 @@ class Pulse(_Waveform):
             return 0
         value = self._resolve('np')
         count = _parse_si(value)
-        if (isinstance(value, bool) or not math.isfinite(count)
+        if (isinstance(value, (bool, np.bool_)) or not math.isfinite(count)
                 or count < 0 or not count.is_integer()):
             raise ValueError('Pulse np must be a finite nonnegative integer '
                              '(0 or None means unlimited)')

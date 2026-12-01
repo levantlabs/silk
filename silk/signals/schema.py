@@ -101,8 +101,8 @@ AnySignal = typing.Annotated[Signal, ANY]
 #: re-exported from ``silk.signals``: :class:`silk.simulation.analysis.Transient`
 #: is the ANALYSIS a testbench runs, and it is the far more commonly written
 #: of the two. These live beside :func:`silk.signals.metric`, are imported only where a
-#: metric is DEFINED, and are spelled as the approved design (§4.2) spells
-#: them. A module that needs both should alias one at the import.
+#: metric is defined. A module that needs both names should alias one at
+#: the import.
 Transient = typing.Annotated[Signal, TRANSIENT]
 
 #: A small-signal transfer over frequency — a ``.ac`` probe.
@@ -302,7 +302,8 @@ def _check_outputs(fn, outputs):
 
 
 def metric(*, domain: str, unit: str = '', param_units: dict | None = None,
-           outputs: Mapping[str, str] | None = None):
+           outputs: Mapping[str, str] | None = None,
+           complex_readers: Mapping[str, typing.Callable] | None = None):
     """Attach schema metadata to a metric function and register it.
 
     Parameters
@@ -347,6 +348,11 @@ def metric(*, domain: str, unit: str = '', param_units: dict | None = None,
         ``{param_name: unit}`` for the scalar (non-Signal) params. Declared
         for params that carry a physical unit; a count, a string selector or
         a dimensionless fraction is left out and reflects as ``None``.
+
+    complex_readers : dict, optional
+        Map signal slots to their runtime sample readers, which receive the raw
+        y array and use both components of complex samples.
+        Frequency-response slots already declare this through their kind.
 
     outputs : dict, optional
         Public float fields of an annotated result object, mapped to units.
@@ -400,12 +406,18 @@ def metric(*, domain: str, unit: str = '', param_units: dict | None = None,
         # metadata. The kind pass is TASK-196's: without it a Signal input
         # with no kind would export as a slot a consumer cannot wire.
         _reflect_param_types(fn)
-        _reflect_signal_inputs(fn)
+        slots = _reflect_signal_inputs(fn)
+        readers = dict(complex_readers or {})
+        for slot, reader in readers.items():
+            if slot not in slots or not callable(reader):
+                raise TypeError(f'{fn.__qualname__}: invalid complex reader for {slot!r}')
         fn._silk_metric = {
             'domain': domain,
             'unit': unit,
             'param_units': dict(param_units or {}),
         }
+        if readers:
+            fn._silk_metric['complex_readers'] = readers
         if outputs is not None:
             fn._silk_metric['outputs'] = dict(outputs)
         name = fn.__name__
@@ -690,14 +702,22 @@ def _reflect_param_types(fn) -> dict:
     return out
 
 
+def _complex_reader(metric_name, slot='sig'):
+    fn = _REGISTRY.get(metric_name)
+    if fn is not None:
+        return fn._silk_metric.get('complex_readers', {}).get(slot)
+    return None
+
+
 def metric_schema(fn) -> dict:
     """Return the schema dict for one decorated metric function.
 
-    ``signal_inputs[]`` is a list of ``{'name', 'kind'}`` OBJECTS
+    ``signal_inputs[]`` carries ``name``, ``kind``, and ``accepts_complex``
     (``format_version`` ``'2.0'``). ``kind`` is the name of a
     ``silk.signals.kinds.SignalKind``, reflected from the parameter's
     ``Annotated[Signal, KIND]`` annotation, and the table it indexes into is
-    published once per export under ``_meta.signal_kinds``.
+    published once per export under ``_meta.signal_kinds``; the reader and kind
+    determine whether the slot accepts complex samples.
 
     ``parameters[]`` carries ``type``, ``optional`` and ``choices`` alongside
     the name, unit, default and required flag — all three reflected from the
@@ -721,8 +741,15 @@ def metric_schema(fn) -> dict:
                       inspect.Parameter.VAR_KEYWORD):
             continue
         if name in signal_kinds:
-            signal_inputs.append({'name': name,
-                                  'kind': signal_kinds[name].name})
+            kind = signal_kinds[name]
+            signal_inputs.append({
+                'name': name,
+                'kind': kind.name,
+                'accepts_complex': kind.sample_dtype != 'real' and (
+                    kind.sample_dtype == 'complex'
+                    or name in meta.get('complex_readers', {})
+                ),
+            })
         else:
             required = p.default is inspect.Parameter.empty
             type_name, optional, choices = param_types[name]

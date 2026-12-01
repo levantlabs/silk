@@ -927,6 +927,79 @@ def test_bandgap_two_specs_one_metric():
     assert "def build_bandgap_with_tests(pdk):" in code
 
 
+def _output_spec(**tests):
+    spec = _base()
+    spec["tests"] = [
+        dict(spec["tests"][0], name=test_name, analyses=_TRAN,
+             sources=[{"type": "VoltageSource", "instance": "vin",
+                       "positive": "vin", "negative": "gnd", "dc": 1.0}],
+             dut_portmap={"vin": "vin", "vout": "vout"},
+             metrics=[{"name": "output", "type": "average", "signal": "vout"}],
+             specs=[{"name": name, "metric": "output", "op": ">",
+                     "target": 0.5} for name in names])
+        for test_name, names in tests.items()
+    ]
+    return spec
+
+
+@pytest.mark.parametrize("test_names", [("first", "second"), ("second", "first")])
+def test_repeated_spec_name_builds_and_reports(test_names, tmp_path):
+    from silk import PortDir
+    from silk.circuit.modules import Module
+
+    def _build_c(pdk):
+        mod = Module('c', str(tmp_path), 'c.cir', pdk_details=pdk, module_name='c')
+        mod.define_module_ports({'vin': PortDir.IN, 'vout': PortDir.OUT})
+
+        def model(ports, t, params):
+            ports.vout.v = ports.vin.v
+
+        mod.set_behavioral_model(model, execution='vector')
+        mod.simulator = 'behavioral'
+        return mod
+
+    name = "Output's level"
+    spec = _output_spec(**{test: [name] for test in test_names})
+    ns = {'_build_c': _build_c}
+    exec(generate_testbenches(spec), ns)
+    mod = ns['build_c_with_tests'](None)
+    assert mod.list_tests() == list(test_names)
+    assert {s.key: s.name for s in mod._specs} == {
+        f'{test}.{name}': name for test in test_names
+    }
+    for test in test_names:
+        report = mod._tests[test].run()
+        assert report.passed
+        assert f"[PASS]  {name}: " in report.summary()
+
+
+@pytest.mark.parametrize("repeat_conflicting_name", [False, True])
+def test_generated_spec_key_collides_with_display_name(repeat_conflicting_name):
+    tests = {"first": ["Output"], "second": ["Output"], "third": ["first.Output"]}
+    if repeat_conflicting_name:
+        tests["fourth"] = ["first.Output"]
+    with pytest.raises(TestbenchSpecError) as exc:
+        generate_testbenches(_output_spec(**tests))
+    message = str(exc.value)
+    assert "'first.Output'" in message
+    assert "test 'first' spec 'Output'" in message
+    assert "test 'third' spec 'first.Output'" in message
+
+
+def test_generated_spec_keys_collide_at_dotted_boundary():
+    from silk.codegen.testbench_generator import _generated_spec_keys
+
+    # Public codegen requires identifier test names. Exercise concatenation
+    # directly so dotted test names can reach the key collision check.
+    spec = _output_spec(**{"a.b": ["c"], "a": ["b.c"], "other": ["c", "b.c"]})
+    with pytest.raises(TestbenchSpecError) as exc:
+        _generated_spec_keys(spec["tests"])
+    message = str(exc.value)
+    assert "'a.b.c'" in message
+    assert "test 'a.b' spec 'c'" in message
+    assert "test 'a' spec 'b.c'" in message
+
+
 # --- Task 8 review: builder omission regression coverage --------------------
 #
 # TB8 correctly omits the build_<circuit>_with_tests assembler when
@@ -1139,10 +1212,8 @@ def test_slow_dependent_and_behavioral_sources_in_rig_and_test_run_on_ngspice(tm
     from silk.elements import elements
 
     code = generate_testbenches(BRANCH_CURRENT_SPEC)
-    # Every dependent/behavioral kind this task adds emits a direct
-    # sources.<ClassName>(...) call inside tb.add(...) — see the AC#1 lines
-    # recorded in the task notes; independent vseed is unchanged (still
-    # sources.vdc(...)).
+    # Dependent and behavioral sources emit direct class constructors
+    # inside tb.add(...). The independent vseed uses sources.vdc(...).
     assert ("tb.add(sources.VoltageControlledVoltageSource("
             "'e1', out_pos='mirror', out_neg='0', ctrl_pos='seed', "
             "ctrl_neg='0', gain=2))") in code
@@ -1378,3 +1449,119 @@ def test_device_parameter_metric_requires_dut_relative_path():
     ])
     with pytest.raises(TestbenchSpecError, match=r"test 't' metric 'gm'.*DUT-relative"):
         generate_testbenches(spec)
+
+
+@pytest.mark.parametrize("path, where, known", [
+    ((), "TestbenchSpec", "circuit_name"),
+    (("rigs", 0), "rig 'bias'", "sources"),
+    (("rigs", 0, "sources", 0), "rig 'bias': Source 'supply'", "positive"),
+    (("tests", 0), "test 't'", "dut_portmap"),
+    (("tests", 0, "sources", 0), "test 't': Source 'vin'", "waveform"),
+    (("tests", 0, "sources", 0, "waveform"), "test 't': Source 'vin' waveform", "params"),
+    (("tests", 0, "sources", 0, "waveform", "params"),
+     "test 't': Source 'vin' waveform params", "v1"),
+    (("tests", 0, "sources", 1), "test 't': Source 'copy'", "ctrl_pos"),
+    (("tests", 0, "sources", 2), "test 't': Source 'behavioral'", "expression"),
+    (("tests", 0, "analyses", 0), "test 't' analysis 'transient'", "step"),
+    (("tests", 0, "metrics", 0), "test 't' metric 'mean'", "signal"),
+    (("tests", 0, "specs", 0), "test 't' spec 'Mean'", "target"),
+    (("tests", 0, "devices", 0), "test 't' devices entry 'm1'", "nets"),
+    (("tests", 0, "ideal_elements", 0), "test 't' ideal_elements entry 'r1'", "params"),
+    (("tests", 0, "probes", 0), "test 't': probes[0]", "signal"),
+    (("tests", 0, "derived_signals", 0), "test 't' derived signal 'scaled'", "inputs"),
+    (("tests", 0, "submodules", 0), "test 't' submodules[0] ('aux')", "module_ref"),
+    (("tests", 0, "submodules", 0, "module_ref"),
+     "test 't' submodules[0] ('aux') module_ref", "module_var"),
+])
+def test_unknown_fields_refused_before_emission(monkeypatch, path, where, known):
+    from silk.codegen import testbench_generator
+
+    d = _base(
+        sources=[
+            {"type": "VoltageSource", "instance": "vin", "positive": "in",
+             "negative": "0", "waveform": {"type": "pulse", "params": {
+                 "v1": 0, "v2": 1, "td": 0, "tr": 1e-9, "tf": 1e-9,
+                 "pw": 1e-6, "per": 2e-6}}},
+            {"type": "VCVS", "instance": "copy", "out_pos": "vc", "out_neg": "0",
+             "ctrl_pos": "in", "ctrl_neg": "0", "gain": 2},
+            {"type": "BehavioralVoltage", "instance": "behavioral",
+             "positive": "vb", "negative": "0", "expression": "V(in)"},
+        ],
+        analyses=[{"kind": "transient", "step": 1e-9, "stop": 1e-6}],
+        metrics=[{"name": "mean", "type": "average", "signal": "vout"}],
+        specs=[{"name": "Mean", "metric": "mean", "op": ">", "target": 0}],
+        devices=[{"type": "nmos1p8", "instance": "m1", "params": {"w": 1, "l": 0.35},
+                  "nets": {"d": "vout", "g": "in", "s": "0", "b": "0"}}],
+        ideal_elements=[{"type": "resistor", "instance": "r1", "params": {"value": 100},
+                         "nets": {"p": "vout", "n": "0"}}],
+        probes=[{"signal": "vout"}],
+        derived_signals=[{"name": "scaled", "operation": "scale", "inputs": ["vout"],
+                          "params": {"gain": 2}}],
+        submodules=[{"instance_name": "aux", "module_ref": {
+            "import_path": ".helpers", "module_var": "mod"}, "array": 2,
+            "nets": {"custom_port": "aux[$i]"}}],
+    )
+    d["rigs"] = [{"name": "bias", "sources": [
+        {"type": "VoltageSource", "instance": "supply", "positive": "vdd", "negative": "0"}]}]
+    result = generate_testbenches(d)
+    assert "custom_port" in result
+    entry = d
+    for key in path:
+        entry = entry[key]
+    unknown = ("_unrolled_scalar_nets" if path[-2:] == ("submodules", 0) else
+               "key" if path[-2:] == ("specs", 0) else "bogus")
+    entry[unknown] = "ignored"
+
+    def fail_if_emitting(*args):
+        pytest.fail("started emitting code before rejecting an unknown field")
+
+    monkeypatch.setattr(testbench_generator, "_imports", fail_if_emitting)
+    with pytest.raises(TestbenchSpecError) as error:
+        generate_testbenches(d if not path else TestbenchSpec.from_dict(d))
+    assert where in str(error.value)
+    label = "key" if path[-2:] == ("derived_signals", 0) else "field"
+    assert f"unknown {label}(s) [{unknown!r}]; known fields:" in str(error.value)
+    assert repr(known) in str(error.value).split("known fields:", 1)[1]
+
+
+@pytest.mark.parametrize('direct', [False, True])
+def test_numpy_temperature_and_exact_metric_and_spec_literals(tmp_path, direct):
+    import numpy as np
+    from silk import PortDir
+    from silk.circuit.modules import Module
+
+    def _build_c(pdk):
+        mod = Module('c', str(tmp_path), 'c.cir', pdk_details=pdk, module_name='c')
+        mod.define_module_ports({'vin': PortDir.IN, 'vout': PortDir.OUT})
+        return mod
+
+    raw = _output_spec(measure=['level'])
+    raw['save_device_params'] = np.bool_(True)
+    test = raw['tests'][0]
+    test['temperature_c'] = np.float32(.3)
+    test['metrics'][0]['params'] = {'start': np.float32(.3)}
+    test['specs'][0]['target'] = np.uint64(2**63 + 1)
+    spec = TestbenchSpec.from_dict(raw) if direct else raw
+    code = generate_testbenches(spec)
+    namespace = {'_build_c': _build_c}
+    exec(compile(code, '<generated>', 'exec'), namespace)
+    mod = namespace['build_c_with_tests'](None)
+    temperature = mod._tests['measure'].netlist.simulator_options['temp']
+    assert type(temperature) is float and temperature == .3
+    assert 'np' not in namespace
+    assert 'mod.save_device_params = True' in code
+    assert 'tb.set_temperature(0.3)' in code
+    assert 'start=0.3' in code
+    assert '9223372036854775809' in code
+    assert isinstance(test['temperature_c'], np.float32)
+
+
+@pytest.mark.parametrize('value', [-273.15, float('inf'), True])
+def test_numpy_temperature_keeps_existing_constraints(value):
+    import numpy as np
+
+    raw = _output_spec(measure=['level'])
+    raw['tests'][0]['temperature_c'] = (np.bool_(value) if isinstance(value, bool)
+                                       else np.float32(value))
+    with pytest.raises(TestbenchSpecError, match='temperature_c.*above -273.15'):
+        generate_testbenches(raw)

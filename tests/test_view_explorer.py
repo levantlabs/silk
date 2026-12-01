@@ -393,7 +393,7 @@ Values:
 
 @pytest.mark.skipif(_reason_to_skip() is not None, reason=_reason_to_skip() or '')
 def test_explorer_kind_sections_pre_feature_layout_restore(tmp_path):
-    """TASK-319, reviewer decision (c): a saved layout from before this
+    """A layout saved before kind sections were added
     feature has an 'expanded' array but no 'sections' field at all. On
     restore that absence means "apply the KIND_SECTIONS defaults" (Voltages
     open, Currents closed) -- never "the user closed both", which is what

@@ -195,7 +195,7 @@ def test_plain_and_planned_tests_share_one_walk(sky130_tb, fake_sim, n_workers):
     assert results[_key(plain)].metrics['gain'] == GAIN['tt']
 
 
-# --- failures (owner ruling D2) ---------------------------------------------
+# --- Failure cases -----------------------------------------------------------
 
 @pytest.mark.parametrize('n_workers', [None, 2])
 def test_a_failed_corner_is_kept_out_and_counted(sky130_tb, fake_sim, n_workers):
@@ -457,15 +457,15 @@ def test_grid_refuses_scalar_consumers(sky130_tb):
 
 
 @pytest.mark.parametrize('values', [[0.2], [0.2, 0.4]])
-def test_variable_lists_name_the_scalar_consumer_refusal(sky130_tb, values):
+def test_optimizer_refuses_design_condition_identity_overlap(sky130_tb, values):
     from silk import Variable
     from silk.optimize import Optimizer, VariableSpace
     knob = Variable('knob', value=0.5, bounds=(0, 1))
     tb = sky130_tb.set_variable_values(knob, values)
     optimizer = Optimizer(tb, VariableSpace([knob]))
-    with pytest.raises(ConfigurationError, match='Variable lists'):
+    with pytest.raises(ConfigurationError, match='both a design variable'):
         optimizer.evaluate({'knob': 0.3})
-    with pytest.raises(ConfigurationError, match='Variable lists'):
+    with pytest.raises(ConfigurationError, match='both a design variable'):
         optimizer.sweep(n=2)
     with pytest.raises(ConfigurationError, match='Variable lists'):
         tb.module.run_test(tb.test_name, store=True)
@@ -1298,3 +1298,131 @@ def test_single_test_workers_keep_arguments_and_labels(sky130_tb, fake_sim):
         tb.run(n_workers=2, voltage=1.6)
     with pytest.raises(ConfigurationError, match='store=True'):
         tb.module.run_test('op', n_workers=2, store=True)
+
+
+@pytest.mark.parametrize('shape', [
+    'corners', 'one_corner', 'temperature', 'supply', 'pvt', 'variable', 'group'])
+def test_optimizer_uses_declared_inventory(sky130_tb, fake_sim, shape):
+    from silk import Variable, VariableSpace, Optimizer
+
+    tb = sky130_tb
+    condition = Variable('vg', value=1, bounds=(0, 3))
+    design = Variable('x', value=1, bounds=(1, 2))
+    tb.netlist.sig_sources_dict['vg'].dc = condition
+    tb.add_metric('coordinate', lambda ckt: ckt.load_signal('vd', 'V').y[0] + condition.value)
+    if shape in ('corners', 'pvt', 'group'):
+        tb.set_corners(['tt', 'ff'])
+    if shape == 'one_corner':
+        tb.set_corners(['ff'])
+    if shape in ('temperature', 'pvt'):
+        tb.set_temperatures([27, 85])
+    if shape in ('supply', 'pvt'):
+        tb.set_supply_voltages([1.2, 1.8], source='vd')
+    if shape in ('variable', 'group'):
+        tb.set_variable_values(condition, [1.5, 2.5])
+    if shape == 'group':
+        tb.set_groups([['corner', condition]])
+    ordinary = tb.run()
+    opt = (Optimizer(tb, VariableSpace([design]))
+           .add_objective('coordinate', maximize=True)
+           .add_objective('gain', reduction='mean'))
+    record = opt.evaluate({'x': 2})
+    assert record['metrics'] is None
+    assert record['verification']['complete'], record
+    assert [row['key'] for row in record['conditions']] == list(ordinary.reports)
+    assert [row['metrics'] for row in record['conditions']] == [
+        report.metrics for report in ordinary.reports.values()]
+    assert record['objectives'][0]['condition'] == min(
+        ordinary.reports, key=lambda key: ordinary.reports[key].metrics['coordinate'])
+    assert record['objectives'][1]['condition'] is None
+    assert record['objectives'][1]['conditions'] == list(ordinary.reports)
+    assert condition.value == 1
+    assert design.value == 2
+    assert opt.best is record
+
+    if shape in ('corners', 'pvt', 'group'):
+        subset = opt.evaluate({}, corner='ff')
+        assert subset['status'] == 'success'
+        assert not subset['verification']['complete']
+        assert {item['reason'] for item in subset['coverage']['missing']} == {'corner_not_selected'}
+        assert opt.best is record
+        assert opt.evaluate({}, corner=None)['verification']['complete']
+    if shape == 'one_corner':
+        assert opt.evaluate({}, corner='ff')['verification']['complete']
+        unexpected = opt.evaluate({}, corner='tt')
+        assert unexpected['coverage']['unexpected_keys'] == ['tt']
+        assert not unexpected['verification']['complete']
+        assert opt.best is record
+
+
+def test_optimizer_records_late_abort_after_measured_conditions(
+        sky130_tb, fake_sim, monkeypatch):
+    from silk import Optimizer, Variable, VariableSpace
+
+    monkeypatch.setattr('silk.simulation.executor.os.cpu_count', lambda: 2)
+    tb = sky130_tb
+    rail = Variable('rail', value=1.8)
+    design = Variable('x', value=1, bounds=(1, 2))
+    tb.netlist.sig_sources_dict['vd'].dc = rail
+    tb.set_variable_values(rail, [1.6, 1.7, 1.9])
+    prepare = tb._prepare_run
+    measured = []
+    evaluate = tb._evaluate_run
+
+    def preparing(*args, **kwargs):
+        if rail.value == 1.9:
+            raise ConfigurationError('later condition refused')
+        return prepare(*args, **kwargs)
+
+    def evaluating(*args, **kwargs):
+        measured.append(rail.value)
+        return evaluate(*args, **kwargs)
+
+    monkeypatch.setattr(tb, '_prepare_run', preparing)
+    monkeypatch.setattr(tb, '_evaluate_run', evaluating)
+    opt = Optimizer(tb, VariableSpace([design])).add_objective('gain')
+    record = opt.evaluate({'x': 2}, n_workers=2)
+    assert measured == [1.6, 1.7], record['error']
+    assert rail.value == 1.8
+    assert design.value == 2
+    assert record['error'] == 'later condition refused'
+    assert record['error_type'] == 'ConfigurationError'
+    assert record['coverage']['executed'] is None
+    assert not record['verification']['complete']
+    assert opt.best is None
+
+
+def test_optimizer_suite_corner_requests(sky130_tb, fake_sim, monkeypatch):
+    from silk import Optimizer, Variable, VariableSpace
+    from silk.circuit.spec_report import SpecReport
+    from tests.test_run_split import _replacement_bench
+
+    collection = sky130_tb.set_corners(['tt', 'ff'])
+    scalar = _replacement_bench(sky130_tb.module.dir_folder)
+    scalar.set_corner('ff')
+    requests = []
+
+    def prepare(corner, **kwargs):
+        requests.append(corner)
+        return SpecReport('op', 'amp', {'gain': 10},
+                          corner=scalar._default_corner() if corner is None else corner)
+
+    monkeypatch.setattr(scalar, '_prepare_run', prepare)
+    opt = Optimizer({'scalar': scalar, 'corners': collection}, VariableSpace([Variable('x', value=1)]))
+    opt.add_objective('gain', test='scalar')
+    omitted = opt.evaluate({})
+    default = opt.evaluate({}, corner=None)
+    partial = opt.evaluate({}, corner='ff')
+    assert requests == ['tt', None, 'ff']
+    assert omitted['conditions'][0]['corner'] == 'tt'
+    assert default['conditions'][0]['corner'] == 'ff'
+    assert omitted['verification']['complete'] and default['verification']['complete']
+    assert not partial['verification']['complete']
+    assert partial['coverage']['missing'] == [
+        {'test': 'corners', 'key': 'tt', 'reason': 'corner_not_selected'}]
+    scalar.set_corner('ss')
+    assert opt.pareto == [omitted]
+    collection.set_corners(['ff'])
+    whole = opt.evaluate({}, corner='ff')
+    assert whole['verification']['complete']
+    assert opt.best is whole

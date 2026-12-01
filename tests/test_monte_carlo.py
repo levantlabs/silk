@@ -41,12 +41,12 @@ def events(monkeypatch):
     return log
 
 
-def _bench(tmp_path, pdk_name, device):
+def _bench(tmp_path, pdk_name, device, **pdk_options):
     from silk import load_pdk, sources
     from silk.circuit.circuit_elements import PortDir
     from silk.circuit.modules import Module
     from silk.simulation import analysis
-    pdk = load_pdk(pdk_name)
+    pdk = load_pdk(pdk_name, **pdk_options)
     mod = Module(pdk_name, str(tmp_path), 'amp.cir', pdk_details=pdk,
                  module_name='amp')
     mod.define_module_ports({'d': PortDir.OUT, 'g': PortDir.IN,
@@ -1235,3 +1235,319 @@ def test_declared_run_workers_keep_chunk_path(sky130_tb, fake_sim, monkeypatch):
     assert parallel.seeds == serial.seeds
     assert parallel.settings == serial.settings
     assert [r.metrics for r in parallel.values()] == [r.metrics for r in serial.values()]
+
+
+@pytest.mark.parametrize('mode', ['estimate', 'pdk_default'])
+def test_monte_carlo_device_junction_geometry_follows_live_width(tmp_path, fake_sim, mode):
+    tb = _bench(tmp_path, 'sky130', 'nmos1p8', junction_geometry=mode)
+    dev = tb.module.elem_dict['M1']['device']
+    tb.run_monte_carlo(1, seed=7, n_workers=1)
+    initial = fake_sim.deck_text(('tt', 0))
+    assert (' as=0.29 ' in initial) == (mode == 'estimate')
+    dev.w = 2
+    dev.ad = 0
+    tb.run_monte_carlo(2, seed=7, n_workers=1)
+    for i in range(2):
+        text = fake_sim.deck_text(('tt', i))
+        assert f'.options seed={derive_sample_seed(7, i)}' in text
+        line = next(row for row in text.splitlines() if row.startswith('XMM1 '))
+        assert ' w=2 ' in line and ' ad=0' in line
+        if mode == 'estimate':
+            assert line.endswith(' as=0.58 pd=4.58 ps=4.58')
+        else:
+            assert ' as=' not in line
+
+
+def test_monte_carlo_plan_preview_preserves_sample_identity_without_allocating(
+        sky130_tb, monkeypatch):
+    from silk.simulation.run_files import RunFiles
+
+    tb = sky130_tb.set_temperatures([0, 85]).set_monte_carlo(
+        3, seed=19, output_mode='new')
+    original = RunFiles.prepare_new
+    allocations = []
+
+    def prepare_new(files):
+        allocations.append(files.directory)
+        return original(files)
+
+    monkeypatch.setattr(RunFiles, 'prepare_new', prepare_new)
+    preview = tb._plan_runs(_allocate_output=False)
+    assert allocations == []
+    ordinary = tb._plan_runs()
+    assert len(allocations) == 2
+    assert [(run.key, run.sample.seed) for run in preview] == [
+        (run.key, run.sample.seed) for run in ordinary
+    ]
+    assert [run.corner_subdir[-1] for run in preview] == [
+        run.corner_subdir[-1] for run in ordinary
+    ]
+
+
+@pytest.mark.parametrize('persist', [False, True])
+def test_optimizer_chunk_reserves_fallback_and_keeps_sample_identities(
+        sky130_tb, fake_sim, monkeypatch, events, tmp_path, persist):
+    from silk import Variable
+    from silk.circuit import module_test
+    from silk.optimize import Optimizer, VariableSpace, query_results
+
+    tb = sky130_tb.set_monte_carlo(5, seed=19, samples_per_process=2, output_mode='new')
+    destination = tmp_path / 'measurements.sqlite' if persist else None
+    opt = Optimizer(tb, VariableSpace([Variable('x', value=1, bounds=(1, 2))]), db_path=destination)
+    before = set(tmp_path.rglob('*'))
+    cost = opt.preview(max_runs=9)
+    assert (cost['runs'], cost['retry_reserve'], cost['required_runs']) == (5, 5, 10)
+    assert cost['fits'] is False
+    with pytest.raises(ValueError, match='5 retry reservations'):
+        opt.evaluate({'x': 1}, max_runs=9)
+    assert set(tmp_path.rglob('*')) == before
+    assert not any(event[0] in ('prepare', 'sim') for event in events)
+    assert not opt.history
+
+    from silk.simulation import mc_chunk
+
+    simulate = tb._simulate_run
+
+    def retry_in_synthetic_backend(spec):
+        if mc_chunk.current() is not None:
+            raise mc_chunk.ChunkUnfinished('injected unfinished sample')
+        return simulate(spec)
+
+    monkeypatch.setattr(module_test.ModuleTestbench, '_simulate_run',
+                        staticmethod(retry_in_synthetic_backend))
+    with pytest.warns(RuntimeWarning, match='rerun one per process'):
+        record = opt.evaluate({'x': 1}, max_runs=10, sampling='worst_first')
+    order, = record['scheduling']['orders']
+    assert order['canonical'] == order['ordered'] == order['submitted'] == order['rerun']
+    assert len(order['rerun']) == 5
+    point, = record['verification']['monte_carlo'][0]['points']
+    assert point['trials'] == 5
+    assert [row['seed'] for row in record['conditions']] == [
+        derive_sample_seed(19, index) for index in range(5)]
+    if persist:
+        rows = query_results(destination)
+        assert [row['key'] for row in rows] == [('tt', index) for index in range(5)]
+        assert [row['sample_index'] for row in rows] == list(range(5))
+        assert [row['seed'] for row in rows] == [derive_sample_seed(19, index) for index in range(5)]
+        assert all(row['variation'] == 'mismatch' and row['status'] == 'success' for row in rows)
+
+
+def test_campaign_validates_later_sample_rows_before_allocating(
+        sky130_tb, tmp_path, monkeypatch, events):
+    tb = sky130_tb.set_corners(['tt', 'ss'])
+    tb.set_monte_carlo(2, seed=19, output_mode='new')
+    before = set(tmp_path.rglob('*'))
+    original = tb._sample_spec
+
+    def invalid_later_point(settings, corner, index, wrapper):
+        if corner == 'ss':
+            raise MonteCarloError('invalid later sample')
+        return original(settings, corner, index, wrapper)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(tb, '_sample_spec', invalid_later_point)
+        with pytest.raises(MonteCarloError, match='invalid later sample'):
+            tb._plan_runs()
+    assert set(tmp_path.rglob('*')) == before
+    pending = tb._plan_runs(_allocate_output=False)
+    assert set(tmp_path.rglob('*')) == before
+    allocated = tb._plan_runs()
+    assert set(tmp_path.rglob('*')) > before
+    assert [(row.key, row.monte_carlo, row.sample.seed) for row in pending] == [
+        (row.key, row.monte_carlo, row.sample.seed) for row in allocated]
+
+
+def test_optimizer_rejects_split_sample_groups_before_campaign_allocation(
+        sky130_tb, tmp_path, monkeypatch, events):
+    from silk import Variable
+    from silk.exceptions import SimulationConfigurationError
+    from silk.optimize import Optimizer, VariableSpace
+
+    tb = sky130_tb.set_corners(['tt', 'ss'])
+    tb.set_monte_carlo(2, seed=19, output_mode='new')
+    opt = Optimizer(tb, VariableSpace([Variable('x', value=1, bounds=(1, 2))]))
+    before = set(tmp_path.rglob('*'))
+
+    def interleave(order, compatibility):
+        rows = order['canonical']
+        return [rows[0], rows[2], rows[1], rows[3]]
+
+    monkeypatch.setattr(opt, '_learn_order', interleave)
+    with pytest.raises(SimulationConfigurationError, match='dispatch order changed before allocation'):
+        opt.evaluate({'x': 2}, sampling='worst_first', max_runs=4)
+    assert set(tmp_path.rglob('*')) == before
+    assert not opt.history
+    assert all(event[0] == 'check' for event in events)
+
+
+@pytest.mark.parametrize('sample_counts', [None, (1, 3)])
+def test_optimizer_exploration_combines_chunk_retries_without_repeating_samples(
+        sky130_tb, fake_sim, monkeypatch, events, tmp_path, sample_counts):
+    from silk import Variable
+    from silk.circuit import module_test
+    from silk.optimize import Optimizer, VariableSpace
+    from silk.simulation import mc_chunk
+
+    tb = sky130_tb.set_corners(['tt', 'ss'])
+    tb.set_monte_carlo(3, seed=19, samples_per_process=2, output_mode='new')
+    opt = Optimizer(tb, VariableSpace([Variable('x', value=1, bounds=(1, 2))]))
+    expected = {row.key: row.sample.seed for row in tb._plan_runs(_allocate_output=False)}
+    final_samples = []
+    simulate = tb._simulate_run
+
+    def unfinished(spec):
+        if mc_chunk.current() is not None:
+            raise mc_chunk.ChunkUnfinished('injected unfinished sample')
+        final_samples.append(spec.netlist._mc_sample.seed)
+        return simulate(spec)
+
+    def reverse_point(history, remaining, *, budget, seed):
+        point = remaining[-1]['condition_key']
+        return [row['work_key'] for row in remaining if row['condition_key'] == point]
+
+    monkeypatch.setattr(module_test.ModuleTestbench, '_simulate_run', staticmethod(unfinished))
+    options = dict(sampling=reverse_point, n_conditions=1, sample_counts=sample_counts)
+    cost = opt.preview(**options)
+    assert (cost['runs'], cost['retry_reserve'], cost['required_runs']) == (6, 6, 12)
+    before = set(tmp_path.rglob('*'))
+    with pytest.raises(ValueError, match='12 required'):
+        opt.evaluate({'x': 1}, max_runs=11, **options)
+    assert not opt.history and set(tmp_path.rglob('*')) == before
+    assert not any(event[0] in ('prepare', 'sim') for event in events)
+    with pytest.warns(RuntimeWarning, match='rerun one per process'):
+        record = opt.evaluate({'x': 1}, max_runs=12, **options)
+    order, = record['scheduling']['orders']
+    reversed_points = order['canonical'][3:] + order['canonical'][:3]
+    assert order['ordered'] == order['submitted'] == order['rerun'] == reversed_points
+    assert len(final_samples) == 6
+    assert {row['key']: row['seed'] for row in record['conditions']} == expected
+    assert record['verification']['complete']
+    assert [point['trials'] for point in record['verification']['monte_carlo'][0]['points']] == [3, 3]
+
+
+def test_optimizer_fixed_look_plan_preserves_campaign_and_original_wrappers(sky130_tb, tmp_path):
+    from silk.circuit.module_test import _optimizer_plan_inventory
+    from silk.exceptions import SimulationConfigurationError
+
+    tb = sky130_tb.set_monte_carlo(5, seed=19, variation='both', output_mode='new')
+    ordinary = tb._plan_runs(_allocate_output=False)
+    kind, keys, reserve = _optimizer_plan_inventory(tb, ordinary, None)
+    retained = dict(planned={}, reports={}, errors={}, reruns=set())
+    order = dict(kind=kind, canonical=keys, reserve=reserve, ordered=keys[:2], validate=True,
+                 retained=retained, attempted=frozenset(), quota=1)
+    before = set(tmp_path.rglob('*'))
+    with pytest.raises(SimulationConfigurationError):
+        tb._plan_runs(_order=order)
+    assert set(tmp_path.rglob('*')) == before
+
+    order.update(sample_counts=(2, 5), look_index=0, completion=False,
+                 selected_points=frozenset())
+    first = tb._plan_runs(_order=order)
+    retained['planned'].update((run.key, run) for run in first)
+    retained['errors'][keys[0]] = 'known failure'
+    order.update(ordered=keys[2:], attempted=frozenset(keys[:2]), look_index=1,
+                 selected_points=frozenset([keys[0][0]]))
+    with pytest.raises(SimulationConfigurationError):
+        tb._plan_runs(_order=order)
+    retained['reports'][keys[1]] = object()
+    second = tb._plan_runs(_order=order)
+    assert [(r.key, r.sample.seed, r.monte_carlo) for r in first + second] == [
+        (r.key, r.sample.seed, r.monte_carlo) for r in ordinary]
+    assert len({r.corner_subdir[:-1] for r in first + second}) == 1
+    assert len({r.sample.wrapper_path for r in first + second}) == 1
+    assert first[0].sample.wrapper_path is not None
+
+
+def test_optimizer_recovers_after_known_failed_prefix(sky130_tb, fake_sim, monkeypatch):
+    from silk import Variable
+    from silk.circuit import module_test
+    from silk.exceptions import SimulationError
+    from silk.optimize import Optimizer, VariableSpace
+
+    tb = sky130_tb.set_monte_carlo(10, seed=19, output_mode='new')
+    tb.add_spec('required', 'gain', '>', 0)
+    opt = Optimizer(tb, VariableSpace([Variable('x', value=1, bounds=(1, 2))]))
+    opt.add_constraint(None, statistic='yield', min=.5)
+    opt.add_objective(None, statistic='yield', maximize=True)
+    simulate = tb._simulate_run
+    attempted = []
+
+    def fail_first_prefix(spec):
+        index = spec.netlist._mc_sample.index
+        attempted.append(index)
+        if index < 2:
+            raise SimulationError('injected known failure')
+        return simulate(spec)
+
+    monkeypatch.setattr(module_test.ModuleTestbench, '_simulate_run', staticmethod(fail_first_prefix))
+    first, second = opt.sweep(2, sampling='explore', sample_counts=(2, 10), keep=1,
+                              max_runs=12, max_failures=1)
+    assert attempted == [0, 1, 0, 1, *range(2, 10)]
+    assert first['feasible'] is True and first['coverage']['failed'] == 2
+    assert first['objectives'][0]['value'] == .8 and opt.best is first
+    assert second['status'] == 'screened'
+
+
+@pytest.mark.parametrize('interrupted', [False, True])
+def test_optimizer_unknown_prefix_abort_does_not_relaunch(sky130_tb, monkeypatch, interrupted):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    tb = sky130_tb.set_monte_carlo(6, seed=19)
+    opt = Optimizer(tb, VariableSpace([Variable('x', value=1, bounds=(1, 2))]))
+    launches = []
+
+    def abort(planned, **kwargs):
+        launches.extend(run.key for run in planned)
+        if interrupted:
+            raise KeyboardInterrupt
+        raise SimulationError('collection unavailable')
+
+    monkeypatch.setattr(tb, '_run_plan', abort)
+    options = dict(sampling='explore', sample_counts=(2, 4, 6))
+    if interrupted:
+        with pytest.raises(KeyboardInterrupt):
+            opt.evaluate({'x': 1}, **options)
+        record, = opt.history
+    else:
+        record = opt.evaluate({'x': 1}, **options)
+    assert launches == [('tt', 0), ('tt', 1)]
+    assert record['status'] == 'simulation_failure'
+    assert record['coverage']['executed'] is None
+    assert len(record['coverage']['missing']) == 6
+    assert opt.best is None
+
+
+def test_optimizer_prefix_confidence_pass_cannot_win_at_the_cap(sky130_tb, fake_sim, monkeypatch):
+    from silk import Variable
+    from silk.circuit import module_test
+    from silk.optimize import Optimizer, VariableSpace
+
+    tb = sky130_tb.set_monte_carlo(60, seed=19)
+    tb.add_spec('required', 'gain', '>', 0)
+    opt = Optimizer(tb, VariableSpace([Variable('x', value=1, bounds=(1, 2))]))
+    opt.add_constraint(None, statistic='yield', min=.7, confidence=.95)
+    opt.add_objective(None, statistic='yield', maximize=True)
+    simulate = tb._simulate_run
+
+    def fail_after_first_look(spec):
+        if spec.netlist._mc_sample.index >= 20:
+            raise SimulationError('injected failure after first look')
+        return simulate(spec)
+
+    def strategy(history, remaining, *, budget, seed):
+        if budget['look_index']:
+            record, = history
+            look = record['scheduling']['escalation']['observations'][0]
+            point, = look['points'][0]['points']
+            assert point['decision'] == 'pass'
+            assert record['verification']['complete'] is False
+            assert opt.best is None
+        return [row['work_key'] for row in remaining]
+
+    monkeypatch.setattr(module_test.ModuleTestbench, '_simulate_run',
+                        staticmethod(fail_after_first_look))
+    record = opt.evaluate({'x': 1}, sampling=strategy, sample_counts=(20, 40, 60))
+    final, = record['verification']['monte_carlo'][0]['points']
+    assert (final['successes'], final['trials'], final['decision']) == (20, 60, 'inconclusive')
+    assert record['feasible'] is None and opt.best is None

@@ -776,7 +776,7 @@ class TestOverlappingSelectors:
             select_for_payload(self.NAMES, exclude=['xdut', 'nope'])
 
     def test_overlapping_selectors_through_the_cli_path(self, tmp_path):
-        # The reviewer's repro: this exited 1 on a file that contains v(out).
+        # The file contains v(out), which is matched by both selectors.
         result = emit_view(A_TRAN, tmp_path / 'view.html',
                            signals=['*', 'v(out)'])
         assert result.n_signals == result.n_signals_total

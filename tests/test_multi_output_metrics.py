@@ -261,6 +261,15 @@ def test_preexisting_schema_entries_are_byte_identical():
     original = json.dumps(encode_json(schema), allow_nan=False, indent=2,
                           sort_keys=True)
     assert hashlib.sha256(original.encode()).hexdigest() == (
+        '0d6d14fc0e77424922faa5f4fd855a217a35bf28d45d61b83dfb1c376a3ecf15')  # Adds accepts_complex.
+
+    for name, entry in schema.items():
+        if name == '_meta':
+            continue
+        for slot in entry['signal_inputs']:
+            del slot['accepts_complex']
+    legacy = json.dumps(encode_json(schema), allow_nan=False, indent=2, sort_keys=True)
+    assert hashlib.sha256(legacy.encode()).hexdigest() == (
         '727738524a28ef263782b22daaa484e03b58beb2e7685b11c67b7d59959552be')
 
 

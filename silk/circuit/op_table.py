@@ -328,10 +328,8 @@ def _cell_text(row: OpRow, col: str) -> str:
     if col == 'region':
         # saturation_weak lives on its own OpRow field (a real bool a
         # caller can branch on), but rendering folds it into the 'region'
-        # cell text -- reviewer review of b7639171: it was on OpRow but
-        # never shown in __str__/to_markdown, so a weakly-saturated device
-        # (measured: sky130 xst1.XMMN, vds - vdsat = 31 mV) looked
-        # identical to a comfortably-saturated one at a glance.
+        # cell text to distinguish weak saturation in each output format
+        # (measured example: sky130 xst1.XMMN, vds - vdsat = 31 mV).
         if value == 'saturation' and row.saturation_weak:
             return 'saturation (weak)'
     if value is None:
@@ -344,11 +342,7 @@ def _cell_text(row: OpRow, col: str) -> str:
             # nan" (source 'sim'/'derived'/'derived_estimate' -- e.g. ro is
             # nan when a genuinely-read gds is exactly 0.0). Only a hole
             # gets the placeholder; the sources dict is what distinguishes
-            # them (TASK-330.6, reviewer ruling on AC #5: printing the bare
-            # string 'nan' for every nan alike, hole or not, was misleading
-            # on every surface this renders to -- console, Markdown, and
-            # HTML -- not only HTML, so the fix belongs here, once, rather
-            # than only in the HTML renderer).
+            # them in all renderers (TASK-330.6).
             return '—' if row.sources.get(col) is None else 'nan'
         return f'{value:.6g}'
     return str(value)

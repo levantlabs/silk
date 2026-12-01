@@ -305,7 +305,7 @@ def test_negative_control_planted_dead_anchor_is_caught(tmp_path, monkeypatch):
     assert dead_fragments() == [('a.md', '', 'nope'), ('a.md', 'b.md', 'dead')]
 
 
-# --- controls for review ruling 612a (P2-1 .. P2-3) -------------------------
+# --- Controls for public link resolution -------------------------------------
 def _heading_ids(markdown):
     """Slugs a document offers, through the real heading recogniser."""
     return _slugs(markdown)
@@ -386,7 +386,7 @@ def test_real_fragment_gate_uses_corrected_slugs(tmp_path, monkeypatch):
                                 ('a.md', 'b.md', 'ghost'), ('a.md', 'b.md', 'notes-2')]
 
 
-# --- controls for review ruling 612b ------------------------------------------
+# --- Controls for links around code spans ------------------------------------
 def test_nested_emphasis_slug_through_the_real_fragment_gate(tmp_path, monkeypatch):
     _fake_repo(monkeypatch, tmp_path, {
         'a.md': '[ok](b.md#foo-bar-baz) [bad](b.md#foo-_bar_-baz)\n',

@@ -6,7 +6,7 @@ Fast tests pin what needs no simulator: the intent is a pure restatement, the
 ``Technology`` record is the only thing that differs from the flagship, and —
 with GF180MCU installed — the geometry story: the emitted netlist carries
 metres, the single accessor reads canonical microns, the estimator's areas
-equal ``W·L·M × packing`` computed by hand, the factory and ``add_element``
+equal the contacted-core area computed by hand, the factory and ``add_element``
 styles agree, and a sky130 device with the same W/L in µm has the same
 footprint. The slow test executes the documented command in process and
 checks every stage's numbers, provenance and artifacts.
@@ -98,17 +98,17 @@ class TestGeometryOnMetreNativePdk:
             W, L, M = pdk.device_geometry_um(mod.elem_dict[name]['device'])
             assert (W, L, M) == pytest.approx((knobs[key], DEVICE_L[name], 1.0))
 
-    def test_estimated_areas_equal_hand_computed_w_l_packing(self, tmp_path):
-        """AC1: every device area is W·L·M × packing — not 1e12 or 1e-12 off."""
-        from silk.layout import estimate_layout
+    def test_estimated_areas_equal_hand_computed_contacted_core(self, tmp_path):
+        from silk.layout import RoutingModel, estimate_layout
         knobs = dl.size_from_intent(gf.INTENT, gf.GF180MCU)
         mod, _tests = dl.build_sampling_buffer(knobs, tech=gf.GF180MCU,
                                                intent=gf.INTENT,
                                                work_dir=str(tmp_path))
-        est = estimate_layout(mod, dl.MET1)
-        assert est.packing_factor == 2.5
+        est = estimate_layout(mod, RoutingModel.from_pdk(mod.pdk_details), return_net='VSS')
+        assert est.packing_factor is None
+        assert est.area_basis == 'pdk'
         for name, key in DEVICE_W.items():
-            hand = knobs[key] * DEVICE_L[name] * 1 * 2.5
+            hand = (knobs[key] + 0.68) * (DEVICE_L[name] + 0.88)
             assert est.devices[name].area == pytest.approx(hand), name
             assert 1.0 < est.devices[name].area < 100.0, name
         assert 1.0 < est.nets['VOUT'].length < 100.0
@@ -127,11 +127,9 @@ class TestGeometryOnMetreNativePdk:
             assert g['netlist_w_m'] == pytest.approx(g['accessor_um'][0] * 1e-6)
 
     @needs_pdk
-    def test_same_microns_give_the_same_footprint_as_sky130(self, tmp_path):
-        """AC2: the estimator reads canonical microns, so the sky130 build of
-        the same knobs — a µm-native PDK — has exactly the same device areas
-        and bounding box as the metre-native one."""
-        from silk.layout import estimate_layout
+    def test_manual_footprint_agrees_across_pdk_unit_conventions(self, tmp_path):
+        """The same physical dimensions and packing factor yield equal areas."""
+        from silk.layout import RoutingModel, estimate_layout
         knobs = dl.size_from_intent()
         assert knobs == dl.size_from_intent(gf.INTENT, gf.GF180MCU)
         sky, _ = dl.build_sampling_buffer(knobs, work_dir=str(tmp_path / 'sky'))
@@ -139,7 +137,10 @@ class TestGeometryOnMetreNativePdk:
                                            intent=gf.INTENT,
                                            work_dir=str(tmp_path / 'gf'))
         assert sky.pdk_details.pdk_name != g180.pdk_details.pdk_name
-        est_s, est_g = estimate_layout(sky, dl.MET1), estimate_layout(g180, dl.MET1)
+        est_s = estimate_layout(sky, RoutingModel.from_pdk(sky.pdk_details),
+                                return_net='VSS', packing_factor=2.5)
+        est_g = estimate_layout(g180, RoutingModel.from_pdk(g180.pdk_details),
+                                return_net='VSS', packing_factor=2.5)
         for name in DEVICE_W:
             assert est_s.devices[name].area == pytest.approx(est_g.devices[name].area)
             assert sky.pdk_details.device_geometry_um(sky.elem_dict[name]['device']) \
@@ -168,7 +169,7 @@ def test_gf180mcu_walkthrough_end_to_end(tmp_path):
     for name, g in summary['geometry'].items():
         assert g['netlist_w_m'] == pytest.approx(knobs[DEVICE_W[name]] * 1e-6)
         assert g['area_um2'] == pytest.approx(
-            knobs[DEVICE_W[name]] * DEVICE_L[name] * 2.5)
+            (knobs[DEVICE_W[name]] + 0.68) * (DEVICE_L[name] + 0.88))
         assert g['area_um2'] == pytest.approx(g['twin_area_um2'])
     est = summary['layout']
     for name in DEVICE_W:
@@ -196,21 +197,21 @@ def test_gf180mcu_walkthrough_end_to_end(tmp_path):
     assert restored.current_set_id
     assert restored.current_count > 0 and restored.measurement_count == 1
 
-    # Restored currents drove EM sizing above min width on the internal nets;
-    # port nets stayed at min width by design.
-    em = summary['em']
+    # Current evidence survives restore; sourced routing uses minimum width.
+    routing = summary['routing']
+    layout = summary['layout']
+    assert layout.return_net == 'VSS'
+    assert layout.capacitance_basis == 'area_plus_fringe'
     for net in ('tail', 'vint'):
-        assert em[net]['peak_a'] is not None
-        assert em[net]['width_um'] == pytest.approx(
-            min(dl.MET1.max_width, em[net]['peak_a'] / dl.MET1.j_max))
-        assert em[net]['width_um'] > dl.MET1.min_width
-    assert em['tail']['peak_a'] == pytest.approx(prov[picked]['tail_peak_a'])
+        assert routing[net]['peak_a'] is not None
+    assert routing['tail']['peak_a'] == pytest.approx(prov[picked]['tail_peak_a'])
     for net in ('VOUT', 'VDD', 'VSS', 'VINP', 'VINM', 'IBIAS'):
-        assert em[net]['peak_a'] is None
-        assert em[net]['width_um'] == pytest.approx(dl.MET1.min_width)
+        assert routing[net]['peak_a'] is None
+    for net in layout.nets.values():
+        assert net.width == pytest.approx(0.23)
+        assert net.c == pytest.approx(net.c_area + net.c_fringe)
 
-    # Injected parasitics moved the bandwidth the physical way, by more than
-    # the sweep's 1.2 % grid (measured ~5.6 %) — and the 3.3 V intent holds.
+    # Sourced capacitance should lower bandwidth by more than the sweep resolution.
     bw_pre, bw_post = summary['bw_pre_hz'], summary['bw_post_hz']
     assert bw_pre > gf.INTENT['bw_hz_min']
     assert summary['metrics']['gain_dB'] > gf.INTENT['gain_db_min']
@@ -236,4 +237,17 @@ def test_gf180mcu_walkthrough_end_to_end(tmp_path):
     netlist = open(summary['netlist_path']).read()
     assert netlist.startswith('.subckt sampling_buffer ')
     assert 'XMM1 vint VINP tail VSS nfet_03v3 m=1 w=15.35u l=500n' in netlist
-    assert 'R__par_R_VOUT' in netlist
+    assert 'C__par_C_VOUT VOUT VSS ' in netlist
+
+
+def test_geometry_proof_uses_gf180_routing_data(tmp_path, monkeypatch):
+    from silk.layout import RoutingModel, estimate_layout
+
+    def check_estimate(module, model, *, return_net=None):
+        assert module.pdk_details.pdk_name == 'gf180mcu'
+        assert model.id == RoutingModel.from_pdk(module.pdk_details).id
+        assert return_net == 'VSS'
+        return estimate_layout(module, model, return_net=return_net)
+
+    monkeypatch.setattr(gf, 'estimate_layout', check_estimate)
+    gf.prove_geometry_units(dl.size_from_intent(gf.INTENT, gf.GF180MCU), str(tmp_path))

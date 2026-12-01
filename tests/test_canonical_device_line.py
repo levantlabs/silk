@@ -115,10 +115,12 @@ def test_paths_agree_for_a_pmos_too():
 def test_canonical_form_is_the_factory_spelling():
     """Pin the canonical bytes themselves: ``_fmt`` spelling, single spaces,
     no trailing space before the newline."""
-    line = _legacy_line(_pdk(), {'w': 4.0, 'l': 0.5, 'm': 1})
-    assert line == ('XMM1 vdd vdd vss vss sky130_fd_pr__nfet_01v8 '
-                    'm=1 w=4 l=0.5\n')
+    params = {'w': 4.0, 'l': 0.5, 'm': 1}
+    old_card = 'XMM1 vdd vdd vss vss sky130_fd_pr__nfet_01v8 m=1 w=4 l=0.5'
+    line = _legacy_line(_pdk(), params)
+    assert line == old_card + ' ad=1.16 as=1.16 pd=8.58 ps=8.58\n'
     assert not line[:-1].endswith(' ')
+    assert _legacy_line(_pdk(junction_geometry='pdk_default'), params) == old_card + '\n'
 
 
 def test_one_shared_renderer():

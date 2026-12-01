@@ -29,10 +29,18 @@ def _scan():
     origin = {}   # key -> the manifest path it was first registered from
     for path in sorted(glob.glob(os.path.join(_DATA_DIR, '*.pdk.yaml'))):
         try:
-            with open(path) as f:
+            with open(path, encoding='utf-8') as f:
                 m = yaml.load(f, Loader=yaml_safe_loader)
-        except (OSError, yaml.YAMLError) as e:
-            raise PDKRegistryError(f'malformed manifest {path}: {e}')
+        except (OSError, yaml.YAMLError, ValueError, OverflowError, RecursionError) as exc:
+            location = 'document'
+            mark = getattr(exc, 'problem_mark', None)
+            if mark is not None:
+                location = f'line {mark.line + 1}, column {mark.column + 1}'
+            parse_error = f'malformed manifest {os.path.basename(path)!r}: {location}'
+        else:
+            parse_error = None
+        if parse_error is not None:
+            raise PDKRegistryError(parse_error)
         if not isinstance(m, dict) or 'name' not in m:
             raise PDKRegistryError(f'manifest {path} missing required "name"')
         m['_manifest_dir'] = os.path.dirname(os.path.abspath(path))
@@ -76,7 +84,7 @@ def available():
     --------
     >>> from silk.pdk import available
     >>> available()
-    ['gf180mcu', 'sg13g2', 'sky130']
+    ['asap7', 'gf180mcu', 'sg13g2', 'sky130']
     """
     return sorted({m['name'] for m in _registry().values()})
 

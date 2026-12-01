@@ -13,9 +13,9 @@ import pytest
 REPO = Path(__file__).resolve().parent.parent
 PATTERN = re.compile(rb'/(?:home|Users)/[A-Za-z0-9_.-]+(?:/|\b)')
 
-# Frozen records and the task board; whether they ship is a release-manifest
-# decision. (AGENTS.md was excluded until TASK-452 moved its tool paths into
-# the owner's settings file.)
+# The release manifest classifies records and the task board separately
+# from the public files this check covers. AGENTS.md describes tool-path
+# configuration without listing local paths (TASK-452).
 EXCLUDED_PREFIXES = ('docs/archive/', 'docs/superpowers/', 'docs/backlog/',
                      'backlog/')
 EXCLUDED_FILES = set()

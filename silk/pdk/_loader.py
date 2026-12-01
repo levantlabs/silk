@@ -20,7 +20,7 @@ def _resolve(path, root):
 
 
 def load_pdk(name, *, pdk_root=None, library_location=None, corner=None,
-             user_units=None):
+             user_units=None, junction_geometry='estimate'):
     """Load a named PDK from its manifest.
 
     Reads the manifest registered under *name* (or one of its aliases) from
@@ -58,6 +58,9 @@ def load_pdk(name, *, pdk_root=None, library_location=None, corner=None,
         manifest sets to ``'u'`` (micrometres for W/L); a manifest that sets
         none means ``'pdk'``, and the resulting PDK prints a notice to
         standard error.
+    junction_geometry : {'estimate', 'pdk_default'}, optional
+        Estimate omitted geometry where the catalog declares a rule, or
+        leave omitted values to the model. Explicit overrides apply in both modes.
 
     Returns
     -------
@@ -71,7 +74,8 @@ def load_pdk(name, *, pdk_root=None, library_location=None, corner=None,
         *name* is not a registered PDK, or a manifest is malformed or
         duplicates a name. It is a ``ValueError``.
     ValueError
-        *user_units* is not ``'pdk'``, ``'si'`` or a known prefix.
+        *user_units* is not ``'pdk'``, ``'si'`` or a known prefix, or
+        *junction_geometry* is not a supported policy.
     silk.pdk.basepdk.ValidationError
         The device catalog does not parse or lacks a required field.
     silk.exceptions.PDKError
@@ -96,6 +100,13 @@ def load_pdk(name, *, pdk_root=None, library_location=None, corner=None,
         from silk.utils.deck_text import validate_corner_name
         validate_corner_name(corner, who='load_pdk(corner=)')
     m = _registry.manifest(name)
+    if 'routing' in m:
+        from silk.exceptions import PDKError
+
+        raise PDKError(
+            'Inline routing is obsolete. Remove the routing block and use '
+            'routing_details to reference a sourced area-and-fringe routing file.'
+        )
     lib_conf = m['library']
     root = pdk_root or _settings.get('PDK_ROOT')
 
@@ -114,6 +125,14 @@ def load_pdk(name, *, pdk_root=None, library_location=None, corner=None,
     lib = library_location or _resolve(lib_conf['lib_path'], root)
 
     yaml_path = os.path.join(m['_manifest_dir'], m['device_details'])
+    routing_kw = {}
+    if 'routing_details' in m:
+        from silk.exceptions import PDKError
+
+        path = m['routing_details']
+        if not isinstance(path, str) or not path.strip():
+            raise PDKError('routing_details: expected a file path')
+        routing_kw['routing_details'] = _resolve(path, m['_manifest_dir'])
     extra = [_resolve(p, root) for p in lib_conf.get('extra_includes', [])]
 
     # Xyce-native twins of lib_path/extra_includes (optional, generic — any
@@ -177,7 +196,8 @@ def load_pdk(name, *, pdk_root=None, library_location=None, corner=None,
                default_corner=corner or lib_conf['default_corner'],
                extra_includes=extra, pdk_name=m['name'], osdi_files=osdi,
                xyce_library_location=xyce_lib, xyce_extra_includes=xyce_extra,
-               statistical=statistical)
+               statistical=statistical, junction_geometry=junction_geometry,
+               **routing_kw)
 
     if statistical is not None:
         from silk.exceptions import PDKError

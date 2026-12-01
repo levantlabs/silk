@@ -841,9 +841,10 @@ number), the tagged object `{"state": "none"}` / `{"state": "sweep"}`
 treats every non-null corner as a name or every non-null temperature as a
 number fails on the tagged object instead of mislabelling. `SpecReport.summary()`
 prints each fact as a value, `none (<reason>)`, `sweep` or `unknown`. Run
-provenance is scheme `silk.provenance/v3`: it retains v2's `corner_kind` and
-`supply_kind`, adding optional producing deck/test/launch-label facts. v1/v2
-records still load with absent new facts and preserve their original scheme.
+provenance uses `silk.provenance/v4`, which adds optional applied-parasitics
+evidence to v3's producing deck, test and launch-label facts. Older records
+preserve their original schemes and content addresses. See the
+[provenance field contract](reports.md#provenance).
 
 **Condition states in the database.** `simulation_results`, `spec_measurements` and
 `net_current_sets` carry `corner_state`, `temperature_state` and
@@ -987,7 +988,7 @@ results = tb.run_corners()                 # CornerResults over all 5 PVT corner
 | `analyses` (read-only property) | Tuple of deep copies of the currently declared analyses in declaration order. Replacing an analysis of the same class keeps its position. Returns `()` when none are declared, without creating a netlist. Editing the copied analysis settings does not change the testbench; use `add_sim_type` to change declarations. |
 | `probe(name, type='V', analysis=None)` | Name a signal of this testbench and return it as an **unbound** `Signal` — no data until the bench has run. Spellings: a plain net (`'out'`/`'v(out)'`, validated against this testbench's nets at the call); a DUT-internal path (`'xdut.mid'`, not validated — a rawfile-presence fact); a source branch current (`'i(vs)'` or `'i(dut.core.vs)'`, using circuit-backed source lookup); a device terminal current (`'xdut.m1:d'`, through the 0 V ammeter wrappers — needs `save_device_currents=True` on the DUT, `terminal_current_method='ammeter_wrapper'`, and a `Transient` analysis, or raises naming what's missing). `type='V'/'I'` is the low-level loader selector. A bare-I name keeps physical raw-current meaning, but declaration (also through `probe_bus`) raises `ValueError` if it resolves only as a source alias to different physical operands, naming `i(name)` and the cards. Emitted readings or registered cards win source collisions with a warning and capture that same card; unsafe unresolved current capture is refused before launch. A previously declared source probe can read retained saved physical operands after source removal; new declarations and metric strings do not inherit that binding. **Which analysis it reads:** `analysis=` (`'tran'`/`'ac'`/`'dc'`/`'noise'`/`'op'`) names the plot in a test that declares more than one analysis; an unknown word raises `ValueError` at the call, and whether the test declares that analysis is settled at run time. Omit it when the test declares one analysis, or when only one of the declared analyses can produce the input kind of the metric this probe feeds (`dc_gain_dB` in a tran+ac test reads the AC plot with nothing said); it is **required** when more than one could (`average`, whose input kind is `any`), and its absence raises `MetricBindingError` from `run()` naming the candidates. A probe that names an analysis reads that plot from `.x`/`.y`, `snapshot()` and `tb.plot()` as well. See [multi-analysis-tests.md](multi-analysis-tests.md). Arithmetic (`+ - * /  **`, unary `-`) and every Signal-to-Signal transform (`mag`, `derivative`, `window`, `fft`, ...) on an unbound Signal **defer**: `vcm = (tb.probe('vp') + tb.probe('vm')) / 2` builds a recipe, not data. Reading `.x`/`.y`/`.xlabel`/`.ylabel` (or `snapshot()`) resolves against the bench's *current* results on access and stores nothing back; **`Signal.snapshot(module=None, *, analysis=None, corner=None)`** returns a plain Signal frozen at the current data (keeps an earlier run across a re-run, or outlives the bench); `resolve()` is its alias with identical behaviour. Reading, metrics and plots never need it. Before the bench has run, reading raises `UnboundSignalError` (never `AttributeError`), naming the probe and the bench. `probe.bound` answers the same "has this run" question without raising. **Across corners:** after `run_corners([...])` retained more than one corner, `.x`/`.y` **raise** `UnboundSignalError` naming the corners instead of quietly showing the last one, and `bound` is `False`; `probe.corner('ff')` returns a bound `Signal` carrying that corner's samples (each leaf of a derived expression resolved from that corner's file, the live netlist untouched), and `probe.plot()` overlays every retained corner with a legend. After a plain `run()`, the probe reads that run directly. Corner sweeps retain separate folders in either output mode. |
 | `device_probe_address(path)` | Look up what `tb.probe('MN:gm')` asks the simulator to save, with no simulation: returns `{'address': ..., 'label': ...}`. `path` is `'<designer-name>:<param>'` as `probe()` takes it (`'MN:gm'`, `'core.MN:vth'`, `'M1[3]:gm'`, `'X1[0].MA:gm'`); `address` is the raw vector the deck requests (ngspice `@m.xdut.XMMN.<model>[gm]`, Xyce `N(XDUT:XMMN:<MODEL>:GM)`, array indices as `<k>`), built by the same resolver as the save line; `label` is the bench-rooted designer spelling (`dut.MN:gm`). Declare this exact path with `tb.probe(path)`, then successfully `prepare()` or `run()` the same unchanged test and backend before relying on the address. The lookup neither registers the probe nor validates capture support: Noise-only tests and ammeter-wrapper mode are refused by `prepare()`/`run()`. `prepare()` also refuses parameters needing auxiliary ngspice preflight; `run()` performs that preflight. The lookup may therefore return an address for a configuration preparation would refuse, and it promises neither that a vector was saved nor that an external raw file contains it. The address follows the test's effective backend and device hierarchy, does not depend on corner, and is the same before or after `prepare()`, `run()` or `evaluate(rawfile=...)` for an unchanged test. Silk's selectors select the returned address per plot, case-insensitively and through `v()`/`i()` wrapping. Raises `TypeError` for a non-string and `ValueError` for a path that is not a device parameter or a device that cannot be addressed (the errors `probe()`/`prepare()` give). |
-| `add_metric(name, extractor_func=None, *, type=None, signal=None, signals=None, analysis=None, **params)` | Bind the registered function's named Signal inputs to probes or expressions. <br>**Function:** `vcm = (tb.probe('vp') + tb.probe('vm')) / 2; tb.add_metric('vcm_avg', average, sig=vcm)`. <br>**Declarative:** `tb.add_metric('gain', type='dc_gain_dB', signal='vout')`. <br>**Callable:** `tb.add_metric('gain', lambda m: dc_gain_dB(m.load_signal('out')))`. <br>**Derived:** `tb.add_metric('ratio', numerator / denominator)`. <br>**Binding and analysis rules:** A slot value may also be a signal-path string, resolved like the declarative form below. Designer node paths use the probe lookup before loading. Positional signal arguments raise `TypeError` naming the slots — `hysteresis`'s four inputs cannot be swapped silently. Codegen also supports metrics over derived Signals via function-form emission; see [derived signals](codegen-contract.md#derived-signals-waveform-math). Read signals directly with `tb.netlist.load_signal(name)` or `report.sim_results.load_signal(name)`. The declarative form resolves `type` against the registered metric catalog (`silk.signals.schema.get_metric`; `export_metric_schema()` lists 80 scalar entries; six result-object metrics also register declared outputs for Python binding; `p1db` resolves by `type=`, but its input declares `kind='power_sweep'`, which no analysis produces, so a consumer that evaluates the schema's refusal rule will not offer it; E.g. `bandwidth_3dB`, `dc_gain_dB`, `phase_margin`, `rise_time`, `settling_time`, `enob`, `thd_percent`; extra `**params` such as `freq=` are forwarded); `signal` is a signal-path string — a testbench net (`'vout'`) for anything on a DUT port, `'xdut.<net>'` for a DUT-internal node. **N signal inputs:** a metric that takes more than one `Signal` — `propagation_delay`, `average_power`, `dynamic_energy_per_cycle`, `error_norm`, `relative_error_norm`, `hysteresis` (four), `cmrr_dB` — is declared with `signals={slot: path}` instead, keyed by the metric's own signal-input parameter names as published in `export_metric_schema()[type]['signal_inputs']` (in schema `format_version` `'2.0'` each entry is a `{name, kind}` object — read `entry['name']`): `tb.add_metric('cmrr', type='cmrr_dB', signals={'vdiff': 'voutd', 'vcm': 'voutc'}, freq=1e3)`. By name and never by position, because a swapped pair is a plausible wrong number rather than an error. `signal=` and `signals=` are mutually exclusive; `signals={'sig': path}` on a one-input metric is the explicit spelling of `signal=`. In the callable form, `extractor_func` receives the post-simulation testbench `Module` and returns a float. The binding is validated **when the metric is declared**, not after a run: a missing slot, an unknown key, or `signal=` on a multi-input metric raises `TypeError` naming the slots involved. **Which analysis it reads:** in a test declaring more than one analysis, the declarative form takes `analysis=` (`'tran'`/`'ac'`/`'dc'`/`'noise'`/`'op'`), the function form names it on the probe (`tb.probe('vout', analysis='tran')`), and the callable form passes the keyword to `ckt.load_signal` — `analysis=` here is refused for the latter two. Omit it when the test declares one analysis, or when only one declared analysis can produce this metric's input kinds (`dc_gain_dB` in a tran+ac test); it is **required** when more than one could (`average`, whose input kind is `any`), and its absence is refused before extraction naming the candidates — `ValueError` from the declarative form, `MetricBindingError` from the function form. `domain` is never consulted for the choice. See [multi-analysis-tests.md](multi-analysis-tests.md). Returns a `MetricHandle`; public testbench methods forward for chaining. The derived form consumes earlier reported metric values; read `handle.value` after evaluation. Arithmetic supports `+ - * / ** abs` and numeric operands. Boolean conversion raises; equality/hash retain identity. See [metric handles](probes.md#derive-metrics-from-reported-values). |
+| `add_metric(name, extractor_func=None, *, type=None, signal=None, signals=None, analysis=None, **params)` | Bind the registered function's named Signal inputs to probes or expressions. <br>**Function:** `vcm = (tb.probe('vp') + tb.probe('vm')) / 2; tb.add_metric('vcm_avg', average, sig=vcm)`. <br>**Declarative:** `tb.add_metric('gain', type='dc_gain_dB', signal='vout')`. <br>**Callable:** `tb.add_metric('gain', lambda m: dc_gain_dB(m.load_signal('out')))`. <br>**Derived:** `tb.add_metric('ratio', numerator / denominator)`. <br>**Binding and analysis rules:** A slot value may also be a signal-path string, resolved like the declarative form below. Designer node paths use the probe lookup before loading. Positional signal arguments raise `TypeError` naming the slots — `hysteresis`'s four inputs cannot be swapped silently. Codegen also supports metrics over derived Signals via function-form emission; see [derived signals](codegen-contract.md#derived-signals-waveform-math). Read signals directly with `tb.netlist.load_signal(name)` or `report.sim_results.load_signal(name)`. The declarative form resolves `type` against the registered metric catalog (`silk.signals.schema.get_metric`; `export_metric_schema()` lists 80 scalar entries; six result-object metrics also register declared outputs for Python binding; `p1db` resolves by `type=`, but its input declares `kind='power_sweep'`, which no analysis produces, so a consumer that evaluates the schema's refusal rule will not offer it; E.g. `bandwidth_3dB`, `dc_gain_dB`, `phase_margin`, `rise_time`, `settling_time`, `enob`, `thd_percent`; extra `**params` such as `freq=` are forwarded); `signal` is a signal-path string — a testbench net (`'vout'`) for anything on a DUT port, `'xdut.<net>'` for a DUT-internal node. **N signal inputs:** a metric that takes more than one `Signal` — `propagation_delay`, `average_power`, `dynamic_energy_per_cycle`, `error_norm`, `relative_error_norm`, `hysteresis` (four), `cmrr_dB` — is declared with `signals={slot: path}` instead, keyed by the metric's own signal-input parameter names as published in `export_metric_schema()[type]['signal_inputs']` (in schema `format_version` `'2.0'` each entry is a `{name, kind, accepts_complex}` object — read `entry['name']`): `tb.add_metric('cmrr', type='cmrr_dB', signals={'vdiff': 'voutd', 'vcm': 'voutc'}, freq=1e3)`. By name and never by position, because a swapped pair is a plausible wrong number rather than an error. `signal=` and `signals=` are mutually exclusive; `signals={'sig': path}` on a one-input metric is the explicit spelling of `signal=`. In the callable form, `extractor_func` receives the post-simulation testbench `Module` and returns a float. The binding is validated **when the metric is declared**, not after a run: a missing slot, an unknown key, or `signal=` on a multi-input metric raises `TypeError` naming the slots involved. **Which analysis it reads:** in a test declaring more than one analysis, the declarative form takes `analysis=` (`'tran'`/`'ac'`/`'dc'`/`'noise'`/`'op'`), the function form names it on the probe (`tb.probe('vout', analysis='tran')`), and the callable form passes the keyword to `ckt.load_signal` — `analysis=` here is refused for the latter two. Omit it when the test declares one analysis, or when only one declared analysis can produce this metric's input kinds (`dc_gain_dB` in a tran+ac test); it is **required** when more than one could (`average`, whose input kind is `any`), and its absence is refused before extraction naming the candidates — `ValueError` from the declarative form, `MetricBindingError` from the function form. `domain` is never consulted for the choice. See [multi-analysis-tests.md](multi-analysis-tests.md). Returns a `MetricHandle`; public testbench methods forward for chaining. The derived form consumes earlier reported metric values; read `handle.value` after evaluation. Arithmetic supports `+ - * / ** abs` and numeric operands. Boolean conversion raises; equality/hash retain identity. See [metric handles](probes.md#derive-metrics-from-reported-values). |
 | `add_spec(name, metric_name, op, target, *, key=None)` | Declare a pass/fail spec. `metric_name` is a name previously registered with `add_metric`, or the `MetricHandle` it returned (resolved to its name; a handle from another testbench raises `ValueError`, an unregistered expression raises naming `add_metric`, any other non-`str` raises `TypeError`). Also declares the spec on the owning module (`Module.declare_spec`), so it is a first-class design `Spec`; `key=` is its stable persistence identity (defaults to `name`). Creates a `Spec` and returns it (the `Spec` itself; not `self`). |
 | `set_supply_voltage(volts, *, source=None)` | Forward to the executing netlist setter and return the testbench. This test's own setting, so it wins over any supply it would otherwise inherit from its owner, in both directions; `None` here opts the test out rather than resuming inheritance. |
 | `set_temperature(temperature_c)` | Forward to the executing netlist setter and return the testbench. This test's own setting, so it wins over any temperature it would otherwise inherit from its owner, in both directions; `None` here opts the test out rather than resuming inheritance. |
@@ -1035,6 +1036,7 @@ Workflow and current limits: [monte-carlo.md](monte-carlo.md); worked example `s
 | `MonteCarloSettings(n, variation='mismatch', seed=0, record_draws=False, correlate=(), min_yield=None, samples_per_process=1, output_mode='overwrite')` | Frozen; `output_mode` accepts `'overwrite'` (default) or `'new'`, else raises `ValueError`. Raises `MonteCarloError` for `n` not a positive int, `variation` not in `mismatch`/`process`/`both`, non-int `seed`, non-bool `record_draws`, `min_yield` outside (0, 1]. |
 | `derive_sample_seed(base, index)` | `1 + _derive_run_seed(base, index) % (2**31 - 1)`: positive, 31-bit, reproducible. |
 | `wilson_interval(k, n, z=1.959963984540054)` | Wilson score interval; `(nan, nan)` for `n == 0`; `MonteCarloError` for `k` outside `0..n`. |
+| `clopper_pearson_bound(k, n, *, alpha, side)` | Exact one-sided binomial bound for `k` successes in `n` trials. Use `side='lower'` or `side='upper'` and a finite one-sided tail error `0 < alpha < 1`. Counts must be integers in `0 <= k <= n`. Boolean counts and tail errors are invalid. Returns `nan` for zero trials and raises `MonteCarloError` for invalid arguments. |
 | `corner(name)` | The samples of one physical process corner (possibly several grid points), retaining the campaign metric/spec inventory even when every selected sample failed. |
 | `corners` | Property: the corners that ran, as a list in run order (the declared `set_corners` order), including a corner whose every sample failed. Keys without a recorded seed fall back to sorted order. |
 | `stat(metric, how)`, `percentile(metric, q)` | Skip failed samples and `nan`/missing values with one `MetricWarning` (`code='sample_skipped'`, `details` = failed/unavailable/total/used counts). `nan` when nothing is usable (including zero observations) or `std` has fewer than 2 samples, with exactly one warning. Unknown names and invalid requests raise `ValueError`. |
@@ -1696,13 +1698,21 @@ Xyce refuses counts above 1 or unprovable counts with `NotSupportedError`.
 
 **Compatibility change:** These families derive `mult=m` when `m` differs
 from 1; passing `mult=` raises `TypeError`. Existing `m>1` decks and seeded
-Monte Carlo mismatch spread change (smaller spread); mismatch-off results
-remain unchanged. With `m=1` and omitted `nf`, old deck bytes remain unchanged.
-`export_schema()` lists optional `nf` with `emit_if_supplied: true` and
-read-only `derivedParams` separately; its default code template omits optional
-parameters. Layout still estimates W·L·m, with no finger placement or junction
-geometry derivation. ESD/20 V families retain their interfaces;
-`ad/as/pd/ps/nrd/nrs/sa/sb/sd` remain unsupported.
+Monte Carlo mismatch spread change (smaller spread).
+`export_schema()` lists optional parameters with `emit_if_supplied: true`
+and read-only `derivedParams` separately. Its default code template omits
+optional parameters.
+
+**Junction geometry:** These families estimate omitted drain/source areas
+(`ad`, `as`) and perimeters (`pd`, `ps`) from the current total width and
+finger count. Explicit values, including zero, override each field
+independently. In Python, pass the source area as `**{'as': 0.2}`. Numeric
+areas use µm² and perimeters use µm with the shipped user units, or m² and
+m with `user_units='si'`. Use `load_pdk('sky130', junction_geometry='pdk_default')`
+to leave omitted geometry to the models. The layout estimator uses catalog
+footprint rules by default. An explicit `packing_factor` uses W·L·m times
+that factor.
+ESD and 20 V families retain their parameter interfaces.
 See [the catalog guide](adding-a-pdk.md#optional-and-derived-instance-parameters).
 
 **Rewiring a device pin (attribute assignment):**
@@ -2498,8 +2508,9 @@ current; RMS and peak are not independently maximized.
 > subckt-wrapped MOS; source/gate/bulk read 0, so drain-only annotation leaves
 > source/gate-fed nets partial (KCL-exempt). Use
 > `Module.terminal_current_method = 'ammeter_wrapper'` (0 V series ammeters on
-> every terminal — all four MOS terminal currents, uniform sign), which
-> unblocks EM sizing of those nets.
+> every terminal) to capture all four MOS terminal currents with a uniform
+> sign convention. Current annotation can then populate those nets for
+> routing rules that use the captured current statistic.
 
 ### Device operating-point parameters
 
@@ -2518,9 +2529,10 @@ captures small-signal operating-point parameters (`id`, `vgs`, `vds`, `vbs`,
 runs alongside whatever analysis the test itself declares; on Xyce
 `Op()` must be the deck's *only* declared analysis (Xyce has no post-run
 interactive step — it implements `Op()` as a one-point DC sweep with
-operating-point columns in its print output), and only 8 of the 17
-names are ever readable there (`gmbs`/the capacitances are confirmed
-unavailable on Xyce — see `docs/operating-point.md`'s column matrix):
+operating-point columns in its print output). Silk's global Xyce capability
+set limits candidate parameter names. Each device's declarations and backend
+mappings further restrict which parameters are available.
+See the [operating-point column matrix](operating-point.md#xyce-support).
 
 ```python
 tb.save_device_params = True          # BEFORE netlist generation (default False)
@@ -3672,9 +3684,33 @@ the `PDK_ROOT` setting: environment variable, then settings file, then `~/pdk`.
 Shipped manifests use micrometres for W/L (`w=4` means 4 µm);
 `user_units='si'` accepts metres. Bare `BasePDK` construction defaults to
 `UNIT_PDK` (native PDK quantities), whereas `load_pdk` uses the manifest default.
+Both loaders accept `junction_geometry='estimate'` (default) or
+`'pdk_default'`. The choice is captured when each device is constructed.
+For the nine GF180MCU MOS families, `estimate` fills omitted drain and source
+areas (`ad`, `as`) and perimeters (`pd`, `ps`) from total width and a 0.18 µm
+junction length. The DSS and native-threshold families also use `nf` to
+determine finger width and drain and source region counts. Each supplied
+geometry value, including zero, overrides its own estimate. Supply areas in
+µm² and perimeters in µm with the shipped units, or in m² and m with
+`user_units='si'`. The `pdk_default` policy passes through supplied geometry and
+leaves omitted fields to the models.
+
+On Xyce, for either junction policy, the five GF180MCU families that expose
+`nf` accept omission or a numeric single-finger value. Silk refuses larger
+counts and supplied counts it cannot verify. The PDK wrapper
+`libs.tech/xyce/sm141064.xyce` declares `NF` but omits it from the inner MOS
+card (for example, in `nfet_06v0_nvt_t`). On ngspice, these families retain
+their existing finger interface. GF180MCU remains a preview integration.
+
 Loading a catalog and generating a deck do not require installed models. A run
 that needs missing models raises `SimulationError` with the library path and
 installation advice. An unknown name raises `PDKRegistryError` (a `ValueError`).
+
+GF180MCU, SG13G2 and ASAP7 are preview catalogs. ASAP7 exposes eight core
+FinFETs at `l=0.02` µm (20 nm). Use positive integer `nfin` for sizing.
+Both ngspice and Xyce accept only `m=1`. See the
+[ASAP7 installation guide](installing-the-pdk.md#asap7-iic-osic-tools-models)
+for model versions and differences.
 
 Discovery: `silk.pdk.available()` → registered PDK names; `silk.pdk.manifest(name)`
 → the parsed manifest. See `docs/adding-a-pdk.md` to add a new PDK.
@@ -4871,7 +4907,9 @@ unknown versions, naming the detected version and required release. Version
 probing is cached per canonical executable path for the process lifetime;
 restart after replacing a binary in place. Supported versions emit the same
 deck text. `export_source_schema()` retains `r` and `td` for current-source
-PWL regardless of the selected version. Xyce supports `r` without `td` for both source
+PWL regardless of the selected version. Waveform parameters remain in the schema
+regardless of the selected backend. The waveform's `simulator_support` describes
+the backend/version restrictions without probing a simulator. Xyce supports `r` without `td` for both source
 quantities when repeat-start and final values are equal. Its exact later join
 retains the final value, whereas NumPy follows ngspice's repeat-start value;
 silk rejects discontinuous Xyce repeat joins to avoid this mismatch. Xyce does
@@ -5017,8 +5055,9 @@ Variables are created directly (`Variable(...)`, see above) or via `pdk.<device>
 
 ### `Optimizer`
 
-Design optimizer. Takes a `ModuleTestbench`
-and a `VariableSpace`, applies parameter points via `VariableSpace.apply()`, runs the testbench,
+Design optimizer. `Optimizer(test, space, *, db_path=None, archive_waveforms=None)` takes a `ModuleTestbench`
+or a nonempty insertion-ordered mapping of aliases to native authored or
+selected test handles, and a `VariableSpace`, applies parameter points via `VariableSpace.apply()`, runs the testbench,
 and collects metrics into an evaluation history. Standard testbenches work
 directly: the optimizer reads `.metrics` from their returned `SpecReport`.
 Custom tests returning `{'metrics': {...}}` from `run(corner=...)` remain
@@ -5027,12 +5066,14 @@ comparison operators. Explicit metric constraints replace all spec limits
 on that metric. Per-spec margins tighten numeric targets without changing
 testbench declarations. `SpecReport.passed` itself is not consulted. The space must contain the same
 Variable objects used by the circuit; matching names alone do not bind
-parameters. `sweep()` evaluates a fixed sample set without adapting later
+parameters. Even a one-entry mapping uses suite behavior. Suite metric and
+spec declarations require `test='alias'`. Omit `test` for Variables and all
+single-test declarations. `sweep()` evaluates a fixed sample set without adapting later
 points from earlier results.
 
 `add_objective` and `add_constraint` also accept a `Variable` from the
 VariableSpace; values come from recorded sample parameters, not a synthetic metric.
-`add_margin(spec_name, amount)` takes a finite nonnegative amount in the
+`add_margin(spec_name, amount, *, test=None)` takes a finite nonnegative amount in the
 spec target's numeric unit, increasing lower limits and decreasing upper
 limits. Unknown/ambiguous names and `==` specs raise `ValueError`. Repeated
 calls replace the margin; explicit overrides always take precedence.
@@ -5066,9 +5107,20 @@ It returns the original record, preserving historical `feasible` verdicts and
 This rechecks acceptance limits; it does not establish that old measurements
 remain valid after circuit, backend, stimulus, model or extractor changes.
 
-`Optimizer.evaluate(point, corner=...)` applies a design point and calls
-`test.run(corner=...)` once. Optimization requires one report per point: clear
-declared corners, Monte Carlo and temperature/supply lists with `None` first.
+`Optimizer.evaluate(point, corner=<omitted>, *, n_workers=None, sampling='full', max_runs=None, screen=None, n_conditions=None, seed=0, sample_counts=None)` applies
+a design point and records the requested test evidence. Exploration can run
+the test in several phases. Authored and selected native tests can run
+their declared deterministic or Monte Carlo plans. Omission
+runs the full plan for a collection and chooses `'tt'` for scalar tests. Explicit `None`
+uses the test's default. An explicit selection verifies a collection only
+when it supplies the full declared target. Built-in modes visit suite tests
+in mapping order within each phase. Callable strategies can choose member
+order during exploration. Each test receives its own effective corner and
+a worker budget resolved for its backend. Suite records set `metrics=None`, add `test` to
+condition rows, objectives and limits, and include per-test coverage and
+verification. Scalar member keys are `None`. Suite ranking requires complete
+evidence for every current test target. See [named test suites](optimizer.md#named-test-suites).
+
 `ModuleTestbench.evaluate(rawfile=...)` measures
 existing simulation data without launching a simulator.
 
@@ -5092,29 +5144,89 @@ opt.history       # list[dict] — all records
 opt.successes     # records with status == 'success'
 opt.failures      # records with any non-success status
 opt.best          # best eligible feasible record, or None
+opt.pareto        # eligible nondominated records
 opt.summary()     # dict: total_evaluations, by_status, feasible_count, best, objectives, constraints
 ```
 
 > **Disambiguation — two different `add_constraint` methods:**
-> - `Optimizer.add_constraint(name, min=None, max=None)` — numeric **feasibility gate** on a simulation metric; filters evaluation records.
+> - `Optimizer.add_constraint(name=None, min=None, max=None, *, statistic=None, confidence=None, test=None)` — numeric **feasibility gate** on a simulation metric; filters evaluation records.
 > - `Module.add_constraint(constraint)` — attaches a **layout constraint** (`ConstraintEnvelope`) to a Module; requires `import silk.constraints` first.
 > These are completely independent; never conflate them.
+
+Use `sampling='full'` for canonical execution order, `sampling='worst_first'`
+for an order informed by compatible history, or `sampling='explore'` for
+initial subsets followed by survivor completion. A synchronous
+`strategy(history, remaining, *, budget, seed)` can choose pending work
+during exploration. It receives detached snapshots and returns `None` or
+a list or tuple of offered keys. Returned keys must fit the per-test cap
+and keep Monte Carlo samples together in their original order.
+
+`screen` takes planner condition keys, qualified by test alias in a suite.
+`n_conditions` caps exploration conditions per test, including screens.
+`keep=3` limits extra completion during a sweep. Explore and callable
+preview add `exploration` with the condition cap, screen, effective keep,
+run bounds, selection seed and built-in initial keys. `max_runs` admits
+primary attempts and fallback reservations before execution. These counts
+describe condition and sample work. A simulator process may execute a chunk,
+and fallback adds attempts without adding statistical trials.
+See [preview and run budgets](optimizer.md#preview-run-budgets-and-condition-order).
+
+For explore and callable sampling, `sample_counts` accepts a nonempty list
+or tuple of strictly increasing positive integers, excluding booleans. The
+last count must equal the declared N of every Monte Carlo member. At least
+one native Monte Carlo member is required. Silk runs each new increment
+using the original indices and seeds. Preview adds the normalized schedule,
+active candidate caps, per-look attempt bounds and final completion bound
+to `exploration`. Strategies receive only current-look work and four
+additional budget fields, `sample_counts`, `look_index`, `look_count` and
+`active_candidate_ids`. Records expose the fixed looks and promotion
+decisions in `scheduling.escalation`. Final verification still requires the
+full target. See [fixed Monte Carlo looks](optimizer.md#escalate-monte-carlo-samples-at-fixed-looks).
+
+With `db_path`, the Optimizer creates a separate SQLite measurement file on
+its first evaluation or sweep. It commits each final run point before deleting
+its waveform. Set `archive_waveforms=True` to keep the existing output policy.
+With no database, `None` and `True` use that policy and `False` raises
+`ValueError`. Search state stays in memory. See
+[store run measurements](optimizer.md#store-run-measurements).
+
+| Function in `silk.optimize` | Behavior |
+| --- | --- |
+| `query_results(db_path, *, optimizer=None, after_id=0, limit=1000)` | Read an ascending page of run rows with an exclusive ID cursor. Supply an Optimizer to check circuit bindings. |
+| `export_results(db_path, output_file, *, format='json', optimizer=None)` | Write all run rows to a new JSON or CSV file with optional circuit checks. CSV stores strict JSON in the `metrics_json` and `checks_json` cells. |
 
 **`Optimizer` methods:**
 
 | Method | Description |
 |---|---|
-| `add_objective(name, minimize=None, maximize=None)` | Declare a metric name or VariableSpace variable as an optimization objective; defaults to minimization. Multiple objectives have equal weights and no unit normalization: register appropriately scaled quantities. Returns `self`. |
-| `add_constraint(name, min=None, max=None)` | Add an inclusive numeric constraint on a metric name or VariableSpace variable; overrides specs on that metric. Returns `self`. |
-| `add_margin(spec_name, amount)` | Tighten one uniquely named non-equality spec in its target's numeric unit. Returns `self`. |
-| `evaluate(point, corner='tt')` | Run the testbench at one `point` dict. Returns a record dict with keys `id`, `params`, `corner`, `status`, `metrics`, `feasible`, `error`, `error_type`, `timestamp`, `applied_params` (complete sample after snapping), `constraints` (effective-limit provenance snapshot). |
-| `sweep(n, method='lhs', corner='tt', max_failures=None, n_workers=None, *, seed=0)` | Random/LHS/Halton evaluate `n` joint points; grid requests up to `n` values per numeric variable and evaluates the product of the actual grids, including every category. Forwards `seed` to the space. Returns `list[dict]`. |
-| `feasible(metrics, params=None)` | Check effective limits; supply sample parameters for variable constraints. Missing values and NaN fail. |
+| `add_objective(name=None, minimize=None, maximize=None, *, reduction='worst', weight=1.0, statistic=None, percentile=None, sigma=None, test=None)` | Declare a metric or VariableSpace variable objective, minimizing by default. Metric reductions use the worst or finite mean across all declared conditions. Monte Carlo metric objectives accept one of `statistic='worst'`, `statistic='mean'`, `percentile=q` for finite `q` in [0, 100], or `sigma=k` for finite nonnegative `k`. The default is sample worst. Statistical selectors exclude Variable targets. Use `name=None, statistic='yield'` for joint sample-check yield. Weight is a positive finite real scalar excluding bool. The score sums signed values divided by objective count and multiplied by weight, with no unit normalization. Returns `self`. |
+| `add_constraint(name=None, min=None, max=None, *, statistic=None, confidence=None, test=None)` | Add an inclusive numeric constraint on a metric name or VariableSpace variable; overrides specs on that metric. Use `name=None, statistic='yield'` for a joint-yield gate in place of the test's default acceptance floor. Supply at least one finite bound in [0, 1] in increasing order. Optional `confidence` is a finite real scalar in (0, 1) and applies only to yield. Statistical arguments exclude booleans. Returns `self`. |
+| `add_margin(spec_name, amount, *, test=None)` | Tighten one uniquely named non-equality spec in its target's numeric unit. Returns `self`. |
+| `evaluate(point, corner=<omitted>, *, n_workers=None, sampling='full', max_runs=None, screen=None, n_conditions=None, seed=0, sample_counts=None)` | Run the testbench at one `point` dict, with workers for declared conditions. Returns a record dict with keys `id`, `params`, `corner`, `status`, `metrics`, `feasible`, `error`, `error_type`, `timestamp`, `applied_params` (complete sample after snapping), `constraints` (effective-limit provenance snapshot). Collections set `metrics=None` and add `conditions`, `objectives`, `coverage`, `verification` and `scheduling`. |
+| `preview(n=1, method='lhs', corner=<omitted>, *, seed=0, n_workers=None, sampling='full', max_runs=None, screen=None, n_conditions=None, keep=3, sample_counts=None)` | Count a sweep without applying design values or allocating output. The detached result contains `candidates`, `sampling`, `tests`, `runs`, `retry_reserve`, `required_runs`, `max_runs`, `fits` and `unknown`. |
+| `sweep(n, method='lhs', corner=<omitted>, max_failures=None, n_workers=None, *, seed=0, sampling='full', max_runs=None, screen=None, n_conditions=None, keep=3, sample_counts=None)` | Random/LHS/Halton evaluate `n` joint points; grid requests up to `n` values per numeric variable and evaluates the product of the actual grids, including every category. Forwards `seed` to the space. Full and worst-first sweeps of a single scalar test can distribute candidates to workers. Collection and suite sweeps, exploration, and callable sampling run one candidate and one test at a time, with workers serving that test's conditions. Returns `list[dict]`. |
+| `feasible(metrics, params=None)` | Check effective limits. Supply sample parameters for Variable constraints. Suites require exactly one metric mapping per alias. Missing metric values and NaN fail. An active yield gate requires campaign evidence from `evaluate` or `sweep` and raises `ValueError` here. |
 | `history` | Property: all evaluation records (list). |
 | `successes` | Property: records with `status == 'success'`. |
 | `failures` | Property: records with any non-success status. |
 | `best` | Property: best record eligible under current limits by weighted linear combination of objectives, excluding records with absent, `None`, string or NaN values in any declared objective; `None` if none are eligible or no objectives are declared. Preserves historical verdicts. |
-| `summary()` | Return `dict` with `total_evaluations`, `by_status`, `feasible_count` (historical verdicts), `best` (current limits), `objectives` (list in declaration order of `{name, goal, value_source}`), `constraints` (current effective-limit provenance). |
+| `pareto` | Property: eligible nondominated records in history order, including equal vectors. Uses current declarations, without weights. Collections require complete verification for the current target. |
+| `summary()` | Return `dict` with `total_evaluations`, `by_status`, `feasible_count` (historical verdicts), `best` (current eligibility), `objectives` (list in declaration order of `{name, goal, value_source, reduction, weight}`), `constraints` (current effective-limit provenance). Suite objectives and constraints include `test`. |
+
+
+Monte Carlo records keep sample keys, point keys, sample indices, seeds,
+original and effective checks, metrics, failures and rawfile paths under
+`conditions`. `coverage` counts planned, observed, failed and missing samples,
+including per-point counts. `objectives` retains the selector, arguments and
+`by_condition` scores, including the attaining sample for a worst score.
+`verification.monte_carlo` contains each test's original acceptance floor,
+override, effective checks and per-point joint and marginal counts, bounds
+and verdict. `verification.confidence` captures the fixed call and candidate
+allocation, each requested tail and the certification contract.
+`summary()['confidence_allocations']` lists reserved calls when present.
+Complete coverage can include failed samples. Feasibility also requires the
+applicable acceptance policy, and ranking requires every active score.
+See [Monte Carlo optimization](optimizer.md#monte-carlo-scores-and-joint-yield).
 
 
 ---
@@ -5588,50 +5700,42 @@ from silk.layout import (
 
 ### `RoutingModel`
 
-Frozen dataclass describing the electrical properties of a single metal layer.
-Field assignment is disabled; equality compares field values. The default stack rule uses the
-first layer whose minimum-width wire carries the current, falling back to the
-last layer; missing current selects the first layer.
-
-```
-RoutingModel(
-    sheet_resistance,   # Ω/sq
-    cap_per_um2,        # fF/μm²
-    j_max,              # A/μm  (maximum current density)
-    min_width,          # μm
-    max_width,          # μm
-    thickness=0.36,     # μm  (default: 0.36 μm)
-)
-```
-
-| Field | Type | Description |
-|---|---|---|
-| `sheet_resistance` | float | Sheet resistance in Ω/sq |
-| `cap_per_um2` | float | Capacitance per unit area in fF/μm² |
-| `j_max` | float | Maximum current density in A/μm |
-| `min_width` | float | Minimum wire width in μm |
-| `max_width` | float | Maximum wire width in μm |
-| `thickness` | float | Metal thickness in μm (default 0.36); stored but not used in estimation |
-
-**`id` property** — pipe-delimited string encoding all constants with four
-significant digits, used as `LayoutEstimate.routing_model_id`. Values that
-differ beyond that precision can share an ID.
+Frozen dataclass for one routing layer. All constructor parameters are keyword-only.
 
 ```python
-# Manifest-derived layer or stack (pdk may also be a registered PDK name):
-m1 = RoutingModel.from_pdk(pdk, layer=None)
-stack = RoutingModel.stack_from_pdk(pdk)
-
-sky130_m1 = RoutingModel(
-    sheet_resistance=0.14,
-    cap_per_um2=0.034,
-    j_max=1.0,
-    min_width=0.14,
-    max_width=10.0,
+metal = RoutingModel(
+    sheet_resistance=0.125,     # Ω/square
+    min_width=0.14,             # µm
+    cap_area_per_um2=0.02578,   # fF/µm²
+    cap_fringe_per_um=0.04057,  # fF/µm of plan perimeter
 )
-print(sky130_m1.id)
-# 0.14|0.034|1|0.14|10|0.36
 ```
+
+Both capacitance coefficients are required for this model. Zero fringe is
+valid when explicitly supplied. Optional parameters are `layer`,
+`reference_layer`, `thickness` (µm), `max_width` (µm), and a user-supplied
+`j_max` (A/µm). With no peak rule, both annotated and unannotated nets use
+minimum width. With no maximum width, the estimator imposes no width cap.
+
+`RoutingModel.from_pdk(pdk, layer=None, *, reference_layer=None)` uses the
+captured routing data on a loaded PDK. A registered name loads the PDK first.
+Omitting the layer uses the data's default layer. The default reference layer
+uses the substrate coefficients. An explicit reference layer requires an
+interlayer pair and uses the fringe coefficient for the selected wire layer.
+`RoutingModel.stack_from_pdk(pdk, *, reference_layer=None)` follows the
+captured stack order, excludes the selected reference layer and requires
+coverage for every remaining layer.
+
+Both factories require captured routing data. PDKs without a routing
+declaration still load for device use. Invalid routing files and obsolete
+inline `routing:` declarations raise `PDKError` during PDK loading.
+
+`id` is an opaque digest of the model fields. The estimator records it as
+`LayoutEstimate.routing_model_id`. The model's representation omits coefficients.
+`routing_file_sha256` identifies the exact file bytes captured when the PDK
+loaded, including comments and citations. It is `None` for a directly
+constructed model. The digest is separate from `id` and omitted from the
+model's representation.
 
 ---
 
@@ -5715,16 +5819,24 @@ NetLayout(
     r,                  # Ω
     c,                  # fF
     equivalence_class,  # str | None
+    c_area=None,        # fF
+    c_fringe=None,      # fF
+    layer=None,
+    reference_layer=None,
 )
 ```
 
 | Field | Type | Description |
 |---|---|---|
 | `length` | float | Estimated wire length in μm |
-| `width` | float | Single-wire width in μm, clamped to `[min_width, max_width]` of the selected layer. When the current-based requirement exceeds `max_width`, this is the capped value — not a width guaranteed sufficient for the current — and the run carries a `'required_width_exceeds_max'` warning |
-| `r` | float | Estimated series resistance in Ω |
+| `width` | float | Single-wire width in µm, at least `min_width` and capped by `max_width` when supplied. When the current-based requirement exceeds `max_width`, this is the capped value — not a width guaranteed sufficient for the current — and the run carries a `'required_width_exceeds_max'` warning |
+| `r` | float | Estimated strip resistance in Ω |
 | `c` | float | Estimated total capacitance in fF |
+| `c_area`, `c_fringe` | float \| None | Area and fringe parts in fF. Area-only estimates have an unavailable fringe part |
+| `layer`, `reference_layer` | str \| None | Wire and reference layers. A sourced substrate reference has `reference_layer=None` |
 | `equivalence_class` | str \| None | Label of the matched equivalence class this net belongs to, or `None` |
+| `current_checks_run`, `current_unavailable_checks` | tuple[str, ...] | Qualified statistics evaluated or unavailable for this net |
+| `current_governing_check` | str \| None | Statistic with the largest evaluated requirement for this net |
 
 ---
 
@@ -5761,30 +5873,77 @@ LayoutEstimate(
     equivalence_classes, # dict[str, tuple[str, ...]]
     warnings,            # tuple[LayoutWarning, ...]
     packing_factor=None,   # float | None
+    area_basis=None,       # str | None
     routing_overhead=None, # float | None
     child_footprints={},  # dict[str, tuple[float, str]] (fresh dict by default)
+    return_net=None,
+    capacitance_basis=None,
+    structure_scheme=None,
+    structure_hash=None,
+    routing_files=None,
 )
 ```
 
 | Field | Type | Description |
 |---|---|---|
 | `computation_mode` | str | `'statistical'` (from `estimate_layout()`) or `'captured'` (from `capture_layout()`) |
-| `routing_model_id` | str | Single-layer `RoutingModel.id`, or stack layer IDs joined by `;` in escalation order; `''` for capture |
+| `routing_model_id` | str | Single-layer `RoutingModel.id`, or stack layer IDs joined by `;` in escalation order with custom selections outside the stack appended; `''` for capture |
 | `timestamp` | float | `time.time()` at the moment of creation |
 | `nets` | dict[str, NetLayout] | Per-net layout snapshot |
 | `devices` | dict[str, DeviceLayout] | Per-device layout snapshot |
 | `bounding_box` | tuple[float, float] | `(width_μm, height_μm)` of the estimated die area |
 | `equivalence_classes` | dict[str, tuple[str, ...]] | Mapping from class label to the net names in that class |
 | `warnings` | tuple[LayoutWarning, ...] | Non-fatal issues raised during estimation |
-| `packing_factor` | float \| None | The per-device area heuristic this run used (default 2.5); `None` for a `capture_layout()` snapshot. Round-trips through `save_json`/`load_json` |
+| `packing_factor` | float \| None | Explicit local device packing override, if supplied |
+| `area_basis` | str \| None | `pdk` for automatic sizing, `manual` for a packing override, or `None` when unavailable in a snapshot or historical report |
 | `routing_overhead` | float \| None | The module routing multiplier this run used (default 2.0); `None` when captured |
+| `return_net` | str \| None | Resolved electrical reference for sourced capacitance |
+| `capacitance_basis` | str \| None | `'area_plus_fringe'` for a computed estimate. Historical or captured data may have unavailable evidence |
+| `structure_scheme`, `structure_hash` | str \| None | The authored-design fingerprint scheme (`silk.structure/v4`) and hash. Captures and older estimates may have unknown identity |
+| `routing_files` | list of records \| None | Sorted, deduplicated origins for all input models and every selected model outside the stack. Each record has `routing_model_id`, `file_sha256`, `layer` and `reference_layer`. Null file hashes denote models without a file origin. Null reference layers denote substrate for file-backed models. A null field means the entire origin inventory is unknown |
+
+`LayoutEstimate.digest()` returns a SHA-256 hex digest of the estimate's
+canonical JSON payload, tagged `silk.layout-estimate/v1`. It includes all
+estimate fields except `timestamp` and survives report save and reload.
 
 ---
 
-### `estimate_layout(module, routing_model, pdk=None, *, packing_factor=2.5, routing_overhead=2.0, escalation_rule=default_escalation_rule, children='reuse') -> LayoutEstimate`
+### `estimate_layout(module, routing_model, pdk=None, *, packing_factor=None, routing_overhead=2.0, escalation_rule=default_escalation_rule, children='reuse', return_net=None, current_statistic=None, current_temperature=None, current_direction=None) -> LayoutEstimate`
 
-Main entry point. Estimates wire lengths, sizes wires for current density,
-computes R/C, and derives a bounding box.
+The estimator computes statistical wire lengths and a bounding box. For
+length L and width W, it computes area capacitance from L × W and fringe
+capacitance from 2 × (L + W). Strip resistance is sheet resistance × L / W
+and is reported as evidence.
+
+Every estimate requires a keyword-only `return_net`. Pass a
+declared local net or port, resolved case-insensitively, or explicit global
+`'0'`. The estimate records the resolved return and `capacitance_basis`.
+Omitting the reference raises `ValueError` with a suggestion when a unique n-channel body net is identifiable.
+
+**Qualified current sizing.** Widths use the existing sizing policy by
+default. Set `current_statistic='worst'` to take the largest width required by
+the available average, RMS and peak checks, or choose `'average'`, `'rms'` or
+`'peak'` for a single statistic. Sizing reads the existing net annotations,
+including `Net.avg_current` for average. Set `current_temperature` to the
+asserted junction temperature in °C and `current_direction` to
+`'unidirectional'` or `'bidirectional'` when required by the routing rules.
+Both are caller assertions, independent of the module's simulation settings.
+Each rule applies within its declared width range and at its exact declared
+temperature. A nonmatching rule supplies no check. If no qualified
+current-sizing check can be performed, `estimate_layout` raises `ValueError`.
+sky130A provides average and RMS limits for `met1`–`met5`
+at 90 °C. gf180mcuD provides unidirectional average limits for Metal1–Metal5
+at 85, 110 and 125 °C.
+
+The stack selects the first layer where the qualified requirement fits its
+optional width cap. A cap shortfall produces a warning. Matched nets share
+their largest required width and retain their own check coverage. A standalone
+net without a usable check uses the layer minimum and receives an unavailable
+check warning. Reports and saved JSON record the assertions, each net's checks
+run, governing check and unavailable checks. An absent named limit or combining
+qualified mode with a custom `escalation_rule` raises `ValueError` before
+writing estimates. With qualified
+sizing disabled, explicitly supplied `j_max` retains the peak sizing behavior.
 
 **Units — the contract.** Layout lengths are µm and areas µm². Geometry follows
 each device's declared units; catalog defaults already use PDK units. Unknown
@@ -5792,15 +5951,29 @@ W/L units raise `ValidationError`; unsupported device representations raise
 `TypeError`.
 See [adding-a-pdk.md §Units](adding-a-pdk.md#units).
 
-**Area heuristics.** Devices without usable W/L geometry contribute a 1 µm²
-placeholder without `packing_factor` scaling. Otherwise device area is
-`W·L·M × packing_factor` and the module
-box is `sqrt(Σ area × routing_overhead)`. Both multipliers are **adjustable
-heuristics, not physical layout measurements** — the 2.5 default stands in for
-source/drain diffusion, contacts and well spacing until a PDK geometry
-section exists. Override them per call; the values actually used are
-recorded on the returned estimate (`packing_factor`, `routing_overhead`)
-and in the report's Layout Estimate section.
+**Device footprints.** Automatic MOS sizing uses a device's catalog
+`layoutGeometry` rule for the unfolded core. The rectangle reserves a
+contacted source and drain along the channel and accounts for the poly end
+and one gate-contact landing across the channel. The estimate excludes wells,
+taps and guard rings. It uses resolved W and L, requires an unfolded device
+(`nf=1` where declared), and counts m identical copies without shared contacts.
+
+- **sky130** supports `nmos1p8`, `nmos1p8_lvt`, `nmos5v`, `pmos1p8`,
+  `pmos1p8_lvt`, `pmos1p8_hvt` and `pmos5v`.
+- **GF180MCU** supports `nmos3p3`, `pmos3p3`, `nmos6p0` and `pmos6p0`.
+
+MOS-derived devices missing a rule raise `NotSupportedError`, including
+varactors, MOS capacitors and SG13G2 MOS devices. Supply a finite positive
+`packing_factor` to use W·L·m times that factor, or reuse an enclosing fixed
+child footprint. Unresolved or invalid MOS dimensions raise `ValidationError`.
+Geometry-less ideal and passive devices contribute 1 µm² placeholders.
+
+A module's square box has side
+`sqrt(max(sum(entry_areas) * routing_overhead, 1.0))` in micrometres.
+The default 2.0 overhead applies once per estimated module. The floor and
+overhead are heuristics, and the estimate provides no placement, DRC or
+wire-length accuracy guarantee. Layout reports include the computed values
+and device-area basis.
 
 **Child footprints.** Each child-module instance contributes its existing
 `bounding_box` width × height, already in micrometres, with no additional
@@ -5826,9 +5999,8 @@ estimates. Re-estimate the parent after changing a child footprint.
 
 `LayoutEstimate.child_footprints` maps each direct child instance name to
 `(area_um2, source)`, where source is `estimated`, `fixed`, `reused`, or
-`placeholder`. It defaults to an empty dictionary (including captured or
-loaded estimates). `child_footprints` is available in memory but is not
-rendered or saved.
+`placeholder`. The field defaults to an empty dictionary for captures and older JSON.
+Current reports save and render the footprint evidence.
 
 **Fixed footprints.** `silk.layout.set_footprint(module, (width_um, height_um))`
 validates and stores a fixed box. It accepts the same finite positive real
@@ -5865,23 +6037,23 @@ Returns a `LayoutEstimate` snapshot of all computed values.
 | `routing_model` | RoutingModel or ordered stack | One layer, a dict of layer names to models, or a sequence of models, lowest layer first |
 | `escalation_rule` | callable, keyword-only | `(peak_current, stack) -> RoutingModel`; used only for a stack. Defaults to `default_escalation_rule` |
 | `pdk` | BasePDK \| None | PDK whose unit declarations resolve device geometry; defaults to `module.pdk_details` |
-| `packing_factor` | float, keyword-only | Local device footprint multiplier (`W·L·M × packing_factor`); existing child footprints are not rescaled. Default 2.5, a heuristic. Must be finite and positive |
+| `packing_factor` | float, keyword-only | Optional manual multiplier (`W·L·m × packing_factor`). Default `None` uses catalog MOS footprint rules. A supplied factor must be finite and positive |
 | `routing_overhead` | float, keyword-only | Module-level multiplier over summed local device and child-block footprints, additional to child overhead. Default 2.0, a heuristic; same validation |
 | `children` | str, keyword-only | `'reuse'` (default) keeps stored child boxes; `'estimate'` computes descendant footprints using each child's PDK, leaving child nets untouched |
 
 ```python
 from silk.layout import estimate_layout, RoutingModel
 
-m1 = RoutingModel(0.14, 0.034, 1.0, 0.14, 10.0)
-est = estimate_layout(ckt, m1)
+m1 = RoutingModel.from_pdk(pdk)
+est = estimate_layout(ckt, m1, return_net='vss')
 
 print(est.bounding_box)          # (width_μm, height_μm)
 print(est.nets['vout'].r)        # Ω
 for w in est.warnings:
     print(w.reason, w.detail)
 
-# A denser device style: half the local channel-based device footprint.
-tight = estimate_layout(ckt, m1, packing_factor=1.25)
+# Use a calibrated channel-based footprint.
+tight = estimate_layout(ckt, m1, packing_factor=1.25, return_net='vss')
 print(tight.packing_factor)      # 1.25 — recorded provenance
 ```
 
@@ -5910,84 +6082,68 @@ assert len(snap.warnings) == 0
 
 <a id="inject_parasiticsmodule-estimate-moderc---none"></a>
 
-### `inject_parasitics(module, estimate, mode='rc', *, return_net='0') -> None`
+<a id="inject_parasiticsmodule-estimate-modec_only--return_netnone---none"></a>
 
-Injects lumped parasitic elements into the module netlist based on a
-`LayoutEstimate`. The call is idempotent: re-running with the same estimate
-replaces previously injected parasitics rather than doubling them.
+### `inject_parasitics(module, estimate, mode='c_only', *, return_net=None, routing_model=None, historical_replay=False) -> None`
+
+Adds one shunt capacitor `__par_C_<net>` per estimated net other than the
+return. The capacitor uses the full `NetLayout.c_farads` value. Original
+terminals stay connected to their nets. The estimated strip resistance
+remains report evidence. `mode='rc'` raises `ValueError` because zero-order
+estimates supply no placement-based wire endpoints.
 
 | Parameter | Type | Description |
 |---|---|---|
-| `module` | Module | Target circuit (mutated in place) |
-| `estimate` | LayoutEstimate | Source of R/C values |
-| `mode` | str | `'rc'` (default) or `'c_only'` (see below) |
-| `return_net` | str | Keyword-only capacitor return: global ground `'0'` by default, or a declared net/port such as `'vss'` |
+| `module` | Module | Target circuit, mutated in place |
+| `estimate` | LayoutEstimate | Source of per-net capacitance |
+| `mode` | str | `'c_only'` is the default and the only supported mode |
+| `return_net` | str \| None | Optional keyword-only override. Must resolve to the recorded return |
+| `routing_model` | RoutingModel or ordered stack \| None | Intended current routing configuration. Takes precedence over the module's loaded PDK and is required for checked injection when that PDK cannot account for all origins |
+| `historical_replay` | bool | When `True`, skip design and routing identity checks while retaining all other injection checks |
 
-The estimated net equal to `return_net` gets no branch in either mode.
-An undeclared return (other than `'0'`) or estimated net raises
-`UndeclaredNetError`. Mode and all net names are checked before any previous
-injection is removed; a rejected call preserves the circuit. Generated-name
-collisions with unrecorded passives or midpoint nets raise `DuplicateNameError`.
+Checked injection requires a complete area-plus-fringe estimate and matching
+design and routing identities. The design fingerprint includes source values,
+device and passive parameters, and placement wiring. It excludes still-owned
+injected objects and injection-only nets throughout the hierarchy. For routing,
+the module's loaded PDK supplies the captured file digest and reconstructs every
+model using its recorded wire and reference layers. The check includes unused
+input layers and verifies the model order, including repeated IDs. Changing
+the file on disk takes effect after loading the updated data and either setting
+`module.pdk_details` to that PDK or passing the reloaded models explicitly.
 
-Each injection records exactly the passives and nets it adds, including `'0'`
-if newly created. Re-injection removes only those recorded objects and their
-pin bindings. Unrecorded nets and passives are never deleted by name.
+Pass `routing_model=` for hand-built models, an unrelated routing file or a
+stack whose origins the module's PDK cannot verify. For custom escalation that
+selects models outside the input stack, pass the original input order followed
+by the selected outside models, deduplicated and sorted by model ID. Injection
+uses this effective sequence directly without calling the escalation function.
+If a callback selects several origins that the composite ID cannot
+distinguish, re-estimate with an explicit input stack or use historical replay.
 
-Placed submodules are live references: injection after placement reaches the
-parent deck on its next generation. With
-`return_net='vss'`, capacitor returns follow the parent's binding of that
-port; the default `'0'` always means global ground.
+Re-estimate when design, model or file evidence changes. A reloaded estimate
+with matching identity and complete physical evidence can be injected directly.
+Use `historical_replay=True` to apply otherwise complete evidence from an
+earlier design or routing revision, including reports that predate identity
+fields. Replay preserves unknown identity fields and still requires the
+recorded return, valid destinations, widths and area-plus-fringe evidence.
+A bare `capture_layout()` is incomplete for injection.
 
-**`mode='rc'` (lumped-π loading branch)**
+Local nets and ports resolve case-insensitively. An undeclared return
+(other than `'0'`) or estimated net raises `UndeclaredNetError`. A generated
+instance name conflict raises `DuplicateNameError`. The call validates the
+whole replacement before removing prior injection. Re-injection replaces only
+recorded objects and their pin bindings. Generated nets used by retained
+wiring are preserved.
 
-Every original device terminal stays connected to the original net, for
-both two-pin and multi-pin nets. For each estimated net, the injector adds
-`__par_R_<net>` from that net to `__par_<net>_mid`, `__par_C1_<net>` from
-the original net to `return_net`, and `__par_C2_<net>` from the midpoint to `return_net`:
-
-```text
-all original terminals remain on <net>
-                       |
-                     <net> ---- R ---- __par_<net>_mid
-                       |                    |
-                      C/2                  C/2
-                       |                    |
-                  return_net           return_net
-```
-
-The midpoint connects only the newly added R and C2 terminals. Only C2 is
-reached through the injected resistor; no original load pin is moved behind
-it. `R = estimate.nets[net].r` in ohms. Total capacitance is
-`estimate.nets[net].c` in fF, converted to farads by `c_farads` and split
-equally between C1 and C2.
-
-This is a useful approximation of added RC loading. It does **not** place
-series resistance between original circuit terminals, model DC wire drop,
-choose branch-specific RC, or represent routed inter-terminal delay. An AC
-bandwidth change demonstrates loading, not those unsupported effects.
-The injector selects no driver and emits no multi-pin approximation warning.
-
-**`mode='c_only'`**  
-A single lumped shunt capacitor `__par_C_<net>` (full `C`, converted from
-fF to F) connects the original net to `return_net`. All original connections stay
-unchanged; no resistor or midpoint is created. This is suitable for
-first-order capacitive-loading estimates. Neither mode provides signoff
-or extracted-layout accuracy. Switching from `rc` to `c_only` removes the
-previously injected RC elements and midpoint nets.
-
-Silk already records connectivity through `Net.pins` / `PortBinding`, signed
-per-pin current summaries and current-vector provenance, conservative net
-current aggregates, and `HalfCircuit`-matched net estimates. Those data do
-not choose a physical branch topology or map terminals to RC nodes. Physical
-branch rewiring, distributed RC and driver selection are unsupported.
+Placed submodules are live references. Injection after placement reaches the
+parent's next deck, and a local return port follows its binding in each
+placement. An explicit `'0'` always means global ground.
 
 ```python
 from silk.layout import estimate_layout, inject_parasitics, RoutingModel
 
-m1 = RoutingModel(0.14, 0.034, 1.0, 0.14, 10.0)
-est = estimate_layout(ckt, m1)
-inject_parasitics(ckt, est, mode='rc')
-# ckt now contains __par_<net>_mid nets and parasitic R/C elements
+m1 = RoutingModel.from_pdk(ckt.pdk_details)
+est = estimate_layout(ckt, m1, return_net='vss')
+inject_parasitics(ckt, est)
 ```
 
 ---
@@ -6002,8 +6158,7 @@ added loading that can change the simulated response. Shunt capacitance on
 a **high-impedance node** can move its dominant pole down and reduce
 bandwidth; the effect depends on the circuit and node impedance. This
 demonstrates loading sensitivity, not branch-aware routing or extracted
-post-layout accuracy. The behavioral engine does not solve the injected RC
-network electrically.
+post-layout accuracy. The injected capacitance affects SPICE runs.
 
 ```python
 from silk.layout import estimate_layout, inject_parasitics, RoutingModel
@@ -6013,23 +6168,24 @@ from silk.metrics import bandwidth_3dB
 report_before = tb.run(corner='tt')
 bw_before = bandwidth_3dB(report_before.sim_results.load_signal('vout'))
 
-# 2. Estimate per-net R/C from the statistical wirelength model, then inject
-#    a loading branch (__par_R_*, __par_C1_*/__par_C2_*) onto the DUT.
-est = estimate_layout(dut_module, RoutingModel(0.08, 1.0, 1e-3, 0.14, 10.0))
-inject_parasitics(dut_module, est, mode='rc')
+# 2. Estimate sourced capacitance and inject one shunt per non-reference net.
+model = RoutingModel.from_pdk(dut_module.pdk_details)
+est = estimate_layout(dut_module, model, return_net='VSS')
+inject_parasitics(dut_module, est)
 
 # 3. Re-simulate the same bench and observe the live DUT changes.
 report_after = tb.run(corner='tt')
 bw_after = bandwidth_3dB(report_after.sim_results.load_signal('vout'))
-assert bw_after < bw_before   # shunt C on a high-Z node lowers bandwidth
+print(f"Bandwidth: {bw_before:.6g} Hz → {bw_after:.6g} Hz")
 ```
 
-`tests/layout/test_parasitics_effect.py` runs this exact loop against the 5T
-OTA's high-impedance `VOUT` node (current-mirror load, no explicit load cap)
-and checks that a single `inject_parasitics(mode='rc')` call reduces
-bandwidth by more than 10%. This is evidence
-of added loading, not inter-terminal resistive voltage drop or wire
-propagation delay. `ModuleTestbench.add_module_under_test()` keeps a live DUT
+The 5T OTA walkthrough in
+[`layout_intelligence_example.py`](../silk/examples/layout_intelligence_example.py)
+measures bandwidth before and after adding sourced capacitance to the live DUT. The comparison measures sensitivity to loading
+at the sweep's resolution. Bandwidth resolution follows the AC grid because
+[`bandwidth_3dB`](#waveform--ac-metrics-silkmetricsac-silkmetricsnoise)
+returns the last sampled frequency at or above the threshold.
+`ModuleTestbench.add_module_under_test()` keeps a live DUT
 reference: a bench built before `inject_parasitics()` sees the added elements
 on its next run. Rebuilding the bench is optional.
 
@@ -6095,16 +6251,30 @@ These fields are set to `None` on `Net` construction and populated by
 |---|---|---|
 | `net.estimated_length` | float \| None | Estimated wire length in μm |
 | `net.estimated_width` | float \| None | Estimated wire width in μm |
-| `net.estimated_r` | float \| None | Estimated series resistance in Ω |
+| `net.estimated_r` | float \| None | Estimated strip resistance in Ω |
 | `net.estimated_c` | float \| None | Estimated total capacitance in fF |
-| `net.peak_current` | float \| None | Peak current in A; read by `estimate_layout()` for current-aware wire sizing. Set this before calling `estimate_layout()` to enable density-driven sizing |
-| `net.rms_current` | float \| None | RMS current in A (stored, not yet used by the estimator) |
-| `net.avg_current` | float \| None | Average current in A (stored, not yet used by the estimator) |
+| `net.peak_current` | float \| None | Peak current in A. A routing model with a user-supplied `j_max` uses this value to size the wire |
+| `net.rms_current` | float \| None | RMS current in A, used by qualified RMS sizing |
+| `net.avg_current` | float \| None | Average current in A, used by qualified average sizing |
 
 ```python
+from dataclasses import replace
+
 ckt.net_dict['vout'].peak_current = 0.5e-3   # 0.5 mA
-est = estimate_layout(ckt, m1)
+metal_with_peak_rule = replace(m1, j_max=1e-3)
+est = estimate_layout(ckt, metal_with_peak_rule, return_net='vss')
 print(ckt.net_dict['vout'].estimated_width)   # sized for 0.5 mA
+```
+
+With average, RMS and peak currents already annotated on a sky130 circuit,
+request the widest qualified requirement at the stated conditions.
+
+```python
+est = estimate_layout(
+    ckt, RoutingModel.from_pdk('sky130'), return_net='vss',
+    current_statistic='worst', current_temperature=90,
+    current_direction='unidirectional',
+)
 ```
 
 ---
@@ -6132,8 +6302,9 @@ When `layout_estimate` is set, the Markdown output includes a
 
 **`save_json()` serialization**  
 When `layout_estimate` is set, the JSON output includes a top-level
-`'layout'` key containing the layout report fields. The top-level
-`equivalence_classes` map and `child_footprints` are omitted and empty after reload.
+`'layout'` key containing the layout report fields. The layout object includes
+`equivalence_classes` and `child_footprints`. Both are restored on load.
+Older files without either field load it as an empty mapping.
 
 ---
 

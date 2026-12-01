@@ -16,7 +16,12 @@ import os
 import time
 import uuid
 from dataclasses import dataclass, replace
+from decimal import (
+    Context, Decimal, DecimalException, MAX_EMAX, MIN_EMIN, ROUND_CEILING,
+    ROUND_FLOOR, localcontext,
+)
 from fractions import Fraction
+from numbers import Integral, Real
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import numpy as np
@@ -172,6 +177,142 @@ def wilson_interval(k: int, n: int,
     centre = (p + z2 / (2 * n)) / (1 + z2 / n)
     half = z * math.sqrt(p * (1 - p) / n + z2 / (4 * n * n)) / (1 + z2 / n)
     return (max(0.0, centre - half), min(1.0, centre + half))
+
+
+def _decimal_integer_power(base, exponent):
+    """Raise a positive Decimal to an integer using the active rounding mode."""
+    power = Decimal(1)
+    while exponent:
+        if exponent & 1:
+            power *= base
+        exponent >>= 1
+        if exponent:
+            base *= base
+    return power
+
+
+def _binomial_tail_at_most(k, n, coefficient, p, alpha, *, reflected):
+    # Decimal can represent a binary64 probability and its complement exactly
+    # at this precision, including when the probability is subnormal.
+    with localcontext(Context(prec=1100)):
+        p = Decimal.from_float(p)
+        q = 1 - p
+    if reflected:
+        p, q = q, p
+    if not p:
+        return True
+    if not q:
+        return False
+
+    # Round the finite sum up. A comparison close enough to be affected by
+    # arithmetic rounding can only move the bound outward.
+    with localcontext(Context(prec=64, rounding=ROUND_CEILING,
+                              Emin=MIN_EMIN, Emax=MAX_EMAX)) as ctx:
+        term = coefficient * _decimal_integer_power(p, k)
+        term *= _decimal_integer_power(q, n - k)
+        total = term
+        ratio = p / q
+        for i in range(k, n):
+            if total > alpha:
+                return False
+            step = ratio * (n - i) / (i + 1)
+            term *= step
+            if step < 1:
+                # Consecutive ratios decrease. A geometric series bounds
+                # the remaining terms from above.
+                ctx.rounding = ROUND_FLOOR
+                gap = 1 - step
+                ctx.rounding = ROUND_CEILING
+                if total + term / gap <= alpha:
+                    return True
+            total += term
+        return total <= alpha
+
+
+def clopper_pearson_bound(k, n, *, alpha, side):
+    """Return an exact one-sided binomial bound with tail error *alpha*.
+
+    Use side='lower' or side='upper'. With zero trials the result is NaN.
+    """
+    for name, value in (('n', n), ('k', k)):
+        if isinstance(value, bool) or not isinstance(value, Integral):
+            raise MonteCarloError(f'clopper_pearson_bound: {name} must be an integer')
+    k, n = int(k), int(n)
+    if n < 0:
+        raise MonteCarloError('clopper_pearson_bound: n must be nonnegative')
+    if not 0 <= k <= n:
+        raise MonteCarloError('clopper_pearson_bound: k must be in [0, n]')
+    if (isinstance(alpha, bool) or not isinstance(alpha, Real)
+            or not 0 < alpha < 1 or not 0 < float(alpha) < 1):
+        raise MonteCarloError('clopper_pearson_bound: alpha must be in (0, 1)')
+    if not isinstance(side, str) or side not in ('lower', 'upper'):
+        raise MonteCarloError("clopper_pearson_bound: side must be 'lower' or 'upper'")
+    if n == 0:
+        return math.nan
+
+    reflected = side == 'upper'
+    if reflected:
+        k = n - k
+    outward = 1.0 if reflected else 0.0
+    if not k:
+        return outward
+
+    alpha = Decimal.from_float(float(alpha))
+    coefficient = Decimal(math.comb(n, k))
+
+    def in_tail(p):
+        try:
+            return _binomial_tail_at_most(k, n, coefficient, p, alpha,
+                                          reflected=reflected)
+        except DecimalException as exc:
+            raise MonteCarloError(
+                'clopper_pearson_bound: binomial tail could not be evaluated'
+            ) from exc
+
+    if k == n:
+        # Evaluate the closed form at high precision to keep the reflected
+        # endpoint accurate when it is much smaller than one float ulp at 1.
+        with localcontext(Context(prec=400)):
+            root = (alpha.ln() / n).exp()
+            result = float(1 - root if reflected else root)
+        if not in_tail(result):
+            result = math.nextafter(result, outward)
+        if in_tail(result):
+            return result
+
+    # Work in the returned coordinate even for the upper bound to avoid
+    # cancellation when mapping a small upper probability back from 1 - p.
+    inside, outside = outward, 1.0 - outward
+    for _ in range(1076):
+        mid = (inside + outside) / 2
+        if mid == inside or mid == outside:
+            return inside
+        if in_tail(mid):
+            inside = mid
+        else:
+            outside = mid
+    raise MonteCarloError('clopper_pearson_bound: binomial inversion did not converge')
+
+
+def _joint_check_counts(rows, check_keys):
+    """Count simultaneous passes and observed trials in detached check rows."""
+    columns = tuple(f'check.{key}' for key in check_keys)
+    seen = set()
+    successes = trials = 0
+    missing = []
+    for row in rows:
+        key = row['run.key']
+        if key in seen:
+            continue
+        seen.add(key)
+        status = row['run.status']
+        if status == 'UNAVAILABLE':
+            missing.append(key)
+            continue
+        trials += 1
+        if status == 'PASS' and all(row.get(column) == 'PASS' for column in columns):
+            successes += 1
+    return {'successes': successes, 'trials': trials, 'missing': missing}
 
 
 class SampleFailure(NamedTuple):
@@ -1008,7 +1149,7 @@ def draw_devices(elem_dict, statistical: StatisticalModels,
             skipped.add(str(kind))
             continue
         name = f'{dpath}.{leaf}' if dpath else leaf
-        internal = _device_op_internal_name(device)
+        internal = _device_op_internal_name(device, 'ngspice')
         if not internal:
             raise MonteCarloError(
                 f"record_draws: device {name!r} ({kind}) has no "

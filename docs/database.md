@@ -4,6 +4,11 @@
 operating currents used by layout estimation. Pass `db_path=` to a `Module`
 to enable it. It is off by default.
 
+The Optimizer stores per-run measurements in a separate SQLite file created
+through `Optimizer(db_path=...)`. Give it a different path from the design
+database configured through `Module(db_path=...)`. See
+[Store run measurements](optimizer.md#store-run-measurements).
+
 The SQLite file is the canonical persistent tracking record. Python remains
 authoritative for constructing the circuit, declaring specs, defining tests
 and extractors, and configuring behavioral models. The database verifies and
@@ -942,6 +947,13 @@ addresses retain their original IDs and SQL JSON when loaded and re-stored.
 In v3, those facts contribute to the provenance content address, which is
 distinct from the normalized deck digest itself.
 
+New `silk.provenance/v4` records add the producing run's applied-parasitics
+evidence and include it in the provenance content address. The existing
+`run_provenance` table stores the full record JSON under its scheme and
+digest, so this record-format change needs no SQL migration. v1–v3 records
+keep their original wire data and content addresses. See the
+[provenance field contract](reports.md#provenance).
+
 ## Migrating a schema-v4 database
 
 All copy migrations open the source read-only and leave it byte-identical.
@@ -1373,14 +1385,14 @@ MPLBACKEND=Agg .venv/bin/python -m silk.examples.circuit_tracking_example
 
 # Two profile-scoped characterizations (metrics + spec measurements +
 # currents) at one corner, close/reopen provenance query, current-set
-# supersession, EM sizing from restored evidence, a loud mismatch failure,
-# and the unscoped path unchanged:
+# supersession, restored currents alongside minimum-width routing estimates,
+# a loud mismatch failure, and the unscoped storage path:
 MPLBACKEND=Agg .venv/bin/python -m silk.examples.net_current_persistence_example
 
 # The flagship design loop: two characterization contexts stored (metrics +
 # spec measurements + currents), a bare-Database provenance query, a fresh
 # rebuild restoring one exact context with profile/current-set/origin IDs,
-# restored currents driving EM sizing and parasitic feedback, and typed
+# PDK minimum-width routing and capacitive feedback, and typed
 # EvidenceMismatchError on an edited or post-layout structure:
 MPLBACKEND=Agg .venv/bin/python -m silk.examples.design_loop_walkthrough
 ```

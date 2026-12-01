@@ -872,3 +872,85 @@ def test_passive_factory_warns_nothing():
     with warnings.catch_warnings():
         warnings.simplefilter('error')
         cls('r1', p='vout', n='gnd', value=1e3)
+
+
+@pytest.mark.parametrize('api', ['factory', 'legacy'])
+@pytest.mark.parametrize('units, legal, midpoint', [
+    ('u', .024, .022), ('si', 24e-9, 22e-9), ('pdk', 24e-9, 22e-9),
+])
+def test_allowed_parameter_emission(tmp_path, api, units, legal, midpoint):
+    from decimal import Decimal
+
+    import numpy as np
+    from silk.circuit.modules import Module
+    from silk.circuit.variable import Variable
+    from silk.exceptions import CircuitError, DeckTextError
+    from tests.test_load_pdk import private_allowed_pdk
+    from tests.test_sky130_fingers import deck
+
+    pdk = private_allowed_pdk(tmp_path, units=units)
+
+    def build(**params):
+        mod = Module('allowed', str(tmp_path), 'allowed', pdk)
+        nets = dict(p='a', n='0')
+        if api == 'factory':
+            mod.add(pdk.private_step('step', **nets, **params))
+        else:
+            with pytest.warns(DeprecationWarning):
+                mod.add_element(pdk.private_step, 'step', nets=nets, parameters=params)
+        return mod
+
+    def line(mod):
+        return next(line for line in deck(mod).splitlines() if line.startswith('XMstep '))
+
+    def emit(**params):
+        return line(build(**params))
+
+    assert emit().endswith('l=20n fins=1 other=1')
+    assert emit(l='24n', optional=2).endswith('l=24n fins=1 optional=2 other=1')
+    assert 'l=24n' in emit(l=Decimal(str(legal)))
+    if units == 'u':
+        for dtype in (np.float16, np.float32):
+            assert 'l=24n' in emit(l=dtype(legal))
+    live = Variable('length', np.float32(legal))
+    mod = build(l=live)
+    assert 'l=24n' in line(mod)
+    live.value = legal * (1 + 5e-10)
+    assert 'l=24.000000012n' in line(mod)
+    live.value = midpoint
+    with pytest.raises(CircuitError, match='step.*l.*allowed'):
+        line(mod)
+    for invalid in (midpoint, '22n', 'symbol', -1, float('nan'), float('inf'),
+                    Decimal('NaN'), Decimal('sNaN'), Decimal('Infinity')):
+        with pytest.raises(CircuitError, match='step.*l.*allowed'):
+            emit(l=invalid)
+    with pytest.raises(ValueError, match='no value assigned'):
+        emit(l=Variable('unset'))
+    for invalid in (True, np.bool_(True), 2, 4, np.inf):
+        with pytest.raises(CircuitError, match='step.*fins.*allowed'):
+            emit(fins=invalid)
+    assert 'fins=3' in emit(fins=np.int64(3))
+    with pytest.raises(CircuitError, match='step.*optional.*allowed'):
+        emit(optional=3)
+    with pytest.raises(DeckTextError):
+        emit(l='24n\n.invalid')
+
+
+def test_allowed_domain_survives_same_name_catalog_round_trips(tmp_path):
+    import copy
+    import pickle
+    from silk.exceptions import CircuitError
+    from tests.test_load_pdk import private_allowed_pdk
+
+    first = private_allowed_pdk(tmp_path, lengths=(20e-9, 24e-9))
+    one = first.private_step('one', p='a', n='0', l=.024)
+    second = private_allowed_pdk(tmp_path, lengths=(20e-9, 36e-9), filename='second.yaml')
+    two = second.private_step('two', p='a', n='0', l=.036)
+
+    for original, valid, invalid in ((one, 24, .036), (two, 36, .024)):
+        for restored in (copy.copy(original), copy.deepcopy(original),
+                         pickle.loads(pickle.dumps(original))):
+            assert f'l={valid}n' in restored.to_spice()
+            restored.l = invalid
+            with pytest.raises(CircuitError, match='l.*allowed'):
+                restored.to_spice()

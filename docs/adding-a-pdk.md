@@ -32,8 +32,8 @@ designer policy, separate from device model parameters. See
 for the schema and customer overrides.
 
 Registration is catalog availability, not a release support tier:
-sky130 is the only release-validated simulation PDK; the registered GF180MCU
-and SG13G2 catalogs are preview integrations. Promoting a PDK requires a gated
+sky130 is the only release-validated simulation PDK; the registered GF180MCU,
+SG13G2 and ASAP7 catalogs are preview integrations. Promoting a PDK requires a gated
 real-model profile covering its major families, result readback, and a
 non-default corner in addition to the authoring checks below.
 
@@ -115,6 +115,138 @@ its model lives in a cell file the `tt` corner's own `.include` chain never
 pulls in, so it's listed here and `.include`d unconditionally alongside the
 corner `.lib` line (`PySpiceNetlister.generate_pdk_include` in `silk/circuit/spice_netlister.py`).
 
+### Optional routing data
+
+Set `routing_details: my_pdk_routing.yaml` in the manifest to load routing
+data relative to the manifest's directory. A private catalog can pass a path
+through the keyword-only `BasePDK(..., routing_details=path)` argument. Silk
+validates and captures the contents at load time. A PDK can omit this field
+and still load its device catalog.
+
+Save the complete example below as `routing.yaml`. All numbers and sources
+in this example are fictitious and have no process qualification.
+
+```yaml
+version: 1
+stack: fictitious_stack
+units: {length: um, capacitance: fF, resistance: ohm, current: A}
+sources:
+  fictitious:
+    reference: Fictitious routing example
+    revision: Example revision
+order: [M1]
+default_layer: M1
+layers:
+  M1:
+    min_width: 0.2
+    sheet_resistance: {value: 0.1, source: fictitious}
+    substrate: {area: 0.025, fringe: 0.04, source: fictitious}
+    current_limits:
+      - statistic: average
+        measure: annotated
+        value: 0.002
+        unit: A/um
+        temperature: {relation: exact, celsius: 90}
+        direction: unidirectional
+        width: {min: 0.2, max: null}
+        source: fictitious
+```
+
+Validate the file with the routing validator.
+
+```bash
+python -m silk.pdk.validate --routing-details routing.yaml
+```
+
+From the directory containing `routing.yaml`, load the file with an empty
+device catalog and a library placeholder to try the routing API with a standalone routing file
+without a simulator or a registered PDK.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from silk import Module, RoutingModel, estimate_layout
+from silk.elements import elements
+from silk.pdk import BasePDK
+
+with TemporaryDirectory() as directory:
+    catalog = Path(directory) / "devices.yaml"
+    catalog.write_text("{}", encoding="utf-8")
+    library = Path(directory) / "models.spice"
+    library.touch()
+    pdk = BasePDK(catalog, library, pdk_name="fictitious",
+                  routing_details=Path("routing.yaml"))
+    print(list(RoutingModel.stack_from_pdk(pdk)))  # ['M1']
+    metal = RoutingModel.from_pdk(pdk, "M1")
+    dut = Module("fictitious", directory, "demo.cir", pdk_details=pdk)
+    dut.add(elements.resistor("r", p="out", n="vss", value=1000))
+    dut.net_dict["out"].avg_current = 0.001
+    estimate = estimate_layout(dut, metal, return_net="vss",
+                               current_statistic="average", current_temperature=90,
+                               current_direction="unidirectional")
+    print(estimate.nets["out"].width)  # 0.5 µm
+```
+
+The required top-level keys are `version: 1`, a nonempty `stack` name, the
+exact `units` mapping shown above, `sources`, `order`, `default_layer`,
+and `layers`. The `sources` map must be nonempty, each entry needs nonempty
+string `reference` and `revision` values, and every `source` must resolve to
+an entry. List every layer exactly once in `order` and pick a member as
+`default_layer`.
+
+Each layer requires a positive `min_width`, a `sheet_resistance` mapping
+with a positive `value` in Ω/square and a `source`, and a `substrate`
+mapping with nonnegative `area` (fF/µm²), nonnegative `fringe` (fF/µm of
+plan-view perimeter), and a `source`. Widths, lengths, and thicknesses are in µm.
+Optional `max_width`, `thickness`, and `j_max` must be positive when
+present. Omit unavailable fields because null is invalid for these keys.
+`max_width` must be at least
+`min_width`. The `j_max` rule uses peak current and a linear density in
+A/µm in the default sizing path. It provides a peak sizing heuristic.
+Qualified sizing uses `current_limits`
+when the caller opts in with `current_statistic`.
+
+Each optional `current_limits` row has the keys shown above. The
+`annotated` measure supports `average`, `rms`, and `peak`, with direction
+`unidirectional`, `bidirectional`, or null for a direction-independent rule.
+The `directional_average` measure requires `average` and `bidirectional`.
+Silk records that measure as unavailable with ordinary net current annotations,
+which cannot supply an average over one direction. The positive limit value
+uses `A` for absolute current or `A/um` for linear density. The temperature
+relation must be `exact` with finite Celsius degrees. Each row applies only
+at that temperature. A nonmatching rule supplies no check. If no qualified
+current-sizing check can be performed, `estimate_layout` raises `ValueError`.
+The width domain in µm
+is inclusive, with a positive `min` and a `max` at least as large as `min`
+or null for an unbounded maximum. In the example, 1 mA at 0.002 A/µm
+requires 0.5 µm.
+
+The shipped sky130A file covers `met1`–`met5` at 90 °C with average and RMS
+limits. The gf180mcuD file covers Metal1–Metal5 at 85, 110 and 125 °C with
+unidirectional average limits.
+
+Optional `interlayer` rows require distinct known layers `lower` and
+`upper` in stack order, a `source`, and
+`geometry: narrow_wire_facing_broad_conductor`. Each pair appears at most
+once. The coefficients `area`, `fringe_lower_wire`, and
+`fringe_upper_wire` are nonnegative and use the same area and perimeter
+units as `substrate`.
+
+When loading the PDK, silk validates the routing file and
+records a SHA-256 digest of the exact bytes it parsed, including comments
+and source citations. The digest covers that single file and records its
+revision. Routing models built from the loaded PDK keep the digest if the
+file is later edited or removed. Reload the PDK to capture an updated file.
+Layout report and injection provenance records expose the digest and layer
+selectors. File paths, coefficients, source strings and YAML contents stay
+private. Schema export metadata shows whether routing data was captured and
+its model kind.
+
+Routing factories require captured data. Move obsolete inline
+routing declarations to a separate sourced file referenced by
+`routing_details`. See the [routing validator](pdk-validation.md#validate-a-routing-file).
+
 ### Optional `library.statistical:` block (Monte Carlo)
 
 A PDK that supports SPICE Monte Carlo declares which library sections and switches
@@ -191,6 +323,31 @@ a `pinList` (in the subckt's real positional terminal order), and a
 validation workflow, and
 `silk/pdk/data/skywater_130_device_details.yaml` for a complete real example.
 Use those entries as a starting point and validate your catalog (§6).
+
+For schematic metadata, place optional top-level `symbol` and `category` fields
+immediately after `PDKDevice`, following the same convention as
+`silk/elements/analog_devices.yaml`. For example, a resistor can use
+`symbol: Resistor` and `category: passive`. The exported device schema uses
+the catalog category when provided. Use `pinList` for the complete terminal list.
+
+Each PDK symbol has a fixed terminal count. A suffix such as `5T` identifies
+a variant with a different count.
+
+| Symbol | Terminals |
+| --- | ---: |
+| `NFet`, `PFet` | 4 |
+| `NFet5T`, `PFet5T` | 5 |
+| `Resistor` | 2 |
+| `Resistor3T` | 3 |
+| `Capacitor` | 2 |
+| `Capacitor3T` | 3 |
+| `Diode` | 2 |
+| `BJT_NPN`, `BJT_PNP` | 3 |
+| `BJT_NPN4T`, `BJT_PNP4T` | 4 |
+
+When a PDK device declares a symbol, the loader requires a name from this
+table and checks that its terminal count matches the number of pins in
+`pinList`. Custom PDK devices may omit the symbol.
 
 **Catalog naming rule:** device keys,
 `pinList` / `pinAliases` keys and `paramList` / `paramAliases` keys must be
@@ -332,7 +489,19 @@ save vector can prevent a simulator from producing results.
 `nfet_01v8` uses `msky130_fd_pr__nfet_01v8`; GF180MCU's `nfet_03v3` uses
 `m0`. Inspect the model and verify a one-parameter probe before declaring the
 full list. The decks and logs in `tests/fixtures/op_point/gf180mcu/` show
-such checks.
+such checks. A string applies to all backends. When wrappers differ, use
+`op_internal_name: {ngspice: n1, xyce: m1}`. Include an instance path for
+every backend in `op_backends`. Each backend uses its own entry.
+
+Use `op_aliases: {id: ids, vdsat: vdssat}` when the simulator model spells
+an operating-point parameter differently. Continue to use the canonical Silk
+names in probes, `op_params` and reports. Alias keys and targets are matched
+case-insensitively. Targets must be single identifiers, and declared
+parameters must resolve to distinct target names. Alias chains are invalid.
+An alias for an undeclared parameter still requires the normal ngspice
+probe preflight. For probe-only aliases, provide the internal name and backends. Bulk capture
+also requires `op_params`. On Xyce,
+the canonical `id` parameter always uses the terminal current `ID(...)`.
 
 Test each backend separately before listing it in `op_backends`. Xyce uses
 `N(<path>:PARAM)` and `ID(<path>)` on a single-point DC solve; see
@@ -354,6 +523,19 @@ integer validation at emission (including assigned Variables); booleans,
 nonfinite values and out-of-range numbers raise `CircuitError`. SPICE strings
 remain literal expressions whose numeric validity is checked by the simulator.
 These flags leave other catalog parameters' validation unchanged.
+
+A parameter with discrete legal values can declare `allowed`, an ascending
+list of finite numbers in its `pdk_unit`. For example, a length in metres can
+declare `allowed: [2.0e-8, 2.4e-8, 3.6e-8]`. The values must be distinct,
+within the catalog bounds, and include the effective default. A bound of
+`-1` means unbounded. `allowed` cannot coexist with `resolution`, and
+`strict: true` requires every member to be an integer.
+
+At netlist time, Silk checks the emitted value, including a numeric SPICE
+literal, against the list with relative tolerance `1e-9`. A value outside
+the list raises `CircuitError`. Device schema exports include `allowed`
+in the same native unit. The separate `fault_params` field controls how
+fault perturbations are projected.
 
 A separate device-level mapping derives read-only emitted parameters:
 
@@ -394,14 +576,149 @@ from 1, and is never caller-settable. This is a compatibility change for old
 `m>1` decks: mismatch-enabled model perturbations scale with
 `1/sqrt(l*w*mult)`, so their spread decreases. It approximates the aggregation
 of independent devices; it does not produce independent per-device draws.
-Mismatch-off results are unchanged. Omitted `nf` with `m=1` preserves deck
-bytes and seeded mismatch behavior. The ESD and 20 V families retain their
-previous parameter interfaces.
+The ESD and 20 V families retain their parameter interfaces.
 
-The layout estimate and placement remain unchanged: channel area uses W·L·m,
-without another factor of `nf`. Finger-dependent diffusion, contacts and stress
-are not estimated; `ad/as/pd/ps/nrd/nrs/sa/sb/sd` remain unsupported. The model's
-zero junction defaults are retained. GF180MCU/SG13G2 catalogs are unchanged.
+### Junction geometry (`junctionGeometry`)
+
+Use `mode: model` with a `source` reference when the model supplies its own
+junction geometry. Omit the block for families that do not declare junction
+geometry. For a family whose PDK netlister calculates geometry, use
+`mode: expressions` and specify these fields.
+
+| Field | Contents |
+| --- | --- |
+| `source` | Reference to the symbol or netlister that defines the equations. |
+| `length_unit` | The PDK's native length tag, such as `u` for micrometres or `base` for metres. |
+| `inputs` | Canonical `paramList` names mapped to `positive_length` or `positive_integer`. Lengths use the native unit. Integers are dimensionless and require positive integral defaults. Omitted optional lengths also need a positive numeric default. |
+| `constants` | Named mappings with a positive finite `value`, `quantity: length`, and `pdk_unit` matching `length_unit`. Values are already in PDK units. |
+| `expressions` | A single-line expression for each of `ad`, `as`, `pd` and `ps`. |
+
+Expressions accept finite numeric literals, declared names, parentheses,
+unary signs, `+`, `-`, `*`, `/`, and `floor(x)` with one dimensionless
+argument. Attribute access, indexing, other calls, comparisons, conditional
+expressions and modulo are outside the grammar. Use distinct non-keyword
+identifiers for inputs and constants.
+Every declared symbol must be used. The loader checks dimensions, including
+equal dimensions for addition and subtraction and the required area or
+length of each output. It also limits each expression to 1,024 characters,
+256 syntax nodes, and nesting depth 32.
+
+Declare all four outputs in `paramList` with null defaults, a lower
+bound of zero, an unbounded maximum (`maxval: -1`) and
+`emit_if_supplied: true`. Areas use `quantity: area` and the square of the native length unit (`p` for µm²). Perimeters use
+`quantity: length` and the native length unit (`u` for µm).
+
+Identical families can alias a complete rule and share output metadata
+through separate area and perimeter anchors. Include a source citation for
+each family using a shared rule. A family with a different constant declares
+its own block and can alias just the formulas. This worked sky130 excerpt
+shows two ordinary families sharing an entire rule. A third, illustrative
+family shows how to share only the equations.
+
+```yaml
+nmos1p8:
+  PDKDevice: sky130_fd_pr__nfet_01v8
+  pinList: {d: drain, g: gate, s: source, b: bulk}
+  junctionGeometry: &junctions
+    mode: expressions
+    source: >-
+      libs.tech/xschem/sky130_fd_pr/nfet_01v8.sym:29-32
+      libs.tech/xschem/sky130_fd_pr/nfet_01v8_lvt.sym:29-32
+    length_unit: u
+    inputs: {w: positive_length, nf: positive_integer}
+    constants: {ld: {value: 0.29, quantity: length, pdk_unit: u}}
+    expressions: &junction_formulas
+      ad: 'floor((nf+1)/2)*(w/nf)*ld'
+      as: 'floor((nf+2)/2)*(w/nf)*ld'
+      pd: '2*floor((nf+1)/2)*((w/nf)+ld)'
+      ps: '2*floor((nf+2)/2)*((w/nf)+ld)'
+  paramList:
+    m: {minval: 1, maxval: -1}
+    w: {minval: 0.42, maxval: -1, default: 1.0, pdk_unit: u}
+    l: {minval: 0.15, maxval: -1, default: 0.15, pdk_unit: u}
+    nf: {minval: 1, maxval: -1, default: 1, emit_if_supplied: true, strict: true}
+    ad: &junction_area {minval: 0, maxval: -1, default: null, pdk_unit: p, quantity: area, emit_if_supplied: true}
+    as: *junction_area
+    pd: &junction_perimeter {minval: 0, maxval: -1, default: null, pdk_unit: u, quantity: length, emit_if_supplied: true}
+    ps: *junction_perimeter
+nmos1p8_lvt:
+  PDKDevice: sky130_fd_pr__nfet_01v8_lvt
+  pinList: {d: drain, g: gate, s: source, b: bulk}
+  junctionGeometry: *junctions
+  paramList:
+    m: {minval: 1, maxval: -1}
+    w: {minval: 0.42, maxval: -1, default: 1.0, pdk_unit: u}
+    l: {minval: 0.15, maxval: -1, default: 0.15, pdk_unit: u}
+    nf: {minval: 1, maxval: -1, default: 1, emit_if_supplied: true, strict: true}
+    ad: *junction_area
+    as: *junction_area
+    pd: *junction_perimeter
+    ps: *junction_perimeter
+nmos_example:
+  PDKDevice: example_fet
+  pinList: {d: drain, g: gate, s: source, b: bulk}
+  junctionGeometry:
+    mode: expressions
+    source: symbols/example_fet.sym:29-32
+    length_unit: u
+    inputs: {w: positive_length, nf: positive_integer}
+    constants: {ld: {value: 0.35, quantity: length, pdk_unit: u}}
+    expressions: *junction_formulas
+  paramList:
+    m: {minval: 1, maxval: -1}
+    w: {minval: 0.42, maxval: -1, default: 1.0, pdk_unit: u}
+    l: {minval: 0.15, maxval: -1, default: 0.15, pdk_unit: u}
+    nf: {minval: 1, maxval: -1, default: 1, emit_if_supplied: true, strict: true}
+    ad: *junction_area
+    as: *junction_area
+    pd: *junction_perimeter
+    ps: *junction_perimeter
+```
+
+The loader validates each family independently, including families that
+reference an anchor. With `w=4` and `nf=4`, the two sky130 entries emit
+`ad=0.58 as=0.87 pd=5.16 ps=7.74`. Declare any differing metadata
+directly. YAML merge
+keys and file-level rule registries are unsupported.
+
+The `estimate` policy calculates omitted outputs from the device parameters
+as emitted in PDK units. Each explicit output, including zero, overrides
+only its own estimate. In Python, pass `as` as `**{'as': value}`.
+Load with `junction_geometry='pdk_default'` to use the model's defaults
+for omitted outputs. Symbolic input expressions are evaluated by the
+simulator, so their domains cannot be checked in silk.
+
+Run the static validator, then compare emitted values with the PDK's own
+netlister over representative widths and finger counts. Include explicit
+overrides, the model-default policy, and symbolic inputs where supported.
+The static pass checks the rule's syntax, references, and dimensions.
+The comparison checks that the resulting geometry matches the PDK.
+
+Keep a private device-details YAML outside the silk source and package, and
+load it with `BasePDK(model_list=..., library_location=...)`. Exported
+device schemas include the geometry mode and public parameter interface.
+Keep symbolic simulation decks and associated simulator logs or reports
+private because they may contain instantiated equations. Numeric decks
+contain the realized values. Keep internal pickles and worker payloads
+private as well.
+
+### Layout footprints (`layoutGeometry`)
+
+An optional device-level rule estimates one unfolded MOS core. Use
+`mode: expressions`, a `source` citation to applicable rules,
+`length_unit`, and `inputs: {w: positive_length, l: positive_length}`.
+Declare typed length `constants` with `value`, `quantity: length` and
+`pdk_unit` in the rule's length unit. Supply a single `expressions.area`
+expression giving a positive area in that unit squared. The same bounded
+expression grammar used by junction geometry applies here. BasePDK converts
+W and L to the rule's units and multiplies the result by instance m.
+
+Give each supported device an explicit rule key. A YAML anchor can
+share a block when the same values and cited rules apply. Mark MOS-derived
+capacitors and varactors with `mosDerived: true` so a missing rule refuses
+automatic sizing. Catalog loading and the validation CLI check these rules.
+Exported schemas expose only the mode.
+
 
 ## 4. When you need a `BasePDK` subclass
 
@@ -487,16 +804,23 @@ category as installing ngspice. What the declaration buys:
 * ngspice decks that need PDK models load the plugins with `pre_osdi <path>` lines at the top
   of their `.control` blocks — ngspice executes these **before parsing the
   circuit**, so no `.spiceinit` or global state is involved;
-* missing compiled plugins raise `SimulationError` when simulation starts,
-  with installation instructions; netlist generation does not require them;
+* On ngspice, missing compiled plugins raise `SimulationError` with
+  installation instructions when simulation starts. Netlist generation can
+  proceed without the compiled plugins.
 * `python -m silk.doctor` warns when declared OSDI plugins are missing;
-* Xyce (which has no OSDI loader) and batch-write mode
-  (`save_device_currents`, which emits no `.control` block) refuse with the
-  reason.
+* Xyce can use a PDK that declares OSDI plugins when the selected corner
+  supplies `xyce_includes`, or when it uses the global `xyce_lib_path`.
+  Generic corner `includes` take precedence over the global path.
+  For a Monte Carlo sample, the selected primary library must be the
+  declared Xyce library. If the sample uses a wrapper, its process includes
+  must contain that library. Silk checks the selected model files before
+  launching Xyce.
+* Ngspice batch-write mode (`save_device_currents`) refuses OSDI models because it
+  emits no `.control` block.
 * a compiled plugin must also be loadable by the selected ngspice binary.
   `silk.doctor` tests this with a circuit-free `pre_osdi` deck and reports
-  loading errors with a `SILK_NGSPICE_BIN` hint. A simulation that encounters
-  an incompatible plugin raises `SimulationError`. See
+  loading errors with a `SILK_NGSPICE_BIN` hint. An ngspice simulation that
+  encounters an incompatible plugin raises `SimulationError`. See
   [installing-the-pdk.md](installing-the-pdk.md) for setup.
 
 **Cross-family corner pairing is yours to decide.** The PDK does not state
@@ -516,8 +840,8 @@ sheet R/C, and says so in a comment. Check it against your signoff.
 | **values** | `base` `u` `n` `p` `m`, or absent | `pdk`, `si`, or any of those prefixes |
 
 `pdk_unit:` is a **fact about the foundry models** — read it off the `.subckt`
-lines, it never changes. sky130's take µm (`pdk_unit: u`); GF180MCU's and
-SG13G2's take metres (`pdk_unit: base`). Declare `pdk_unit` explicitly for
+lines, it never changes. sky130's take µm (`pdk_unit: u`); GF180MCU,
+SG13G2 and ASAP7 take metres (`pdk_unit: base`). Declare `pdk_unit` explicitly for
 dimensional factory parameters; the legacy constraint path can infer it
 from a suffixed minimum.
 
@@ -690,7 +1014,14 @@ this guide only covers wrapping it in a manifest.
    Python if discovery was already cached before you added the manifest.
 6. Add the region-policy entry described in §1 and ensure the YAML files
    are covered by `[tool.setuptools.package-data]` in `pyproject.toml`.
-7. Run `python -m silk.pdk.validate --pdk <name>` (static, then add
+7. Declare junction-geometry ownership for the families that need it.
+   Choose a mode and cite its source. Validate expression rules, units and
+   references, then compare emitted
+   geometry against the PDK netlister across representative inputs and overrides.
+   See [Junction geometry](#junction-geometry-junctiongeometry). For devices
+   that support automatic footprint estimates, cite and validate each
+   [layout rule](#layout-footprints-layoutgeometry).
+8. Run `python -m silk.pdk.validate --pdk <name>` (static, then add
    `--simulate`) and fix everything it reports before shipping. Don't drop
    the `--pdk` flag — the bare command defaults to validating **sky130**,
    not your new PDK.

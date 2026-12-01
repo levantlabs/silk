@@ -1,6 +1,6 @@
 """TASK-364: crossing and crossings share one core.
 
-Owner rulings 2026-10-01: the return type never depends on an argument.
+The return type never depends on an argument.
 ``crossing`` returns ONE float (n=k the k-th, n=-k the k-th from the end;
 n=0/None raise), works on any 1-D Signal and is a registered metric.
 ``crossings`` ALWAYS returns an array and has no ``n``. Both take

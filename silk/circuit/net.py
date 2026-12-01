@@ -116,7 +116,7 @@ class Net:
     estimated_width : float, optional
         Widest wire required on the net, in um, set by ``estimate_layout()``.
     estimated_r : float, optional
-        Largest pin-to-pin resistance in ohms (directionless), set by
+        Estimated strip resistance in ohms, set by
         ``estimate_layout()``.
     estimated_c : float, optional
         Total capacitance in fF, set by ``estimate_layout()``.

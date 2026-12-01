@@ -1,0 +1,143 @@
+# Eight core FinFET wrappers from the IIC-OSIC-TOOLS ASAP7 libraries.
+# The catalog accepts the upstream core gate length of 20 nm [2e-8].
+# The additional lengths in the installation are extrapolations.
+# - Require integer nfin and m and omit w: fin count sets width and the wrapper ignores w. Revisit for wrapper support of another sizing parameter.
+# - Limit Xyce to m=1: its wrapper silently drops m. Lift when IIC fixes the wrapper and multiplicity is verified.
+# - Limit ngspice to m=1: at m=2 terminal current doubles but OSDI id/gm/gds stay per-copy (1x), while sky130 reports totals (2x). Total operating-point results for multiple copies would require scaling those per-copy values.
+# - Use junctionGeometry model mode: the cards define no junction capacitance. Revisit when the models and wrappers support junction geometry.
+# - Omit layout geometry: upstream footprint rules are unavailable in the catalog. Enable area estimates when verified footprint rules are available.
+# - Omit mismatch and additional wrappers whose assumptions lack upstream validation.
+nmos_rvt:
+  PDKDevice: nmos_rvt
+  symbol: NFet
+  category: transistor
+  spice_prefix: X
+  polarity: n
+  pinList: &pinList {d: drain, g: gate, s: source, b: bulk}
+  paramList: &paramList
+    # ASAP7 assumes one drawn gate length. IIC's other lengths are assumed
+    # additions. The model takes metres; authors write l=0.02 in microns.
+    l:
+      pdk_unit: base
+      minval: -1
+      maxval: -1
+      default: 2.0e-8
+      allowed: [2.0e-8]
+    nfin:
+      minval: 1
+      maxval: -1
+      resolution: 1
+      default: 1
+      strict: true
+    m:
+      minval: 1
+      maxval: -1
+      resolution: 1
+      default: 1
+      strict: true
+      backend_max: {ngspice: 1, xyce: 1}
+  # The model cards define no junction capacitance; wrappers take no ad/as/pd/ps.
+  junctionGeometry: &junctionGeometry {mode: model, source: asap7/libs.tech/ngspice/models/asap7.lib}
+  # Layout area is unmodeled, so automatic area estimation refuses.
+  op_params: &op_params [id, vth, vdsat, gm, gds, gmbs, cgg, cgs, cgd]
+  op_aliases: &op_aliases {id: ids, vdsat: vdssat}
+  op_internal_name: &op_internal_name {ngspice: n1, xyce: m1}
+  op_backends: &op_backends [ngspice, xyce]
+
+nmos_lvt:
+  PDKDevice: nmos_lvt
+  symbol: NFet
+  category: transistor
+  spice_prefix: X
+  polarity: n
+  pinList: *pinList
+  paramList: *paramList
+  junctionGeometry: *junctionGeometry
+  op_params: *op_params
+  op_aliases: *op_aliases
+  op_internal_name: *op_internal_name
+  op_backends: *op_backends
+
+nmos_slvt:
+  PDKDevice: nmos_slvt
+  symbol: NFet
+  category: transistor
+  spice_prefix: X
+  polarity: n
+  pinList: *pinList
+  paramList: *paramList
+  junctionGeometry: *junctionGeometry
+  op_params: *op_params
+  op_aliases: *op_aliases
+  op_internal_name: *op_internal_name
+  op_backends: *op_backends
+
+nmos_sram:
+  PDKDevice: nmos_sram
+  symbol: NFet
+  category: transistor
+  spice_prefix: X
+  polarity: n
+  pinList: *pinList
+  paramList: *paramList
+  junctionGeometry: *junctionGeometry
+  op_params: *op_params
+  op_aliases: *op_aliases
+  op_internal_name: *op_internal_name
+  op_backends: *op_backends
+
+pmos_lvt:
+  PDKDevice: pmos_lvt
+  symbol: PFet
+  category: transistor
+  spice_prefix: X
+  polarity: p
+  pinList: *pinList
+  paramList: *paramList
+  junctionGeometry: *junctionGeometry
+  op_params: *op_params
+  op_aliases: *op_aliases
+  op_internal_name: *op_internal_name
+  op_backends: *op_backends
+
+pmos_rvt:
+  PDKDevice: pmos_rvt
+  symbol: PFet
+  category: transistor
+  spice_prefix: X
+  polarity: p
+  pinList: *pinList
+  paramList: *paramList
+  junctionGeometry: *junctionGeometry
+  op_params: *op_params
+  op_aliases: *op_aliases
+  op_internal_name: *op_internal_name
+  op_backends: *op_backends
+
+pmos_slvt:
+  PDKDevice: pmos_slvt
+  symbol: PFet
+  category: transistor
+  spice_prefix: X
+  polarity: p
+  pinList: *pinList
+  paramList: *paramList
+  junctionGeometry: *junctionGeometry
+  op_params: *op_params
+  op_aliases: *op_aliases
+  op_internal_name: *op_internal_name
+  op_backends: *op_backends
+
+pmos_sram:
+  PDKDevice: pmos_sram
+  symbol: PFet
+  category: transistor
+  spice_prefix: X
+  polarity: p
+  pinList: *pinList
+  paramList: *paramList
+  junctionGeometry: *junctionGeometry
+  op_params: *op_params
+  op_aliases: *op_aliases
+  op_internal_name: *op_internal_name
+  op_backends: *op_backends

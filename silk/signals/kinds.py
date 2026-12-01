@@ -80,8 +80,8 @@ The vocabulary is OPEN. A new kind is three lines and no redesign: write
 its ``_match_*`` predicate, build the :class:`SignalKind`, and add it to
 the :data:`SIGNAL_KINDS` tuple. Nothing branches on how many kinds there
 are, and the tests are driven off the table rather than off a count, so
-the only deliberate edits are the two that pin the table against the
-approved design (``test_the_vocabulary_is_the_design_table`` and
+update the two tests that pin the vocabulary and its producer analyses
+(``test_the_vocabulary_is_the_design_table`` and
 ``test_produced_by_is_the_design_table``) — one line each.
 
 A kind may also be a REFINEMENT of another: nothing here assumes the
@@ -141,7 +141,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Callable, Dict, Tuple
+from typing import Callable, Dict, Literal, Tuple
 
 import numpy as np
 
@@ -232,6 +232,22 @@ def _on_axis(sig, axis: str) -> bool:
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
+class _SamplePredicate:
+    """Combine axis and sample dtype evidence in one kind predicate."""
+
+    match_axis: Callable[[object], KindMatch]
+    dtype: Literal['real', 'complex']
+
+    def __call__(self, sig) -> KindMatch:
+        match = self.match_axis(sig)
+        if match is KindMatch.CONFLICTS:
+            return match
+        if self.dtype == 'real':
+            return KindMatch.CONFLICTS if _is_complex(sig) else match
+        return KindMatch.MATCHES if _is_complex(sig) else KindMatch.UNDECIDABLE
+
+
+@dataclass(frozen=True)
 class SignalKind:
     """One kind of Signal a metric input can require.
 
@@ -281,6 +297,13 @@ class SignalKind:
         """
         return self.predicate(sig)
 
+    @property
+    def sample_dtype(self) -> Literal['any', 'real', 'complex']:
+        """Sample dtype evidence used by the kind's runtime predicate."""
+        if isinstance(self.predicate, _SamplePredicate):
+            return self.predicate.dtype
+        return 'any'
+
     def __str__(self) -> str:
         return self.name
 
@@ -322,7 +345,7 @@ def _match_frequency_response(sig) -> KindMatch:
     """
     if not _on_axis(sig, _FREQ_AXIS):
         return KindMatch.CONFLICTS
-    return KindMatch.MATCHES if _is_complex(sig) else KindMatch.UNDECIDABLE
+    return KindMatch.MATCHES
 
 
 def _match_noise_density(sig) -> KindMatch:
@@ -333,10 +356,10 @@ def _match_noise_density(sig) -> KindMatch:
     a frequency axis are UNDECIDABLE: a real-valued frequency response
     looks identical.
     """
-    if not _on_axis(sig, _FREQ_AXIS) or _is_complex(sig):
+    if not _on_axis(sig, _FREQ_AXIS):
         return KindMatch.CONFLICTS
     # A density is never in dB: a Signal that SAYS it is (silk's own
-    # noise_figure_vs_freq result, type 'noise-figure') is ruled out.
+    # noise_figure_vs_freq result, type 'noise-figure') conflicts.
     if str(getattr(sig, 'ylabel', '')).strip().lower() == 'db' \
             or getattr(sig, 'type', None) == 'noise-figure':
         return KindMatch.CONFLICTS
@@ -386,15 +409,9 @@ def _match_reference_waveform(sig) -> KindMatch:
     axis-agnostic and interpolates ``goal`` onto ``sig.x`` — so no
     observable can establish that a given Signal *is* a goal.
 
-    One observable rules it OUT, and it is read from ``error_norm``'s own
-    body rather than invented here: the metric does ``np.asarray(goal.y,
-    dtype=float)``, and numpy does not raise on that — it DISCARDS the
-    imaginary part (``ComplexWarning``) and returns a confident norm
-    computed from half the data. A complex ``y`` (an ``.ac`` response)
-    therefore CONFLICTS: it is precisely the input that would produce a
-    silently wrong number.
+    The kind's sample dtype requires real reference values.
     """
-    return KindMatch.CONFLICTS if _is_complex(sig) else KindMatch.UNDECIDABLE
+    return KindMatch.UNDECIDABLE
 
 
 ANY = SignalKind(
@@ -403,10 +420,8 @@ ANY = SignalKind(
     # Axis-agnostic vocabulary: each metric defines its sample contract.
     # Most generic scalar statistics require real projections (TASK-490);
     # RMS, complex-preserving transforms and error norms accept complex data.
-    # REVIEWER BINDING (2026-09-27, TASK-330.2, commit 178250ed): 'op' is
-    # deliberately NOT added here even though a single-point Op() signal
-    # is a 1-D Signal like any other. This tuple is a literal design
-    # vocabulary on purpose -- the schema validates a metric's analysis/domain
+    # TASK-330.2: a single-point Op() produces a 1-D Signal. The metric
+    # schema validates a metric's analysis/domain
     # as exactly tran|ac|dc|noise, and widening produced_by would widen
     # the exported metric schema (kinds -> produced_by feeds
     # export_metric_schema()) underneath it. 'op' is selectable
@@ -430,14 +445,14 @@ FREQUENCY_RESPONSE = SignalKind(
     name='frequency_response',
     produced_by=('ac',),
     expectation="xlabel='frequency', complex y",
-    predicate=_match_frequency_response,
+    predicate=_SamplePredicate(_match_frequency_response, 'complex'),
 )
 
 NOISE_DENSITY = SignalKind(
     name='noise_density',
     produced_by=('noise',),
     expectation="xlabel='frequency', real y in V/sqrt(Hz) or A/sqrt(Hz)",
-    predicate=_match_noise_density,
+    predicate=_SamplePredicate(_match_noise_density, 'real'),
 )
 
 CODE_TRANSITIONS = SignalKind(
@@ -459,7 +474,7 @@ REFERENCE_WAVEFORM = SignalKind(
     produced_by=(),
     expectation="a user-authored target waveform on the measurement's own "
                 "axis, with real y; no silk analysis produces one",
-    predicate=_match_reference_waveform,
+    predicate=_SamplePredicate(_match_reference_waveform, 'real'),
 )
 
 

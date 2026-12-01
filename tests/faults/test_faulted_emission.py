@@ -6,7 +6,7 @@ writer. Checked here on emitted netlist text only — no simulator, no model
 library — on every registered PDK:
 
 * an unfaulted parameter in a faulted line is byte-identical to the clean
-  deck, and a changed value is the clean value with the realized change
+  deck unless its geometry depends on faulted width. A changed value is the clean value with the realized change
   applied in the PDK's own unit (GF180MCU / SG13G2 decks are metre-native,
   so a hand-written ``w=4.0`` there meant four metres);
 * in ammeter mode a faulted device keeps its terminal ammeters;
@@ -24,6 +24,7 @@ from silk.faults import (
     FaultSet, l_variation, short_ds, short_gd, short_gs, stuck_open,
     vth_shift, w_variation,
 )
+from silk.utils import parse_spice_value
 from silk.utils._utils import _fmt
 
 #: One NMOS per registered PDK, and its catalog model name.
@@ -36,12 +37,13 @@ _PDKS = sorted(_NMOS)
 
 
 def _deck(pdk_name, tmp_path, fault=None, *, m=2, ammeter=False,
-          user_units=None, tag='deck', api='factory', manifest=None, seed=7):
+          user_units=None, tag='deck', api='factory', manifest=None, seed=7,
+          junction_geometry='estimate'):
     """Build one NMOS on *pdk_name* through *api* — ``'factory'``
     (``pdk.<dev>(...)``) or ``'add_element'`` (the stored-``PDKDevice``
     route, ``add_element(pdk.cls, ...)``) — and return the emitted deck."""
     kwargs = {'user_units': user_units} if user_units else {}
-    pdk = load_pdk(pdk_name, **kwargs)
+    pdk = load_pdk(pdk_name, junction_geometry=junction_geometry, **kwargs)
     mod = Module(pdk_name, str(tmp_path), f'{tag}_{api}.cir', pdk_details=pdk)
     for net in ('d', 'g', 's'):
         mod.add_net(net)
@@ -108,6 +110,15 @@ def _clean(pdk_name, tmp_path, **kw):
     return _deck(pdk_name, tmp_path, tag='clean', **kw)
 
 
+def _assert_junction_estimates(params, junction_length=.29):
+    """Check and remove the one-finger estimates from a device card."""
+    width = parse_spice_value(params['w'])
+    area = _fmt(width * junction_length)
+    perimeter = _fmt(2 * (width + junction_length))
+    assert params.pop('ad') == params.pop('as') == area
+    assert params.pop('pd') == params.pop('ps') == perimeter
+
+
 # --- every fault type, every PDK: unchanged params byte-identical ---------
 
 @pytest.mark.parametrize('pdk_name', _PDKS)
@@ -171,16 +182,20 @@ def test_short_whole_device_keeps_the_clean_line(pdk_name, api, tmp_path):
     assert faulted == clean
 
 
-@pytest.mark.parametrize('pdk_name', _PDKS)
+@pytest.mark.parametrize('pdk_name, mode', [(name, 'estimate') for name in _PDKS]
+                         + [('sky130', 'pdk_default')])
 @pytest.mark.parametrize('which, sugar', [('w', w_variation),
                                           ('l', l_variation)])
 def test_w_l_variation_applies_the_change_in_pdk_units(
-        pdk_name, which, sugar, api, tmp_path):
-    clean = _params(_instance_lines(_clean(pdk_name, tmp_path, api=api))['XMmn'])
+        pdk_name, mode, which, sugar, api, tmp_path):
+    clean_line = _instance_lines(_clean(
+        pdk_name, tmp_path, api=api, junction_geometry=mode))['XMmn']
+    clean = _params(clean_line)
     manifest = []
     text = _deck(pdk_name, tmp_path, sugar('mn', sigma=0.05), api=api,
-                 manifest=manifest, seed=3)
-    got = _params(_instance_lines(text)['XMmn'])
+                 manifest=manifest, seed=3, junction_geometry=mode)
+    faulted_line = _instance_lines(text)['XMmn']
+    got = _params(faulted_line)
     assert len(manifest) == 1
     rp = manifest[0].realized_params
     nominal = 4.0 if which == 'w' else 1.0
@@ -191,6 +206,14 @@ def test_w_l_variation_applies_the_change_in_pdk_units(
     pdk = load_pdk(pdk_name)
     scale = getattr(pdk, _NMOS[pdk_name][0])._param_scales[which]
     assert got[which] == _fmt(rp[f'{which}_new'] * scale)
+    junction_length = {'sky130': .29, 'gf180mcu': 1.8e-7}.get(pdk_name)
+    if junction_length is not None and mode == 'estimate' and which == 'w':
+        _assert_junction_estimates(clean, junction_length)
+        _assert_junction_estimates(got, junction_length)
+    elif mode == 'pdk_default':
+        old_card = 'XMmn d g s s sky130_fd_pr__nfet_01v8 m=2 w=4 l=1 mult=2'
+        assert clean_line == old_card
+        assert faulted_line == old_card.replace(f' {which}={clean[which]}', f' {which}={got[which]}')
     assert {k: v for k, v in got.items() if k != which} == \
         {k: v for k, v in clean.items() if k != which}
 
@@ -351,11 +374,12 @@ def test_shared_faulted_definition_preserves_device_writer_units(
     assert record.netlist_comment in bodies['__silk_fault_shared_786c656674']
 
 
+@pytest.mark.parametrize('mode', ['estimate', 'pdk_default'])
 @pytest.mark.parametrize('defaults', [False, True])
 @pytest.mark.parametrize('which,sugar', [('w', w_variation), ('l', l_variation)])
 def test_si_fault_preparation_preserves_catalog_defaults_and_caller_units(
-        tmp_path, api, defaults, which, sugar):
-    pdk = load_pdk('sky130', user_units='si')
+        tmp_path, api, mode, defaults, which, sugar):
+    pdk = load_pdk('sky130', user_units='si', junction_geometry=mode)
     mod = Module('sky130', str(tmp_path), 'defaults.cir', pdk_details=pdk)
     for n in ('d', 'g', 's'):
         mod.add_net(n)
@@ -369,7 +393,8 @@ def test_si_fault_preparation_preserves_catalog_defaults_and_caller_units(
                             parameters=params)
     clean_path = mod.generate_netlist()
     with open(clean_path) as f:
-        clean = _params(_instance_lines(f.read())['XMmn'])
+        clean_line = _instance_lines(f.read())['XMmn']
+    clean = _params(clean_line)
     manifest = []
     path = mod.generate_netlist(fault_set=FaultSet([sugar('mn', sigma=.01)]),
                                seed=3, manifest=manifest)
@@ -378,8 +403,17 @@ def test_si_fault_preparation_preserves_catalog_defaults_and_caller_units(
     # The clean writer is the unit oracle, including unscaled catalog defaults.
     assert _fmt(rp[which + '_nominal'] * 1e6) == clean[which]
     with open(path) as f:
-        got = _params(_instance_lines(f.read())['XMmn'])
+        faulted_line = _instance_lines(f.read())['XMmn']
+    got = _params(faulted_line)
     assert got[which] == _fmt(rp[which + '_new'] * 1e6)
+    if mode == 'estimate' and which == 'w':
+        _assert_junction_estimates(clean)
+        _assert_junction_estimates(got)
+    elif mode == 'pdk_default':
+        nominal = 'w=1 l=0.15' if defaults else 'w=4 l=1'
+        old_card = f'XMmn d g s s sky130_fd_pr__nfet_01v8 m=1 {nominal}'
+        assert clean_line == old_card
+        assert faulted_line == old_card.replace(f' {which}={clean[which]}', f' {which}={got[which]}')
     assert {k: v for k, v in got.items() if k != which} == {
         k: v for k, v in clean.items() if k != which}
 

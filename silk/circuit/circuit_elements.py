@@ -1025,7 +1025,8 @@ class CircuitGraph:
         entry = self.elem_dict[elemName]
         elemType = entry['type']
         elemDevice = entry['device']
-        derived = getattr(elemDevice, '_emission_spec', {}).get('derivedParams', {})
+        emission = getattr(elemDevice, '_emission_spec', {})
+        derived = emission.get('derivedParams', {})
         readonly = set(params).intersection(derived)
         if readonly:
             raise TypeError(f'{elemName}: derived parameters {sorted(readonly)} are read-only')
@@ -1053,15 +1054,12 @@ class CircuitGraph:
         # Import Variable here to avoid circular import
         from silk.circuit.variable import Variable
 
-        for idx, p in enumerate(params):
-            # Check if value is already a Variable or needs to be wrapped
-            if isinstance(paramValues[idx], (int, float)):
-                modVar = Variable(name=p)
-                modVar.value = paramValues[idx]
-            else:
-                modVar = paramValues[idx]
-
-            tempParams[p].value = modVar
+        rules = emission.get('paramList', {})
+        for p, value in zip(params, paramValues):
+            # Discrete parameters must reach the writer with their type intact.
+            if 'allowed' not in rules.get(p, {}) and isinstance(value, (int, float)):
+                value = Variable(name=p, value=value)
+            tempParams[p].value = value
 
         elemDevice.param_list = tempParams
         self.elem_dict[elemName]['device'] = elemDevice

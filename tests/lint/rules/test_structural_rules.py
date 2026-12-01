@@ -788,3 +788,31 @@ def test_single_connection_exempts_a_lone_power_port_on_node_zero(tmp_path):
     assert [v.message for v in PowerGroundShortRule().check(top)] == [
         "Net '0' is the simulator ground node — supply is grounded: "
         "u1.vdd(power)"]
+
+
+@pytest.mark.parametrize('api', ['factory', 'legacy'])
+def test_missing_param_distinguishes_optional_junction_geometry(tmp_path, api):
+    from silk import load_pdk
+
+    pdk = load_pdk('sky130')
+    module = Module('sky130', str(tmp_path), 'top', pdk)
+    nets = dict(d='d', g='g', s='0', b='0')
+    if api == 'factory':
+        device = pdk.nmos1p8('mn', **nets)
+        module.add(device)
+    else:
+        with pytest.warns(DeprecationWarning):
+            module.add_element(pdk.nmos1p8, 'mn', nets=nets)
+        device = module.elem_dict['mn']['device']
+    rule = MissingParamRule()
+    assert list(rule.check(module)) == []
+    if api == 'factory':
+        for name in ('w', 'l'):
+            device.params.pop(name)
+        device.params['ad'] = None
+    else:
+        for name in ('w', 'l'):
+            device.param_list[name].default = None
+        device.param_list['ad'].emission_set = True
+    assert [v.message.rsplit(' ', 1)[-1] for v in rule.check(module)] == [
+        "'w'", "'l'", "'ad'"]

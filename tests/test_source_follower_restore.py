@@ -110,7 +110,7 @@ def child(tmp_path, code, *, synthetic=False, guard=False, real_dependencies=Fal
                MPLCONFIGDIR=str(tmp_path / 'mpl'), SILK_EXAMPLES_OUT=str(tmp_path / 'out'))
     if not real_dependencies:
         # Isolated child overrides exercise the bare-checkout contract; the
-        # real integration inherits the owner’s configured settings.
+        # real integration inherits the configured Silk settings.
         env['PDK_ROOT'] = str(tmp_path / 'no-installed-pdk')
         env['SILK_NGSPICE_BIN'] = str(tmp_path / 'no-ngspice')
         env['SILK_XYCE_BIN'] = str(tmp_path / 'no-Xyce')

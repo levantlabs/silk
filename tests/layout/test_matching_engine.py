@@ -191,3 +191,11 @@ class TestComputeCanonicalInputs:
         compute_canonical_inputs(nets, mod, warnings)
         assert len(warnings) == len(nets)
         assert all(w.reason == 'no_current_data' for w in warnings)
+
+
+def test_qualified_canonical_currents_are_independent_maxima():
+    a, b = _FakeNet('a', peak_current=5), _FakeNet('b', peak_current=7)
+    a.avg_current, b.avg_current = 3, None
+    a.rms_current, b.rms_current = 4, 6
+    canon = compute_canonical_inputs([a, b], _make_module({}, {}), [])
+    assert (canon.avg_current, canon.rms_current, canon.peak_current) == (3, 6, 7)

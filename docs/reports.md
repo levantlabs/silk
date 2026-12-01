@@ -410,8 +410,19 @@ sources, reconstructs circuits, or writes to the database.
 - **`generate_report(module, layout_estimate=est)`** — pass a
   `LayoutEstimate` (from `silk.layout.estimate_layout()` or
   `capture_layout()`) at call time to attach a Layout Estimate section
-  (bounding box, per-net R/C, per-device area) to the Markdown/HTML/JSON
-  output. See [api-reference.md#silklayout](api-reference.md#silklayout).
+  (bounding box, child footprints, strip resistance, area and fringe
+  capacitance, total capacitance, return net and basis) to Markdown, HTML
+  and JSON. Historical reports mark unavailable evidence explicitly and
+  remain viewable and comparable. Injection uses the total capacitance
+  from a complete estimate with a recorded return net. Strip resistance
+  is report evidence. See the [layout API](api-reference.md#silklayout).
+
+  CircuitReport JSON schema 5 stores three optional layout identity fields
+  beside `routing_model_id`: `structure_scheme`, `structure_hash` and
+  `routing_files`. Each routing record has `routing_model_id`, `file_sha256`,
+  `layer` and `reference_layer`. The records expose digests and selectors
+  only. Older reports load with missing identity fields unknown. A null
+  digest on a known routing record identifies a model with no file origin.
 
 <a id="provenance"></a>
 
@@ -444,7 +455,7 @@ the top-level `provenance` list using the shared codec. Database records,
 fields and behavior.
 Report files written before this key existed load with an empty list.
 
-### Field contract — `silk.provenance/v3`
+### Field contract — `silk.provenance/v4`
 
 `scheme` is the format version. The field names below are a **stable
 contract** for that scheme: a later scheme may add fields, never rename or
@@ -453,7 +464,7 @@ lists and objects of those).
 
 | Field | Meaning |
 |---|---|
-| `scheme` | `'silk.provenance/v3'`; older records preserve their scheme. |
+| `scheme` | `'silk.provenance/v4'` for new records. Older records preserve their original scheme, wire fields and digest. |
 | `run_origin` | `'silk-launch'` when silk launched the simulator for these results; `'external-rawfile'` when the rawfile was handed to silk (`evaluate(rawfile=...)`, `load_file()` + `read_raw_file()`). |
 | `silk_version`, `silk_git` | silk's `__version__`, and `git describe --always --dirty` of the silk source tree when it is a git checkout (2 s limit; `null` when git is missing, fails, or silk is an installed wheel). |
 | `python_version`, `numpy_version` | Interpreter and numpy versions. |
@@ -466,8 +477,32 @@ lists and objects of those).
 | `save_list` | The `set_save_list()` settings (`signals`, `exclude`, `max_depth`), or `null` for `save all`. |
 | `deck_sha256` | sha256 of the deck text silk **prepared** (`generate_netlist()`) for this bench. On a silk launch that is also the deck that ran; on an external rawfile it is the last deck silk prepared for this bench, or `null` when it prepared none. |
 | `normalized_deck_sha256`, `producing_test`, `launch_corner_label` | v3 optional launch facts: versioned normalized deck identity, exact logical `owner_path`/`test_name`, and launch corner label (even when stored corner is none). Missing on v1/v2 or runs without a supported launch identity. Backend is the existing `simulator` field. The record does not store deck-lookup results. See [automatic checks](database.md#automatic-deck-checks-through-a-built-design). |
+| `parasitics` | v4 applied-parasitics evidence. A list of application records sorted by `owner_path`, or `null` when unknown, including external rawfiles. `[]` means the producing launch had no recorded injections. v1–v3 omit the field on the wire. |
 | `seed`, `seedinfo` | Monte Carlo records the sample seed in `seed`, and variation, section and sample index in `seedinfo`; ordinary runs use the `seed` simulator option when set, else `null`, and leave `seedinfo` null. |
 | `timestamp_utc` | When the record was built (ISO 8601, `Z`). Excluded from `digest()` and from every diff. |
+
+Each parasitics record gives the placement's `owner_path` (`$` at the root,
+`$/dut` for a child named `dut`), `estimate_sha256` from
+`LayoutEstimate.digest()`, the composite `routing_model_id`, and the
+`routing_files` origins described above. Old estimates applied with replay
+can have `routing_files: null`. The record also includes `mode` (`'c_only'`),
+`element_counts` (nonnegative integer counts under `C` and `R`), and the
+Boolean `historical_replay`. The current mode adds only capacitors, so `R`
+is zero. Separate placements of the same injected child have separate
+records.
+
+The record describes what was applied at injection time. A placement appears
+only while some injected objects remain owned. Counts describe the original
+application even after later manual edits. The deck
+digest identifies the exact SPICE deck that ran. Behavioral provenance
+describes the input circuit. Consult behavioral ignored-element diagnostics
+to determine which elements the engine used. Reinjecting or preparing
+another run leaves the earlier producing record intact.
+
+The field contributes to v4 provenance content addresses. SpecReport,
+collection results, and CircuitReport JSON carry the record through the
+shared provenance format without changing their enclosing schema versions.
+Use a reader that supports v4 to preserve the new evidence on reload.
 
 **Privacy.** Nothing in the record names a host or a user or holds an
 absolute home path. PDK files are made relative to `$PDK_ROOT`; any other
@@ -512,7 +547,10 @@ The layout diff and spec-transition list are always computed, independent of
 `sections`. `layout_diff` is `None` unless both reports carry a
 `layout_estimate`; that field survives `save_json()` / `load_json()`, so two
 reloaded JSON reports can produce the same layout delta as their in-memory
-sources. Spec transitions include rows present on only one side as additions
+sources. `layout_diff.evidence_changes` exposes changes to the source design
+or routing files when the numerical net estimates are equal.
+`provenance_diff.changed` exposes changes to producing parasitics evidence.
+Spec transitions include rows present on only one side as additions
 or removals, with `before_status` or `after_status` set to `None`, respectively.
 
 Signals are compared by stored min/max/mean statistics, not waveform samples or

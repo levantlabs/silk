@@ -244,7 +244,8 @@ class AnalogElement:
     #: subclass -- see PDKDevice.op_params/op_internal_name for the full
     #: rationale (declared per-model, never guessed).
     _op_params: tuple = None
-    _op_internal_name: str = None
+    _op_internal_name: str | dict = None
+    _op_aliases: dict = None
     #: (op_table): this model's declared channel polarity
     #: ('n'/'p'), same self-describing-PDK pattern as the two above. None
     #: on a bare/undeclared subclass -- see PDKDevice.polarity.
@@ -361,8 +362,11 @@ class AnalogElement:
         pass
 
     @staticmethod
-    def _constraint_bounds(constraint):
+    def _constraint_bounds(constraint, scale=1.0):
         """(lo, hi) bounds derived from a PDK parameter constraint, or None.
+
+        The optional scale is the author-to-PDK factor. Omitting it returns
+        native bounds.
 
         The catalog vocabulary uses ``'-1'`` (and numeric ``-1``) to mean
         *unbounded* on either end — the same convention
@@ -384,7 +388,7 @@ class AnalogElement:
                 f = float(v)
             except (ValueError, TypeError):
                 return None
-            return None if f == -1 else f
+            return None if f == -1 else f / scale
 
         lo = _end(getattr(constraint, 'minval', None))
         hi = _end(getattr(constraint, 'maxval', None))
@@ -415,12 +419,13 @@ class AnalogElement:
     def variable(cls, param, *, name, value=None, **kwargs):
         """Create a Variable pre-populated from PDK constraints for *param*.
 
-        Bounds come from the catalog's ``minval`` and ``maxval`` for the
-        parameter (``-1`` means that end is unbounded; both unbounded gives
-        no bounds), and the resolution from its ``resolution`` entry when the
-        catalog has one. For example the ``w`` of ``sky130``'s ``nmos1p8``
-        gives bounds ``(0.42, None)`` in the PDK's own unit. Ideal elements
-        carry no bounds.
+        Bounds and resolution are converted from the catalog's PDK units to
+        the selected author units. For example, sky130 nmos1p8 w has bounds
+        ``(0.42, None)`` with ``user_units='u'``, or ``(4.2e-7, None)`` with
+        ``user_units='si'``. Ideal elements carry no bounds.
+
+        A catalog bound of ``-1`` means that end is unbounded. If both ends
+        are unbounded, the variable has no bounds.
 
         Parameters
         ----------
@@ -458,16 +463,24 @@ class AnalogElement:
 
         constraint = cls._param_constraints.get(param)
 
+        rule = getattr(cls, '_emission_spec', {}).get('paramList', {}).get(param, {})
+        if 'allowed' in rule:
+            from silk.elements._pdk_emission import allowed_variable
+            scale = cls._param_scales.get(param, 1.0)
+            return allowed_variable(name, value, rule['allowed'], scale,
+                                    cls._constraint_bounds(constraint), **kwargs)
+
+        scale = getattr(cls, '_param_scales', {}).get(param, 1.0)
         # Auto-derive bounds from the PDK constraint ('-1' = unbounded end).
         if 'bounds' not in kwargs:
-            kwargs['bounds'] = cls._constraint_bounds(constraint)
+            kwargs['bounds'] = cls._constraint_bounds(constraint, scale)
 
         # Auto-derive resolution from PDK constraint
         if 'resolution' not in kwargs:
             res = None
             if constraint is not None and constraint.resolution is not None:
                 try:
-                    res = float(constraint.resolution)
+                    res = float(constraint.resolution) / scale
                 except (ValueError, TypeError):
                     pass
             if res is not None:

@@ -12,6 +12,7 @@
 name: gf180mcu
 aliases: [gf180, gf180mcu_d]
 device_details: gf180mcu_device_details.yaml
+routing_details: gf180mcu_routing.yaml
 # The unit circuit authors write in: microns, as in every silk PDK manifest,
 # so w=1 means 1 um on any PDK; silk converts to each PDK's model unit (the
 # catalog's pdk_unit). load_pdk(user_units=...) overrides it for that load.

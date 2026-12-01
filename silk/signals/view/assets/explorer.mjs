@@ -737,22 +737,45 @@ export function createExplorer(root, options = {}) {
       return s;
     }
 
-    function num(v, unit) {
+    function unitLabel(unit) {
+      return unit === '1/s' ? 's⁻¹' : unit;
+    }
+
+    function inverseTime(v) {
+      var exponent = Number(v.toExponential().split('e')[1]);
+      var power = Math.floor(exponent / 3) * 3;
+      // Split very small scales so division never uses a subnormal divisor.
+      var scaled = power < -306 ? (v * 1e300) / Number('1e' + (power + 300)) :
+        v / Number('1e' + power);
+      var mantissa = sig4(scaled);
+      if (Number(mantissa) >= 1000) {
+        mantissa = sig4(1);
+        power += 3;
+      }
+      var superscripts = '⁰¹²³⁴⁵⁶⁷⁸⁹';
+      return mantissa + (power === 0 ? '' : '×10' + String(power).replace(/[-0-9]/g, function (digit) {
+        return digit === '-' ? '⁻' : superscripts[digit];
+      }));
+    }
+
+    function num(v, unit, label) {
       if (v == null) return '—'; // em dash: no data / gap
       if (!isFiniteNum(v)) {
         if (v !== v) return 'NaN';
         return v > 0 ? '+Inf' : '-Inf';
       }
       unit = unit || '';
-      if (v === 0) return '0' + (unit ? ' ' + unit : '');
+      label = label || unitLabel(unit);
+      if (v === 0) return '0' + (label ? ' ' + label : '');
       var neg = v < 0;
       var av = Math.abs(v);
+      if (unit === '1/s') return (neg ? '-' : '') + inverseTime(av) + ' ' + label;
       var pidx = pickPrefix(av);
       var scale = PREFIXES[pidx][0];
       var prefix = PREFIXES[pidx][1];
       var scaled = av / scale;
       var s = sig4(scaled);
-      return (neg ? '-' : '') + s + ' ' + prefix + unit;
+      return (neg ? '-' : '') + s + ' ' + prefix + label;
     }
 
     function plain(v, decimals) {
@@ -797,7 +820,7 @@ export function createExplorer(root, options = {}) {
       return num * SI_SUFFIX[suffix];
     }
 
-    return { num: num, plain: plain, parseSI: parseSI };
+    return { num: num, plain: plain, parseSI: parseSI, unitLabel: unitLabel };
   })();
 
   // ======================================================================
@@ -1298,11 +1321,21 @@ export function createExplorer(root, options = {}) {
     ]);
 
     function named_unit(dimension) {
+      // Dimension alone cannot distinguish Hz from angular frequency.
+      if (unit_dimensions.get('Hz').every(function (value, index) { return value === dimension[index]; })) {
+        return '1/s';
+      }
       var result = '';
       unit_dimensions.forEach(function (d, unit) {
         if (d.every(function (value, index) { return value === dimension[index]; })) result = unit;
       });
       return result;
+    }
+
+    function unit_atom(sig, dimension) {
+      var label = sig.unit || (sig.derived && sig.original_unit);
+      if (!label && dimension.every(function (value) { return value === 0; })) label = '1';
+      return label && /[/·]/.test(label) ? '(' + label + ')' : label;
     }
 
     function derived_unit(operation, signals, xUnit) {
@@ -1313,7 +1346,8 @@ export function createExplorer(root, options = {}) {
       // gain is a plain number, as in silk's gain * a + offset, so scale and
       // abs keep the operand's quantity.
       if (operation === 'scale' || operation === 'abs') {
-        return { unit: units[0], dimensions: dimensions[0] ? dimensions[0].slice() : null };
+        return { unit: units[0], dimensions: dimensions[0] ? dimensions[0].slice() : null,
+          original_unit: dimensions[0] && signals[0].derived ? signals[0].original_unit : undefined };
       }
       if (operation === 'derivative' || operation === 'integral') {
         var x_dimension = unit_dimensions.get(xUnit) || null;
@@ -1321,8 +1355,10 @@ export function createExplorer(root, options = {}) {
         var step = operation === 'derivative' ? -1 : 1;
         var per_x = dimensions[0].map(function (value, index) { return value + step * x_dimension[index]; });
         var shown = named_unit(per_x);
-        if (!shown && units[0]) shown = units[0] + (operation === 'derivative' ? '/' : '·') + xUnit;
-        return { unit: shown, dimensions: per_x };
+        var separator = operation === 'derivative' ? '/' : '·';
+        if (!shown && units[0]) shown = units[0] + separator + xUnit;
+        var atom = !shown || shown === '1/s' ? unit_atom(signals[0], dimensions[0]) : '';
+        return { unit: shown, dimensions: per_x, original_unit: atom ? atom + separator + xUnit : undefined };
       }
       if (['sum', 'difference', 'mean'].indexOf(operation) !== -1) {
         if (!units.every(function (unit) { return unit === units[0]; })) {
@@ -1334,7 +1370,12 @@ export function createExplorer(root, options = {}) {
         var same = dimensions[0] && dimensions.every(function (d) {
           return d && d.every(function (value, i) { return value === dimensions[0][i]; });
         });
-        return { unit: units[0], dimensions: same ? dimensions[0].slice() : null };
+        var original = signals[0].original_unit;
+        var shared = same && original && signals.every(function (sig) {
+          return sig.derived && sig.original_unit === original;
+        });
+        return { unit: units[0], dimensions: same ? dimensions[0].slice() : null,
+          original_unit: shared ? original : undefined };
       }
       var dimension = [0, 0, 0, 0, 0];
       for (var i = 0; i < dimensions.length; i++) {
@@ -1343,7 +1384,12 @@ export function createExplorer(root, options = {}) {
         var sign = operation === 'quotient' && i === 1 ? -1 : 1;
         for (var j = 0; j < dimension.length; j++) dimension[j] += sign * d[j];
       }
-      return { unit: named_unit(dimension), dimensions: dimension };
+      var unit = named_unit(dimension), expression;
+      if (!unit || unit === '1/s') {
+        var atoms = signals.map(function (sig, index) { return unit_atom(sig, dimensions[index]); });
+        if (atoms.every(Boolean)) expression = atoms.join(operation === 'quotient' ? '/' : '·');
+      }
+      return { unit: unit, dimensions: dimension, original_unit: expression };
     }
 
     // silk's Signal operation list (TASK-373): the same names, operand counts,
@@ -1559,12 +1605,17 @@ export function createExplorer(root, options = {}) {
           var derivedPart = Object.assign({ name: name + ' (' + part + ')',
             unit: part === 'mag' ? unit : 'deg', type: 'derived', part: part, group: name,
             derived: definition }, core.build_pyramid(x, parts[part]));
-          if (part === 'mag') complexValues.set(derivedPart, complex);
+          if (part === 'mag') {
+            if (quantity.original_unit) derivedPart.original_unit = quantity.original_unit;
+            complexValues.set(derivedPart, complex);
+          }
           createdSignals.push(derivedPart);
         });
       } else {
-        createdSignals.push(Object.assign({ name: name, unit: unit, type: 'derived', part: null, group: null,
-          derived: definition }, core.build_pyramid(x, y)));
+        var derivedTrace = Object.assign({ name: name, unit: unit, type: 'derived', part: null, group: null,
+          derived: definition }, core.build_pyramid(x, y));
+        if (quantity.original_unit) derivedTrace.original_unit = quantity.original_unit;
+        createdSignals.push(derivedTrace);
       }
       if (refresh) {
         var occupied = p.signals.find(function (sig) {
@@ -1756,6 +1807,12 @@ export function createExplorer(root, options = {}) {
     return sig && sig.derived && sig.derived.given_name !== undefined ? sig.derived.expression :
       sig ? sig.name : '';
   }
+  function traceUnitLabel(sig) {
+    var unit = sig ? sig.unit || '' : '';
+    var original = sig && sig.derived && sig.part !== 'phase' ? sig.original_unit : '';
+    var label = Fmt.unitLabel(unit);
+    return unit === '1/s' && original && original !== unit ? label + ' (' + original + ')' : label;
+  }
   var lastHoverPanel = null; // panel object the mouse most recently hovered
 
   // TASK-319: one collapsible section per signal kind, keyed on the
@@ -1768,8 +1825,7 @@ export function createExplorer(root, options = {}) {
   // Derived signals last, unconditionally). `key` doubles as the
   // expandedByPlot/toggleExpand pathKey, so a section's open/closed state
   // rides the SAME Set and toggle/expand/collapse code paths as an
-  // ordinary tree group at runtime (simplest). Persistence is a separate
-  // story (reviewer decision (c)): a section's open/closed state is saved
+  // ordinary tree group at runtime. A section's open/closed state is saved
   // and restored through its OWN 'sections' layout field, never through
   // 'expanded' -- see restoreSections/getSectionsForPersist in Picker, and
   // defaultLayoutFor, which deliberately does NOT seed sections; a missing
@@ -2138,8 +2194,12 @@ export function createExplorer(root, options = {}) {
       if (c.B != null) out.appendChild(buildChip('B', plotIdx));
       if (c.A != null && c.B != null) {
         var dx = c.B - c.A;
-        var extraText = 'Δx=' + Fmt.num(dx, xUnit());
-        if (dx !== 0) extraText += '   1/Δx=' + Fmt.num(1 / dx, xUnit() ? '/' + xUnit() : '');
+        var unit = xUnit();
+        var extraText = 'Δx=' + Fmt.num(dx, unit);
+        if (dx !== 0) {
+          var reciprocalUnit = unit === 's' ? '1/s' : (unit ? '/' + unit : '');
+          extraText += '   1/Δx=' + Fmt.num(1 / dx, reciprocalUnit);
+        }
         var extra = ce('span', 'cursor-readout-extra');
         setText(extra, extraText);
         out.appendChild(extra);
@@ -2411,7 +2471,7 @@ export function createExplorer(root, options = {}) {
       return expandedByPlot[plotIdx];
     }
 
-    // TASK-319, reviewer decision (c): a kind section's open/closed state
+    // TASK-319: a kind section's open/closed state
     // rides the SAME Set and the SAME toggleExpand/expand/collapse code
     // paths as an ordinary tree group at RUNTIME (simplest), but is
     // persisted and restored through its OWN 'sections' field -- never
@@ -3559,7 +3619,7 @@ export function createExplorer(root, options = {}) {
     function axis_label(panel, axis) {
       var side = panel.yAxes.length === 2 ? (axis.side === 1 ? 'Right' : 'Left') :
         'Y' + (panel.yAxes.indexOf(axis) + 1);
-      return side + ' (' + (axis.unit || 'no unit') + ')';
+      return side + ' (' + (Fmt.unitLabel(axis.unit) || 'no unit') + ')';
     }
 
     function allMag(panel) {
@@ -4739,6 +4799,7 @@ export function createExplorer(root, options = {}) {
         var name = panel.signals[i];
         var sig = Store.findSignal(panel.plotIdx, name);
         var unit = sig ? sig.unit : '';
+        var label = traceUnitLabel(sig);
         var st = stats[name];
         var tr = ce('tr');
         var tdName = ce('td', 'sig-name');
@@ -4751,7 +4812,7 @@ export function createExplorer(root, options = {}) {
         [st ? st.min : null, st ? st.max : null, st ? st.pp : null, st ? st.mean : null, st ? st.rms : null]
           .forEach(function (v) {
             var td = ce('td');
-            setText(td, Fmt.num(v, unit));
+            setText(td, Fmt.num(v, unit, label));
             tr.appendChild(td);
           });
         var yA = (sig && c.A != null) ? Store.sampleAt(panel.plotIdx, sig, c.A) : null;
@@ -4759,7 +4820,7 @@ export function createExplorer(root, options = {}) {
         var dy = (yA != null && yB != null) ? (yB - yA) : null;
         [yA, yB, dy].forEach(function (v) {
           var td = ce('td');
-          setText(td, Fmt.num(v, unit));
+          setText(td, Fmt.num(v, unit, label));
           tr.appendChild(td);
         });
         table.appendChild(tr);
@@ -4795,8 +4856,12 @@ export function createExplorer(root, options = {}) {
       }
       var cname = ce('span', 'cname');
       setText(cname, shownName(panel.plotIdx, name));
-      cname.title = traceTitle(Store.findSignal(panel.plotIdx, name));
+      var sig = Store.findSignal(panel.plotIdx, name);
+      cname.title = traceTitle(sig);
       chip.appendChild(cname);
+      if (sig && sig.derived && sig.part !== 'phase' && sig.unit === '1/s') {
+        chip.appendChild(document.createTextNode(' [' + traceUnitLabel(sig) + ']'));
+      }
       var rm = ce('span', 'cremove');
       setText(rm, '×');
       rm.title = 'Remove ' + name;
@@ -5448,9 +5513,7 @@ export function createExplorer(root, options = {}) {
     function getCols() { return colsCount; }
 
     // With no saved layout, silk does not know which signals matter to the
-    // user, so the default is one empty panel rather than a guess (owner
-    // ruling, TASK-238): every signal is exhaustively plotted otherwise,
-    // which is unreadable on a real circuit. AC still seeds its
+    // user, so the default is one empty panel (TASK-238). AC still seeds its
     // log-frequency x default; the panel itself starts with no signals.
     function defaultLayoutFor(plot) {
       // No 'sections' key here (TASK-319): a brand-new plot has no saved
@@ -6478,7 +6541,7 @@ export function createExplorer(root, options = {}) {
           var sig = Store.findSignal(plotIdx, sigNames[s]);
           var v = sig ? Store.sampleAt(plotIdx, sig, m.x) : null;
           var td = ce('td');
-          setText(td, Fmt.num(v, sig ? sig.unit : ''));
+          setText(td, Fmt.num(v, sig ? sig.unit : '', traceUnitLabel(sig)));
           tr.appendChild(td);
         }
 

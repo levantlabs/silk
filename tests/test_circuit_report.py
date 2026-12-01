@@ -635,6 +635,9 @@ def test_load_json_tolerates_missing_omitted_sections_key(tmp_path):
 
 
 def test_save_json_round_trip_layout_estimate(tmp_path):
+    import json
+    from pathlib import Path
+
     from silk.layout.estimator import LayoutEstimate, NetLayout, DeviceLayout
     from silk.layout._types import LayoutWarning
 
@@ -654,6 +657,14 @@ def test_save_json_round_trip_layout_estimate(tmp_path):
     )
     out = str(tmp_path / 'report.json')
     report.save_json(out)
+    path = Path(out)
+    historical = json.loads(path.read_text())
+    for key in ('return_net', 'capacitance_basis', 'child_footprints'):
+        historical['layout'].pop(key, None)
+    for net in historical['layout']['nets'].values():
+        for key in ('c_area', 'c_fringe', 'layer', 'reference_layer'):
+            net.pop(key, None)
+    path.write_text(json.dumps(historical))
     loaded = CircuitReport.load_json(out)
 
     le = loaded.layout_estimate
@@ -673,9 +684,12 @@ def test_save_json_round_trip_layout_estimate(tmp_path):
     assert le.warnings[0].reason == 'no_current_data'
     assert le.warnings[0].severity == 'warn'
     assert le.warnings[0].detail == 'no data'
-    # equivalence_classes isn't in the JSON schema (no report/diff consumer
-    # reads it — see _layout_from_dict's docstring), so it round-trips empty.
-    assert le.equivalence_classes == {}
+    assert le.equivalence_classes == {'cls_a': ('vcmp',)}
+    assert le.return_net is None
+    assert le.capacitance_basis is None
+    assert le.nets['vcmp'].c_fringe is None
+    assert le.child_footprints == {}
+    assert 'Capacitance basis:</strong> unavailable' in loaded._to_html()
 
 
 def test_save_json_round_trip_layout_estimate_none(tmp_path):
@@ -877,8 +891,8 @@ def test_load_legacy_report_with_nonstandard_float_tokens(tmp_path, version):
 # ---------------------------------------------------------------------------
 
 class _FrozenDatetime_330_6(__import__('datetime').datetime):
-    """Frozen 'now' for the byte-identity checks below -- reviewer ruling:
-    freeze the clock at the source, never normalize the rendered output."""
+    """Freeze the clock at its source for the byte-identity checks.
+    The rendered output is compared directly."""
     @classmethod
     def now(cls, tz=None):
         return cls(2026, 1, 1, 0, 0, 0)
@@ -904,7 +918,7 @@ def _frozen_clock_inverter(tmp_path, monkeypatch):
 
 
 def test_no_spec_reports_matches_pre_330_6_golden(tmp_path, monkeypatch):
-    """Byte-identity (reviewer AC #4, first check): generate_report() with
+    """Byte-identity: generate_report() with
     no spec_reports= at all must render EXACTLY the golden captured before
     op_tables support existed -- no regex, no normalizer, same frozen
     'Generated:' line both times. The baseline now also includes the explicit
@@ -921,7 +935,7 @@ def test_no_spec_reports_matches_pre_330_6_golden(tmp_path, monkeypatch):
 
 
 def test_no_capture_spec_report_matches_no_spec_reports_arg(tmp_path, monkeypatch):
-    """Byte-identity (reviewer AC #4, second check): a SpecReport with
+    """Byte-identity: a SpecReport with
     op_devices=None (no save_device_params=True capture) must render
     IDENTICAL HTML to omitting spec_reports= entirely -- _build_op_tables
     skips it, so it contributes no section."""
@@ -973,7 +987,7 @@ def test_build_op_tables_skips_no_capture_reports():
 def test_render_op_tables_html_classes(tmp_path):
     """Synthetic OpTable (PDK-free, same _record helper as
     tests/test_op_table.py's TestRegionRuleSynthetic): checks the HTML
-    classes the reviewer's AC #5 + ft-marking ruling asked for, without
+    classes for weak saturation and flagged operating points without
     needing a real simulator.
     """
     from silk.circuit.op_table import build_op_table
@@ -1021,10 +1035,9 @@ def test_render_op_tables_html_classes(tmp_path):
 
 
 def test_render_op_tables_html_cutoff_row_also_flagged(tmp_path):
-    """TASK-330.6, reviewer ruling on AC #6: op-flag is NOT saturation_weak
-    alone -- a cutoff row (vgs well below vth, real current) must carry it
-    too. Synthetic, PDK-free (mirrors TestRegionRuleSynthetic's own cutoff
-    fixtures in tests/test_op_table.py)."""
+    """The op-flag class marks both weak saturation and cutoff.
+    The PDK-free fixture has vgs well below vth and a measured current,
+    matching the cutoff fixture in tests/test_op_table.py."""
     from silk.circuit.op_table import build_op_table
     from silk.circuit.report import OpTableSection
     from tests.test_op_table import _record

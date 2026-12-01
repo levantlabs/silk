@@ -351,3 +351,123 @@ def test_history_exception_is_not_shared_by_identical_blob_at_another_path(repo,
     result = scan(repo, '', '--history')
     assert result.returncode == 1, result.stdout + result.stderr
     assert 'unrelated.txt' in result.stdout and 'email' in result.stdout
+
+
+PROCESS_FIXTURES = (
+    'Owner-reviewed', 'owner approval', "owner's decision",
+    'Decision (owner, 2026-08-23)', 'per the owner', 'owner chose',
+    'test_ruling_applies', 'test_rulings_apply', 'RULED', 'Reviewers',
+)
+
+
+@pytest.mark.parametrize('phrase', PROCESS_FIXTURES)
+def test_shipping_process_words(tmp_path, phrase):
+    (tmp_path / 'public.txt').write_text(phrase)
+    result = scan(tmp_path, '')
+    assert result.returncode == 1
+    assert 'public.txt:1: process-reference' in result.stdout
+
+
+@pytest.mark.parametrize('phrase', [
+    'owner_path', 'owner Module', 'owner of a test',
+    'Ownership is inherited from the enclosing module.',
+])
+def test_shipping_technical_ownership(tmp_path, phrase):
+    (tmp_path / 'public.txt').write_text(phrase)
+    assert scan(tmp_path, '').returncode == 0
+
+
+@pytest.mark.parametrize('flag', [(), ('--history',)])
+def test_current_process_text_is_checked_with_or_without_history(repo, flag):
+    (repo / 'public.txt').write_text(PROCESS_FIXTURES[0])
+    result = scan(repo, '', *flag)
+    assert result.returncode == 1
+    assert 'public.txt:1: process-reference' in result.stdout
+
+
+def test_older_process_text_is_allowed_in_history(repo):
+    old = repo / (PROCESS_FIXTURES[6] + '.txt')
+    old.write_text(PROCESS_FIXTURES[1])
+    git(repo, 'add', old.name)
+    git(repo, 'commit', '-qm', PROCESS_FIXTURES[2])
+    git(repo, 'tag', '-a', PROCESS_FIXTURES[0], '-m', PROCESS_FIXTURES[3])
+    git(repo, 'rm', old.name)
+    git(repo, 'commit', '-qm', 'Clean tree')
+    result = scan(repo, '', '--history')
+    assert result.returncode == 0, result.stdout
+
+
+def test_historical_credential_still_fails(repo):
+    (repo / 'public.txt').write_text('gh' + 'p_' + 'A' * 24)
+    git(repo, 'add', 'public.txt')
+    git(repo, 'commit', '-qm', 'Synthetic credential fixture')
+    (repo / 'public.txt').write_text('Clean tree')
+    result = scan(repo, '', '--history')
+    assert result.returncode == 1
+    assert 'access-token' in result.stdout
+
+
+@pytest.mark.parametrize('guard', [
+    'scripts/scan_release.py',
+    'tests/test_documentation_language.py',
+    'tests/test_release_hygiene.py',
+])
+def test_process_source_exceptions_are_exact_and_shared(tmp_path, guard):
+    import runpy
+
+    scanner = runpy.run_path(str(ROOT / 'scripts/scan_release.py'))
+    process = scanner['PROCESS_RULE']
+    lines = scanner['PROCESS_SOURCE_LINES'][guard]
+    source = (ROOT / guard).read_text(encoding='utf-8')
+    assert lines <= set(source.splitlines())
+    path = tmp_path / guard
+    path.parent.mkdir(parents=True)
+    path.write_text(source)
+    assert scan(tmp_path, '').returncode == 0
+    assert scanner['scan'](tmp_path, [process], public_manifest=True) == []
+
+    # Plant the same synthetic wording as ordinary prose in the guard.
+    phrase = process[1].search(sorted(lines)[0]).group()
+    extra = '# Ordinary text mentions ' + phrase + '.\n'
+    path.write_text(source + extra + '"""\n' + sorted(lines)[0] + '\n"""\n')
+    other = tmp_path / 'other.txt'
+    other.write_text('\n'.join(sorted(lines)) + '\n')
+    expected = scanner['scan'](tmp_path, [process], public_manifest=True)
+    result = scan(tmp_path, '')
+    assert result.returncode == 1
+    assert set(expected) == set(result.stdout.splitlines()[:-1])
+    last_line = len(source.splitlines())
+    assert f'{guard}:{last_line + 1}: process-reference' in expected
+    assert f'{guard}:{last_line + 3}: process-reference' in expected
+    assert any(line.startswith('other.txt:') for line in expected)
+
+
+def test_process_exception_keeps_other_checks_active(tmp_path):
+    guard = tmp_path / 'tests/test_release_hygiene.py'
+    guard.parent.mkdir()
+    source = (ROOT / 'tests/test_release_hygiene.py').read_text()
+    guard.write_text(source + '\n# ' + 'gh' + 'p_' + 'A' * 24)
+    result = scan(tmp_path, PROCESS_FIXTURES[0])
+    assert result.returncode == 1
+    assert 'access-token' in result.stdout and 'private-name' in result.stdout
+    assert 'process-reference' not in result.stdout
+
+
+def test_fast_scan_uses_public_inventory_and_agents_prefix(repo):
+    import runpy
+
+    scanner = runpy.run_path(str(ROOT / 'scripts/scan_release.py'))
+    policy_path = repo / 'MANIFEST.public'
+    policy = json.loads(policy_path.read_text())
+    policy['include'].append('AGENTS.md')
+    policy_path.write_text(json.dumps(policy))
+    (repo / 'private.txt').write_text(PROCESS_FIXTURES[0])
+    agents = repo / 'AGENTS.md'
+    boundary = '<!-- SILK MAINTAINER INSTRUCTIONS -->'
+    agents.write_text(f'Public instructions.\n{boundary}\n{PROCESS_FIXTURES[1]}\n')
+    patterns = [scanner['PROCESS_RULE']]
+    assert scanner['scan'](repo, patterns, public_manifest=True) == []
+    agents.write_text(f'{PROCESS_FIXTURES[1]}\n{boundary}\n')
+    assert scanner['scan'](repo, patterns, public_manifest=True) == [
+        'AGENTS.md:1: process-reference',
+    ]

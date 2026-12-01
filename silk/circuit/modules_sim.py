@@ -153,12 +153,14 @@ def _simulate_module(module, backend, corner=None):
     # earlier SPICE preparation's paths (TASK-499).
     from silk.simulation.launch_fact import note_launch
     note_launch(True, files)
+    from silk.simulation.provenance import _parasitics_inventory
+    parasitics = _parasitics_inventory(module)
     raw = backend.run_module(module, run_files=files)
     raw._view_addresses = addresses
-    _publish_module_run(module, backend, raw, supply_request, corner)
+    _publish_module_run(module, backend, raw, supply_request, corner, parasitics)
 
 
-def _publish_module_run(module, backend, raw, supply_request, corner):
+def _publish_module_run(module, backend, raw, supply_request, corner, parasitics):
     """Make one gated module-level run *module*'s current results.
 
     ``Net.voltage`` and ``_behavioral_t`` are written from the rawfile's own
@@ -211,6 +213,7 @@ def _publish_module_run(module, backend, raw, supply_request, corner):
     module.operating_conditions = conditions
     from silk.simulation.provenance import launch_record
     module._launch_record = launch_record(module.simulator)
+    module._launch_record['parasitics'] = parasitics
     module._last_sim_corner = conditions.scalar('corner')
     module._last_sim_label = None if corner is None else str(corner)
 
@@ -873,8 +876,14 @@ class _SimMethods(_Base):
         from silk.simulation.conditions import has_no_pdk_device, has_no_supply
         no_pdk_device = has_no_pdk_device(self)
         if not no_pdk_device:
-            _require_pdk_library(self.pdk_details)
-            _require_osdi_compiled(self.pdk_details)
+            if self.simulator == 'xyce' and getattr(self.pdk_details, 'osdi_files', None):
+                # Only managed decks have a known corner and model route.
+                if temperature_preparation is not None:
+                    self.netlister.require_native_model_files(prepared_corner, sample)
+            else:
+                _require_pdk_library(self.pdk_details)
+            if self.simulator == 'ngspice':
+                _require_osdi_compiled(self.pdk_details)
         supply_request = prepare_supply(self, apply=False)
         prepared_supply = self._supply_preparation
         if (prepared_supply is not None

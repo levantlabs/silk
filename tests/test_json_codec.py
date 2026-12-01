@@ -156,9 +156,18 @@ def test_metric_schema_canonical_bytes_unchanged():
     # TASK-364 replaced x_when with crossing (threshold, start/end); bumped again.
     assert hashlib.sha256(canonical.encode()).hexdigest() == (
         # TASK-226.22: required scalar eye threshold; centering default True.
-        'f47ca45cb4a0666deb6a955dfe495e17888bfa63308be96cb15e27966e65c040'  # TASK-417 period/c2c jitter params + _pp; TASK-418 long_term_jitter units/reference/phase/threshold/edge/start/end; TASK-412 removed input_referred_offset, kickback, hold_droop; TASK-379 variance; TASK-380 argmin_x/argmax_x refine; TASK-386 relative_error_norm; TASK-378 interpolate; TASK-399 static_errors wrappers; TASK-385 error_norm mean_abs + start/end; TASK-377 minimum/maximum + start/end; TASK-233 eight wrappers; TASK-323.3 final_value; TASK-364 crossing; TASK-369 evm_percent; TASK-365 rise/fall/slew edge params; TASK-363 propagation_delay; TASK-366 period/frequency; TASK-226.20 crossing_jitter_rms; TASK-367 average_duty, pulse_width, on/off_time; TASK-438 hysteresis n_rising/n_falling/start/end
+        '5e12c982e83e8d65216a7fb8fbcede6db2b681c2a10346afe55341ae9631e7df'  # Adds accepts_complex.
     )
     assert export_metric_schema_json() == json.dumps(schema, indent=2, allow_nan=False)
+
+    for name, entry in schema.items():
+        if name == '_meta':
+            continue
+        for slot in entry['signal_inputs']:
+            del slot['accepts_complex']
+    legacy = json.dumps(schema, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    assert hashlib.sha256(legacy.encode()).hexdigest() == (
+        'f47ca45cb4a0666deb6a955dfe495e17888bfa63308be96cb15e27966e65c040')
 
 
 @pytest.mark.parametrize('literal', [

@@ -235,7 +235,23 @@ def _resolve_value(val, who=None):
     return val
 
 
-def _actual_values(obj, who=None):
+def _python_scalar(value):
+    """Convert a NumPy scalar for an output or validation boundary."""
+    if isinstance(value, np.generic):
+        kind = value.dtype.kind
+        if kind == 'b':
+            return bool(value)
+        if kind in ('i', 'u'):
+            return int(value)
+        if kind == 'f':
+            if value.dtype.itemsize <= 4:
+                return float(str(value))
+            if value.dtype.itemsize == 8:
+                return float(value)
+    return value
+
+
+def _actual_values(obj, who=None, *, python_scalars=False):
     """*obj* with every Variable and Variable expression replaced by its value.
 
     Stored and reported records hold the number a run used, never the
@@ -252,6 +268,12 @@ def _actual_values(obj, who=None):
     recognises Variables by type, not by a ``.value`` attribute, because a
     record can legitimately hold other objects that have one.
 
+    With python_scalars=True, convert resolved NumPy scalar leaves at
+    output and validation boundaries. Float16 and float32 use their shortest
+    decimal spelling, float64 becomes a Python float, and integers and
+    booleans become their Python equivalents. Mapping keys and unsupported
+    types such as arrays, complex scalars and wider floats are left intact.
+
     Raises
     ------
     ValueError
@@ -262,9 +284,10 @@ def _actual_values(obj, who=None):
 
     def walk(o, active):
         if isinstance(o, (Variable, _VarExpr)):
-            return _resolve_value(o, who)
+            value = _resolve_value(o, who)
+            return _python_scalar(value) if python_scalars else value
         if not isinstance(o, (dict, list, tuple)):
-            return o
+            return _python_scalar(o) if python_scalars else o
         if id(o) in active:
             # A container holding itself is left as it is, so the
             # record's own validation reports the cycle.
@@ -316,7 +339,7 @@ def _render_param(val, scale=1.0, *, who='parameter value') -> str:
         If the value is a string holding a line break.
     """
     from silk.utils.deck_text import card_text
-    val = _resolve_value(val)   # Variable / _VarExpr -> its value
+    val = _python_scalar(_resolve_value(val))
     if isinstance(val, (int, float)):
         return _fmt(val * scale)
     # The text actually written, after str(): an object whose string form
@@ -325,7 +348,7 @@ def _render_param(val, scale=1.0, *, who='parameter value') -> str:
 
 
 def render_pdk_device_line(prefix, name, pins, pdk_device, params, *,
-                           derived_params=None) -> str:
+                           derived_params=None, device=None) -> str:
     """The ONE PDK device-line writer.
 
     ``<prefix><name> <pin nets…> <pdk_device> <p>=<v> …`` with a trailing
@@ -333,7 +356,7 @@ def render_pdk_device_line(prefix, name, pins, pdk_device, params, *,
     ``AnalogElement.to_spice`` (the factory API) and
     ``BasePDK.generate_netlist_entry`` (``add_element(pdk.cls, ...)`` and the
     old-style ``PDKDevice``) — so the line shape cannot drift between them.
-    Each caller keeps its own validation; this function only spells the line.
+    Catalog allowed values are checked here against the emitted parameter token.
 
     *pins* is the ordered node tokens, already validated. *params* is an
     ordered iterable of ``(name, value, scale)`` rendered with
@@ -353,8 +376,26 @@ def render_pdk_device_line(prefix, name, pins, pdk_device, params, *,
         effective = value.value if hasattr(value, 'value') else value
         if not isinstance(effective, Real) or effective != rule['omit_when']:
             params.append((dest, value, scale))
-    tokens.extend(
-        f'{card_text(p, who=f"{name!r} parameter name")}='
-        f'{_render_param(v, sc, who=f"{name!r} parameter {p!r}")}'
-        for p, v, sc in params)
+    from silk.elements._pdk_emission import (
+        emission_spec, junction_estimates, junction_override, render_allowed_param)
+
+    spec = emission_spec(device)
+    outputs = spec.get('junction_outputs', ())
+    rules = spec.get('paramList', {})
+    rendered = {}
+    for parameter, value, scale in params:
+        key = card_text(parameter, who=f'{name!r} parameter name')
+        who = f'{name!r} parameter {parameter!r}'
+        if parameter in outputs:
+            value, scale = junction_override(value, scale, who), 1.0
+        rule = rules.get(parameter, {})
+        if 'allowed' in rule:
+            rendered[parameter] = render_allowed_param(
+                value, scale, rule['allowed'], name, parameter, who=who)
+        else:
+            rendered[parameter] = _render_param(value, scale, who=who)
+        tokens.append(f'{key}={rendered[parameter]}')
+    if outputs:
+        tokens.extend(f'{p}={_render_param(v)}'
+                      for p, v in junction_estimates(device, sources, rendered, name))
     return ' '.join(tokens) + '\n'

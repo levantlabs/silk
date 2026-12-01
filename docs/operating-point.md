@@ -305,7 +305,7 @@ what a Xyce row can populate:
 | Column | Xyce | Notes |
 | --- | --- | --- |
 | `id`, `vgs`, `vds`, `vbs`, `vth`, `vdsat`, `gm`, `gds` | available | measured directly against real ngspice output on the same bias — agreement is checked with tolerances (`id` sign-corrected for PMOS, see **Sign conventions** below) |
-| `gmbs`, `cgg`, `cgs`, `cgd`, `cgso`, `cgdo`, `cgbo`, `capbd`, `capbs` | **unavailable** | silk's fixed eight-parameter set was verified on Xyce 7.10; these other columns are unavailable through this backend |
+| `gmbs`, `cgg`, `cgs`, `cgd`, `cgso`, `cgdo`, `cgbo`, `capbd`, `capbs` | **unavailable** | outside Silk's global eight-parameter subset verified on Xyce 7.10 |
 | `vov`, `gm_id`, `gm_gds`, `ro`, `vds_margin` | derived, available | every input above is available |
 | `ft` | **unavailable** | needs `cgg` |
 | `region` / `saturation_weak` | available | computed identically to ngspice — needs only `vgs`/`vth`/`vds`/`vdsat`/`id` |

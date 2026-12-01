@@ -2,6 +2,7 @@
 import ast
 import io
 import re
+import runpy
 import subprocess
 import tokenize
 from pathlib import Path
@@ -93,13 +94,22 @@ def test_published_documentation_has_no_process_history():
     assert not found, 'Internal process references:\n' + '\n'.join(found)
 
 
-@pytest.mark.parametrize('text', [
+def test_public_export_has_no_process_references():
+    scanner = runpy.run_path(str(ROOT / 'scripts/scan_release.py'))
+    found = scanner['scan'](ROOT, [scanner['PROCESS_RULE']], public_manifest=True)
+    assert not found, 'Internal process references:\n' + '\n'.join(sorted(set(found)))
+
+
+PROCESS_EXAMPLES = [
     'TASK-123', 'task-123.4', 'Task 16 wrapper migration', 'doc-1 Q34',
     'owner Q34', 'Q34 ruling', 'internal review', 'code review', 'reviewer',
     'review found a defect', 'pre-330.8 capture', 'in sweep order (D7)', 'ruling', 'rulings', 'owner decision',
     "owner's decision", 'owner’s decision', 'OWNER DECISION', 'owner approved', 'owner asked',
     'owner ruled', 'owner-approved', '**Owner:** task assignee', 'decision-1', 'AC #6', 'T-D',
-])
+]
+
+
+@pytest.mark.parametrize('text', PROCESS_EXAMPLES)
 def test_process_references_are_reported_with_file_and_line(text):
     assert violations(Path('docs/example.md'), '\n' + text) == [
         f'docs/example.md:2: {text}']
@@ -134,14 +144,18 @@ def test_other_documentation_remains_in_scope(name):
     assert in_scope(Path(name))
 
 
+PROCESS_PROSE_EXAMPLE = (
+    'The reviewer approved docs/reviews/agreement.md.'
+)
+
+
 def test_current_contract_path_is_not_process_prose():
     assert not violations(Path('docs/example.md'),
                           'The protocol contract is in docs/reviews/agreement.md.')
-    assert violations(Path('docs/example.md'),
-                      'The reviewer approved docs/reviews/agreement.md.')
+    assert violations(Path('docs/example.md'), PROCESS_PROSE_EXAMPLE)
 
 
-def test_owner_decision_wrapped_across_lines_is_reported():
+def test_process_phrase_wrapped_across_lines_is_reported():
     assert violations(Path('docs/example.md'), "The owner's\ndecision was recorded.") == [
         "docs/example.md:1: The owner's"]
 

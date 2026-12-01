@@ -455,7 +455,7 @@ class TestUndershoot:
             0.2, rel_tol=1e-12)
 
     def test_post_transition_worked_example(self):
-        # IEEE 181-2003 worked check (TASK-285 owner ruling): 1.4 -> 1.5 V
+        # IEEE 181-2003 worked check (TASK-285): 1.4 -> 1.5 V
         # ringing up to 1.519 then dipping to 1.488 gives 0.12, never 1.0
         # from the pre-edge starting level.
         assert math.isclose(
@@ -2629,8 +2629,8 @@ class TestOnTimeOffTime:
 #
 #         The waveform carries exactly one edge, so the population holds
 #         one phase, the gap runs from it round to itself and ``width`` is
-#         the full period with ``jitter_rms`` 0.0 (the owner's R3 ruling,
-#         below). Those two numbers no longer distinguish a double count,
+#         the full period with ``jitter_rms`` 0.0.
+#         Those two numbers cannot detect a double count,
 #         because two crossings at the SAME phase also leave one distinct
 #         phase -- reducing modulo the period is what absorbs it. What does
 #         distinguish it is ``n_crossing_windows``: a boundary edge
@@ -2807,9 +2807,8 @@ class TestOnTimeOffTime:
 #
 #
 # class TestEyeDiagramDegenerateData:
-#     """TASK-226.8 AC #7 — degenerate data returns a number, never a raise
-#     (Backlog decision-1), and what it returns is checked through
-#     ``SpecReport.check`` rather than asserted to be "sensible".
+#     """Degenerate data (TASK-226.8) returns a number that is checked through
+#     ``SpecReport.check``.
 #
 #     The specs an eye carries point one way each: height and width are
 #     wanted LARGE, jitter SMALL. A degenerate return that passes one of
@@ -2844,9 +2843,9 @@ class TestOnTimeOffTime:
 #         This is a CHANGE. The superseded code returned ``width = 0.0``
 #         and ``jitter_rms = 0.0`` here. 0.0 width fails a width spec, but
 #         0.0 jitter PASSES a jitter spec -- a perfect-jitter result out of
-#         a trace in which nothing was measured at all. The owner's R3
-#         ruling is about ONE observed crossing, where 0.0 is what was
-#         measured; with zero crossings nothing was.
+#         a trace in which nothing was measured at all.
+#         One observed crossing has zero jitter.
+#         Zero crossings give no measurement.
 #         """
 #         r = self._eye(_pwl_sig([], 1000 * _PS))
 #         assert math.isnan(r.height)
@@ -2863,15 +2862,13 @@ class TestOnTimeOffTime:
 #
 #             width = period,  jitter_rms = 0.0,  n_crossing_windows = 1
 #
-#         This is the owner's ruling on R3, preserved verbatim in effect:
-#         "if someone has one clock edge the jitter is 0 by definition",
-#         and by the same reasoning one crossing leaves the whole unit
+#         With one observed clock edge, jitter is 0 by definition.
+#         One crossing also leaves the whole unit
 #         interval open. Neither value is a lie and neither is withheld.
 #
 #         Both therefore PASS their specs, and that is asserted rather than
-#         hidden: the remedy the owner chose is disclosure, not a NaN
-#         low-count policy, and ``n_crossing_windows == 1`` is the
-#         disclosure. ``height`` is a real measurement here -- the opening
+#         hidden. ``n_crossing_windows == 1`` records the low sample count.
+#         ``height`` is a real measurement here -- the opening
 #         at the derived instant -- so it passes honestly.
 #         """
 #         r = self._eye(_pwl_sig([(398 * _PS, 'rise')], 1000 * _PS))

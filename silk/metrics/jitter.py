@@ -27,8 +27,10 @@ from silk.metrics.waveform import (
     _check_edge,
     _check_transient,
     _crossing_data_has_nan,
+    _crossing_times,
     _crossing_window,
     _magnitude_samples,
+    _magnitude_y,
     _select_crossings,
     _timing_details,
     crossings,
@@ -120,7 +122,8 @@ def _jitter_core(clock: Signal, threshold, edge, start, end, reference,
             f'{metric}: require end > start, got start={start}, end={end}; '
             f'{_axis_context(clock)}'
         )
-    edges = _cycle_edges(clock, threshold, edge, start, end, metric=metric)
+    edges = _cycle_edges(clock, threshold, edge, start, end,
+                         metric=metric, slot='clock')
     if edges is None:
         return None
     step = 2 if edge == 'any' else 1
@@ -195,7 +198,8 @@ def _jitter_waveform(clock, threshold, edge, start, end, reference, cycles,
     return Signal(name, type_, 'time', 's', times, values)
 
 
-@metric(domain='tran', unit='s', param_units=_JITTER_PARAM_UNITS)
+@metric(domain='tran', unit='s', param_units=_JITTER_PARAM_UNITS,
+        complex_readers={'clock': _magnitude_y})
 def period_jitter(clock: Transient, *,
                   threshold: Optional[float] = None,
                   edge: Literal['rising', 'falling', 'any'] = 'rising',
@@ -267,7 +271,8 @@ def period_jitter(clock: Transient, *,
                           statistic='rms')
 
 
-@metric(domain='tran', unit='s', param_units=_JITTER_PARAM_UNITS)
+@metric(domain='tran', unit='s', param_units=_JITTER_PARAM_UNITS,
+        complex_readers={'clock': _magnitude_y})
 def period_jitter_pp(clock: Transient, *,
                      threshold: Optional[float] = None,
                      edge: Literal['rising', 'falling', 'any'] = 'rising',
@@ -322,7 +327,8 @@ def period_jitter_pp(clock: Transient, *,
                           statistic='pp')
 
 
-@metric(domain='tran', unit='s', param_units=_JITTER_PARAM_UNITS)
+@metric(domain='tran', unit='s', param_units=_JITTER_PARAM_UNITS,
+        complex_readers={'clock': _magnitude_y})
 def cycle_to_cycle_jitter(clock: Transient, *,
                           threshold: Optional[float] = None,
                           edge: Literal['rising', 'falling', 'any'] = 'rising',
@@ -388,7 +394,8 @@ def cycle_to_cycle_jitter(clock: Transient, *,
                           statistic='rms')
 
 
-@metric(domain='tran', unit='s', param_units=_JITTER_PARAM_UNITS)
+@metric(domain='tran', unit='s', param_units=_JITTER_PARAM_UNITS,
+        complex_readers={'clock': _magnitude_y})
 def cycle_to_cycle_jitter_pp(clock: Transient, *,
                              threshold: Optional[float] = None,
                              edge: Literal['rising', 'falling', 'any'] = 'rising',
@@ -560,7 +567,8 @@ def cycle_to_cycle_difference(clock: Signal, *,
 
 @metric(domain='tran', unit='s',
         param_units={'period': 's', 'threshold': '[y]',
-                     'start': 's', 'end': 's'})
+                     'start': 's', 'end': 's'},
+        complex_readers={'sig': _magnitude_y})
 def crossing_jitter_rms(sig: Transient, *,
                         period: float,
                         threshold: Optional[float] = None,
@@ -632,8 +640,8 @@ def crossing_jitter_rms(sig: Transient, *,
             f'crossing_jitter_rms: period must be a finite number > 0 s, '
             f'got {period!r}; available {_timing_details(sig)}'
         )
-    edges = crossings(sig, threshold=threshold, edge=edge,
-                      start=start, end=end)
+    edges = _crossing_times(sig, threshold, edge, start, end,
+                            reader_metric='crossing_jitter_rms')
     if len(edges) < 2:
         if not _any_nan(edges):
             emit(
@@ -733,7 +741,8 @@ def _tie_edges(clock: Signal, threshold, edge: str, start, end, *,
     ):
         return None
     edges = _select_crossings(
-        clock, _magnitude_samples(clock), threshold, edge, None, start, end,
+        clock, _magnitude_samples(clock, metric, 'clock'), threshold, edge,
+        None, start, end,
         metric=metric, lo=lo, hi=hi, details=_timing_details(clock),
     )
     if len(edges) < 3:
@@ -887,7 +896,8 @@ def tie(clock: Signal, *,
 
 @metric(domain='tran', unit='s',
         param_units={'ideal_period': 's', 'phase': 's', 'threshold': '[y]',
-                     'start': 's', 'end': 's'})
+                     'start': 's', 'end': 's'},
+        complex_readers={'clock': _magnitude_y})
 def long_term_jitter(clock: Transient, *,
                      units: Literal['s', 'ui', 'rad', 'deg'] = 's',
                      reference: Literal['fit', 'endpoints'] = 'fit',

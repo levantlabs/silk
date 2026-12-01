@@ -357,11 +357,15 @@ emits two cards; logical `i(name)` hides that layout. To measure current in AC,
 insert a 0 V `VoltageSource` ammeter in series instead of probing an ideal
 current source directly. See [source contracts](api-reference.md#silksources).
 
-`inject_parasitics(module, estimate)` turns an `estimate_layout()` result
-into lumped RC loading elements for a subsequent SPICE
-`tb.run()`/`module.simulate()`. Original terminals remain on their net; only
-an added capacitor is reached through R. The resulting bandwidth change
-shows loading sensitivity, not inter-terminal wire resistance or routed delay.
+Load the routing model with `RoutingModel.from_pdk(module.pdk_details)` and
+pass an explicit `return_net` to `estimate_layout()`.
+`inject_parasitics(module, estimate)` adds one shunt capacitor from each
+non-reference net to the recorded return for the next SPICE run. It preserves
+original terminals and reports strip resistance as estimate evidence.
+The call checks that the circuit and the loaded PDK's captured routing data
+match the estimate. Re-estimate after changes. Use an explicit
+`routing_model=` when the loaded PDK cannot verify the intended models.
+Injection accepts `mode='c_only'`. It raises `ValueError` for `mode='rc'` because the estimate supplies no wire endpoints.
 See [the feedback loop](api-reference.md#the-routing-parasitic-feedback-loop)
 for the full estimate → inject → simulate → observe workflow.
 
@@ -474,9 +478,10 @@ waveform = vout.point(point)
 same results, in the same order, as a serial run. The default (`None` or `1`)
 is serial; `'all'` uses the CPU count. It is accepted by `tb.run`,
 `dut.run_test`, `dut.run_all_tests`, `tb.run_corners`, `tb.run_monte_carlo`,
-`Optimizer.sweep` and `FaultCampaign`. Each parallel SPICE worker launches a
+`Optimizer.evaluate`, `Optimizer.sweep` and `FaultCampaign`. Each parallel SPICE worker launches a
 separate simulator process, so choose N for available memory as well as CPU
-count. Behavioral runs stay in-process whatever N is. See
+count. Behavioral runs stay in-process whatever N is. An optimizer suite
+runs one candidate and test at a time, with workers for the active test. See
 [Monte Carlo chunks](monte-carlo.md#several-samples-in-one-ngspice-process)
 and [parallel design points](optimizer.md#parallel-design-points-n_workers).
 
@@ -512,8 +517,9 @@ runs that failed and produced no report, then give scalar metric ranges and
 the worst full point. Failed points remain visible; an entirely failed run
 plan raises `SimulationError` with its failure map.
 
-`Module.simulate()`, the Optimizer and `run_test(store=True)` refuse effective
-collection declarations. `prepare()` allows exactly one deterministic point,
+`Module.simulate()` and `run_test(store=True)` refuse effective collection
+declarations. Optimizer accepts native deterministic and Monte Carlo
+plans declared on the test. See [Monte Carlo optimization](optimizer.md#monte-carlo-scores-and-joint-yield). `prepare()` allows exactly one deterministic point,
 refusing multiple points and Monte Carlo. Behavioral temperature lists refuse,
 as a single ambient-temperature setting does. A temperature list conflicts
 with a DC temperature sweep; a supply list conflicts with a DC sweep of its
@@ -592,7 +598,7 @@ Every shipped manifest sets `user_units: u`, so you write W/L
 in microns on every PDK; pass `load_pdk('sky130', user_units='si')` for SI
 metres. `silk.pdk.available()` lists the registered catalogs, not installed
 models or validated simulation support. sky130 is the release-validated
-transistor-simulation PDK; GF180MCU and SG13G2 are preview integrations.
+transistor-simulation PDK; GF180MCU, SG13G2 and ASAP7 are preview integrations.
 
 (Low-level escape hatch, rarely needed: `from silk.pdk import BasePDK;
 BasePDK(yaml_path, library_location=lib_path)` still works — e.g. for
@@ -1366,9 +1372,9 @@ agent building.
 | **Build only + layout constraints (mirror)** | `silk/examples/constraints_current_mirror.py` | Same: layout intent only. |
 | **Build only + layout constraints (diff pair)** | `silk/examples/constraints_diff_pair.py` | Same: layout intent only. |
 | **Constraint schema — ingest external JSON** | `silk/examples/constraints_external_load.py` | Loads a hand-authored constraint JSON with `silk.constraints.serialization.from_json`; companion to `constraints_current_mirror.py`. |
-| **Flagship design loop** (intent → build → characterize under two contexts → report + persist → reopen → rebuild + restore → EM sizing + parasitics → compare → netlist) | `silk/examples/design_loop_walkthrough.py` | The flagship: intent → build → characterize under two contexts → report and persist → reopen from the database. |
+| **Flagship design loop** (intent → build → characterize under two contexts → report + persist → reopen → rebuild + restore → PDK routing + shunt capacitance → compare → netlist) | `silk/examples/design_loop_walkthrough.py` | The flagship: intent → build → characterize under two contexts → report and persist → reopen from the database. |
 | **Flagship design loop on GF180MCU** (same code, metre-native PDK) | `silk/examples/design_loop_walkthrough_gf180mcu.py` | The flagship's steps unchanged on GF180MCU; only the `Technology` object differs (metre-native PDK). |
-| **Flagship design loop on SG13G2** (same shape, one documented boundary) | `silk/examples/design_loop_walkthrough_sg13g2.py` | The flagship on SG13G2 (compiled OSDI models), with the one documented boundary. |
+| **Design loop on SG13G2** (pre-layout characterization and persistence) | `silk/examples/design_loop_walkthrough_sg13g2.py` | Checks the OSDI current-capture boundary and restores spec measurements. Silk ships no SG13G2 routing data, so this walkthrough has no layout feedback. |
 | **Monte Carlo** (mismatch yield, sigma per corner, parameter ranking, HTML section) | `silk/examples/mc_diff_pair_offset.py` | Matched `nmos1p8` pair offset: mismatch yield, sigma per corner, parameter ranking, HTML section. |
 | **Worked example** (embedded AC + transient + noise testbenches + design specs + reconcile + netlist) | `silk/examples/ota_5t_guide.py` | The §4 walk-through: embedded AC, transient and noise tests on the module; `run_all_tests()` + `reconcile_specs()`. |
 | **Factory API basics** (direct device instantiation) | `silk/examples/factory_api_example.py` | `pdk.<device>('name', pin=net, ...)` direct instantiation, `ckt.add(...)` for devices and sources, attribute assignment. |
@@ -1411,6 +1417,7 @@ agent building.
 | **Behavioral simulation** | `silk/examples/behavioral_example.py` | Comparator + RC filter composed in a top; `simulate_behavioral`; `load_signal`; `plot`. |
 | **Declarative testbench codegen** | `silk/examples/testbench_codegen_example.py` | A `TestbenchSpec` dict through `Generator().generate_testbenches` into generated Python. |
 | **One parameterised block, several sizings** (`variants=True`) | `silk/examples/amplifier_variants_example.py` | One `build_cs_amp` factory with `variants=True`, placed three times at two settings. |
+| **ASAP7 common-source amplifier** (OP and AC) | `silk/examples/cs_amp_asap7.py` | Bias, input FinFET intrinsic gain, and loaded stage gain and bandwidth on ngspice and Xyce. Predictive research preview with integer fins, 20 nm length and m=1. Simulation uses the IIC-OSIC-TOOLS model layout, and ngspice results depend on the installed OSDI plug-in. |
 | **Composition / hierarchy** | `silk/examples/hierarchical_example.py` | `add_module` on two Module sub-blocks; SubcircuitInstance handle; internal net access. |
 | **Optimize / sweep** | `silk/examples/parameter_sweep_example.py` | `Variable` + `VariableSpace` sampling (`lhs`/`random`/`halton`/`grid`) + `apply → generate_netlist` sweep loop. Uses the packaged sky130 catalog; no installed models or simulator. For `Optimizer`/`add_objective`/`opt.best`, see `source_follower_optimize.py`. |
 | **Database / tracking** | `silk/examples/circuit_tracking_example.py` | The unscoped `db_path=` workflow end to end: sealed identity, metrics and spec measurements, reopen and query. Guide: [database.md](database.md). |
@@ -1549,7 +1556,8 @@ Import AC/noise metrics from `silk.metrics`.
 ### `Optimizer` consumes testbench metrics directly
 
 Pass a `ModuleTestbench` from `mod.create_test()` directly to
-`silk.optimize.Optimizer`; it reads `.metrics` from the returned `SpecReport`.
+`silk.optimize.Optimizer`. Each candidate uses the test's scalar report or
+its declared deterministic conditions, including selected placements.
 Custom tests whose `run(corner=...)` returns `{'metrics': {...}}` remain
 supported.
 
@@ -1557,10 +1565,19 @@ supported.
 opt = Optimizer(mod.get_test('ac'), VariableSpace([i_ref, w_follower]))
 ```
 
-`Optimizer.evaluate(point, corner=...)` applies the variables and calls
-`test.run(corner=...)` once. `ModuleTestbench.evaluate(rawfile=...)` measures
-existing simulation data without launching a simulator; these are separate
-operations. Variables linked to the live testbench circuit change the
+`Optimizer.evaluate(point, corner=..., n_workers=...)` evaluates one design
+candidate using the selected test plan or plans. A scalar evaluation calls
+its test once. Exploration can execute a collection in several phases while
+reusing completed results. Omit `corner` to use the declared condition plan
+or the default scalar corner.
+Scalar sweeps distribute design candidates across workers. Collection sweeps
+distribute conditions for one candidate at a time. Pass a mapping of aliases
+to native test handles for a suite, and qualify its metric objectives, metric
+constraints and spec margins with `test=`. Suites run candidates and tests in
+order and give the active test plan the worker budget.
+See [named test suites](optimizer.md#named-test-suites).
+`ModuleTestbench.evaluate(rawfile=...)` measures existing simulation data
+without launching a simulator. Variables linked to the live testbench circuit change the
 simulated metrics when their values are updated.
 
 The testbench's specs constrain feasibility by default. Use

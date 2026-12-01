@@ -44,13 +44,13 @@ jobs:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -90,9 +90,9 @@ jobs:
       MPLBACKEND: Agg
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -117,20 +117,20 @@ jobs:
       SILK_SETTINGS: ""
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
 
       # PDK installation needs Python >=3.11, independently of silk's floor.
       # Set it up first so the suite interpreter remains the default below.
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         id: pdk-python
         with:
           python-version: "3.12"
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -161,7 +161,7 @@ jobs:
       - name: Restore the sky130 PDK from cache
         id: pdk-cache
         if: steps.pdk-present.outputs.present != 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/pdk
           key: sky130-pdk-v1
@@ -193,4 +193,4 @@ jobs:
           MPLBACKEND: Agg
         run: >-
           pytest -q -m
-          "slow and not requires_xyce and not requires_gf180 and not requires_sg13g2"
+          "slow and not requires_xyce and not requires_gf180 and not requires_sg13g2 and not requires_asap7"

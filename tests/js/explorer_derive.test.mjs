@@ -160,7 +160,7 @@ test('single-trace units, identity, chaining and persistence', () => {
     const back = Store.derive_signal(0, 'integral', [slew.name]);
     assert.equal(back.unit, 'V');
     const ratio = Store.derive_signal(0, 'quotient', [slew.name, v]);
-    assert.equal(ratio.unit, 'Hz');
+    assert.equal(ratio.unit, '1/s');
     assert.equal(Store.derive_signal(0, 'product', [charge.name, slew.name]).unit, 'W');
 
     // Parameters are part of identity; repeats return the existing trace.
@@ -531,4 +531,159 @@ test('batch panel shape updates preserve unchanged unit axes on parents and desc
         assert.equal(axis.yMode, 'log');
         assert.deepEqual(axis.yRange, [1, 100]);
     }
+});
+
+function inverse_time_payload(key) {
+    const payload = structuredClone(oracle.payloads[key]);
+    const plot = payload.plots[0];
+    const template = plot.signals[0];
+    for (const [name, unit, value] of [['gm', 'S', 6], ['cgg', 'F', 2], ['clock', 'Hz', 4]]) {
+        plot.signals.push({
+            ...template, name, unit, part: null, group: null,
+            levels: [{stride: 1, n: plot.npoints, dt: 'f64', y: new Float64Array(plot.npoints).fill(value)}],
+        });
+    }
+    return payload;
+}
+
+const fmt_source = source_block('  var Fmt = (function () {', '  // FontScale --');
+const Fmt = compileFunction(fmt_source + '\nreturn Fmt;', ['clamp', 'isFiniteNum'])(
+    (v, lo, hi) => Math.max(lo, Math.min(hi, v)), Number.isFinite);
+
+test('inverse-time readouts use engineering powers of ten', () => {
+    const {Store} = load_store(inverse_time_payload('uniform'));
+    const cgg = Store.findSignal(0, 'cgg');
+    cgg.levels[0].y.fill(5e-9);
+    const ft = Store.derive_signal(0, 'quotient', ['gm', 'cgg']);
+    const [value] = Store.rawYLevel0(0, Store.findSignal(0, ft.name));
+    assert.equal(ft.unit, '1/s');
+    assert.equal(Fmt.num(value, ft.unit), '1.200×10⁹ s⁻¹');
+
+    for (const [input, expected] of [
+        [1, '1.000 s⁻¹'], [1e-6, '1.000×10⁻⁶ s⁻¹'], [12, '12.00 s⁻¹'], [999, '999.0 s⁻¹'], [0, '0 s⁻¹'],
+        [-0.0012, '-1.200×10⁻³ s⁻¹'], [1e30, '1.000×10³⁰ s⁻¹'],
+        [Number.MIN_VALUE, '4.941×10⁻³²⁴ s⁻¹'],
+        [NaN, 'NaN'], [Infinity, '+Inf'], [-Infinity, '-Inf'], [null, '—'],
+    ]) assert.equal(Fmt.num(input, ft.unit), expected, String(input));
+});
+
+test('inverse-time readouts carry rounded mantissas into the next power', () => {
+    for (const [input, expected] of [
+        [999.94, '999.9 s⁻¹'],
+        [999.95, '1.000×10³ s⁻¹'],
+        [999.96, '1.000×10³ s⁻¹'],
+        [999940, '999.9×10³ s⁻¹'],
+        [999950, '1.000×10⁶ s⁻¹'],
+        [999960, '1.000×10⁶ s⁻¹'],
+    ]) {
+        assert.equal(Fmt.num(input, '1/s'), expected, String(input));
+        assert.equal(Fmt.num(-input, '1/s'), '-' + expected, String(-input));
+    }
+});
+
+test('other engineering units retain their prefixes', () => {
+    for (const unit of ['V', 'A', 'F', 'S', 'Hz', 'V/s', 'W', 'Ω']) {
+        assert.equal(Fmt.num(1.2e9, unit), '1.200 G' + unit);
+        assert.equal(Fmt.num(-0.0012, unit), '-1.200 m' + unit);
+    }
+});
+
+function unit_label() {
+    const code = source_block('  function traceTitle(', '  var lastHoverPanel');
+    return compileFunction(code + '\nreturn traceUnitLabel;', ['Fmt'])(Fmt);
+}
+
+test('dimension-changing operations label inverse time without converting samples', () => {
+    const {Store} = load_store(inverse_time_payload('uniform'));
+    const derive = (operation, operands) => Store.derive_signal(0, operation, operands);
+    const signal = name => Store.findSignal(0, name);
+    const label = unit_label();
+    const v = 'v(sin)', i = 'i(ramp)';
+    const ft = derive('quotient', ['gm', 'cgg']);
+    assert.deepEqual(ft, {name: 'quotient(gm, cgg)', unit: '1/s', created: true});
+    assert.ok(Store.rawYLevel0(0, signal(ft.name)).every(y => y === 3));
+    assert.deepEqual(signal(ft.name).derived.dimensions, [0, 0, -1, 0, 0]);
+    assert.equal(signal(ft.name).original_unit, 'S/F');
+    assert.equal(label(signal(ft.name)), 's⁻¹ (S/F)');
+
+    const slew = derive('derivative', [v]);
+    const ratio = derive('quotient', [v, v]);
+    const squared = derive('product', ['clock', 'clock']);
+    for (const [trace, expected] of [
+        [derive('quotient', [slew.name, v]), 's⁻¹ ((V/s)/V)'],
+        [derive('product', ['clock', ratio.name]), 's⁻¹ (Hz·(V/V))'],
+        [derive('derivative', [ratio.name]), 's⁻¹ ((V/V)/s)'],
+        [derive('integral', [squared.name]), 's⁻¹ ((Hz·Hz)·s)'],
+        [derive('product', [v, i]), 'W'],
+        [derive('integral', [i]), 'C'],
+        [slew, 'V/s'],
+        [derive('integral', [slew.name]), 'V'],
+    ]) assert.equal(label(signal(trace.name)), expected, trace.name);
+});
+
+test('unit-preserving operations carry only shared explanations', () => {
+    const {Store} = load_store(inverse_time_payload('uniform'));
+    const derive = (operation, operands) => Store.derive_signal(0, operation, operands);
+    const label = unit_label();
+    const ft = derive('quotient', ['gm', 'cgg']);
+    const slew = derive('derivative', ['v(sin)']);
+    const other = derive('quotient', [slew.name, 'v(sin)']);
+    for (const op of ['scale', 'abs', 'sum', 'difference', 'mean']) {
+        const unary = ['scale', 'abs'].includes(op);
+        for (const [name, expected] of [['clock', 'Hz'], [ft.name, 's⁻¹ (S/F)']]) {
+            const trace = derive(op, unary ? [name] : [name, name]);
+            assert.equal(label(Store.findSignal(0, trace.name)), expected, op);
+        }
+        if (!unary) {
+            const trace = derive(op, [ft.name, other.name]);
+            assert.equal(label(Store.findSignal(0, trace.name)), 's⁻¹', op);
+            assert.throws(() => derive(op, [ft.name, 'clock']), /same unit/);
+        }
+    }
+});
+
+test('inverse-time expressions recompute across restore and parent replacement', () => {
+    const payload = inverse_time_payload('uniform');
+    const {Store} = load_store(payload);
+    Store.derive_signal(0, 'quotient', ['gm', 'cgg'], undefined, 'ft');
+    Store.derive_signal(0, 'abs', ['ft'], undefined, 'positive');
+    const saved = Store.derived_for_persist(0);
+    assert.deepEqual(saved, [
+        {name: 'ft', operation: 'quotient', operands: ['gm', 'cgg'], given_name: 'ft'},
+        {name: 'positive', operation: 'abs', operands: ['ft'], given_name: 'positive'},
+    ]);
+    const fresh = load_store(payload);
+    fresh.Store.restore_derived({'0': {derived: saved.slice().reverse()}});
+    assert.deepEqual(fresh.toasts, []);
+    const label = unit_label();
+    assert.equal(label(fresh.Store.findSignal(0, 'positive')), 's⁻¹ (S/F)');
+    const slew = fresh.Store.derive_signal(0, 'derivative', ['v(sin)']);
+    fresh.Store.derive_signal(0, 'quotient', [slew.name, 'v(sin)'], undefined, 'ft', true);
+    assert.equal(label(fresh.Store.findSignal(0, 'positive')), 's⁻¹ ((V/s)/V)');
+});
+
+test('complex inverse-time provenance belongs to magnitude and axes group by literal unit', () => {
+    const payload = inverse_time_payload('ac');
+    const plot = payload.plots[0];
+    const mag = plot.signals.find(s => s.part === 'mag');
+    mag.unit = 'S';
+    const {Store} = load_store(payload);
+    const result = Store.derive_signal(0, 'quotient', [mag.group, 'cgg']);
+    const other = Store.derive_signal(0, 'quotient', ['gm', 'cgg']);
+    const label = unit_label();
+    const magnitude = result.name + ' (mag)', phase = result.name + ' (phase)';
+    assert.equal(label(Store.findSignal(0, magnitude)), 's⁻¹ (S/F)');
+    assert.equal(label(Store.findSignal(0, phase)), 'deg');
+    assert.equal(Store.findSignal(0, phase).original_unit, undefined);
+    assert.equal(label({unit: '1/s', original_unit: 'S/F'}), 's⁻¹');
+    assert.equal(Store.plot(0).x.unit, 'Hz');
+
+    const axesSource = source_block('  var AxisModes = (function () {', '  var PanelManager = (function () {');
+    const axes = compileFunction(axesSource + '\nreturn AxisModes;', ['Store', 'isFiniteNum', 'Fmt'])(Store, Number.isFinite, Fmt);
+    const gain = Store.derive_signal(0, 'quotient', ['gm', 'gm']);
+    const alternate = Store.derive_signal(0, 'product', ['clock', gain.name]);
+    const panel = {plotIdx: 0, signals: [magnitude, other.name, alternate.name, 'clock']};
+    axes.sync_axes(panel);
+    assert.deepEqual(panel.yAxes.map(axis => axis.signals), [[magnitude, other.name, alternate.name], ['clock']]);
+    assert.deepEqual(panel.yAxes.map(axis => axes.axis_label(panel, axis)), ['Left (s⁻¹)', 'Right (Hz)']);
 });

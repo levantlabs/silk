@@ -7,6 +7,7 @@ process per sample on ngspice + sky130.
 import os
 import re
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -19,7 +20,9 @@ from silk.circuit.monte_carlo import MonteCarloSettings
 from silk.exceptions import MonteCarloError, NotSupportedError
 from silk.metrics import final_value
 from silk.simulation import AC, DC, Noise, Op, Transient, mc_chunk
+from silk.simulation._ngspice_version import _binary_version, ngspice_version
 from silk.simulation.completion import NO_REQUEST_REASON, OP_ONLY_REASON
+from silk.simulation.runner import ngspice_executable
 from tests._env import needs_ngspice, needs_pdk
 
 BASE_DECK = """*** Circuit: x.cir
@@ -398,17 +401,33 @@ def test_status_zero_truncated_transient_fails_that_sample_only(tmp_path, patche
 @needs_pdk
 def test_altered_chunk_deck_is_refused(tmp_path, monkeypatch):
     real = mc_chunk.subprocess.run
+    batch_prefix = [ngspice_executable(), '-b', '-o']
+    altered_decks = []
 
-    def tamper(cmd, **kwargs):
-        done = real(cmd, **kwargs)
-        with open(cmd[-1], 'a') as f:
-            f.write('* changed\n')
+    def tamper(*args, **kwargs):
+        done = real(*args, **kwargs)
+        cmd = args[0] if args else kwargs.get('args')
+        if isinstance(cmd, list) and len(cmd) == 5 and cmd[:3] == batch_prefix:
+            deck = Path(cmd[4])
+            if (deck.name == 'chunk.cir'
+                    and Path(cmd[3]) == deck.with_name('chunk.log')
+                    and deck.resolve().is_relative_to(tmp_path.resolve())):
+                with deck.open('a') as f:
+                    f.write('* changed\n')
+                altered_decks.append(deck)
         return done
 
     monkeypatch.setattr(mc_chunk.subprocess, 'run', tamper)
-    chunked_run = lambda: _run(_op(tmp_path), 2, spp=2, seed=1)
+    with monkeypatch.context() as probe:
+        probe.chdir(tmp_path)
+        _binary_version.cache_clear()
+        assert ngspice_version() is not None
+        assert not (tmp_path / '--version').exists()
+
+    tb = _op(tmp_path)
     with pytest.raises(Exception, match='every declared run failed|changed while ngspice ran'):
-        chunked_run()
+        _run(tb, 2, spp=2, seed=1)
+    assert altered_decks
 
 
 # -- review of the diff (P2-1 .. P2-5) -------------------------------------
@@ -887,3 +906,47 @@ def test_resistor_and_mos_draws_keep_sample_ownership_with_workers_and_batching(
     assert set(per.draws.columns) >= {('dut.bank[0].r1', 'rbody.rsh'),
                                      ('dut.bank[0].r[0]', 'rhead.rsh'),
                                      ('dut.bank[0].m', 'vth0')}
+
+
+@pytest.mark.slow
+@needs_ngspice
+@needs_pdk
+def test_optimizer_fixed_looks_truncate_chunks_and_preserve_worker_parity(tmp_path, monkeypatch):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    baseline = None
+    for spp, workers in ((1, 1), (2, 1), (2, 2), (2, 'all')):
+        folder = tmp_path / f'spp-{spp}-workers-{workers}'
+        tb = _tran(folder)
+        tb.set_monte_carlo(5, seed=71, samples_per_process=spp,
+                           output_mode='new', record_draws=True)
+        opt = Optimizer(tb, VariableSpace([Variable('x', value=1, bounds=(1, 2))]))
+        options = dict(sampling='explore', sample_counts=(3, 5), n_workers=workers)
+        reports = []
+        collect = tb._collect_runs
+
+        def capture_collection(*args, **kwargs):
+            report = collect(*args, **kwargs)
+            reports.append(report)
+            return report
+
+        monkeypatch.setattr(tb, '_collect_runs', capture_collection)
+        try:
+            cost = opt.preview(**options)
+            assert (cost['runs'], cost['retry_reserve']) == (5, 5 if spp > 1 else 0)
+            record = opt.evaluate({'x': 1}, max_runs=cost['required_runs'], **options)
+            assert record['verification']['complete']
+            order, = record['scheduling']['orders']
+            assert order['submitted'] == [('tt', i) for i in range(5)]
+            assert not order['rerun']
+            if spp > 1:
+                assert sorted(path.name for path in folder.rglob('.mc_chunk_*')) == [
+                    '.mc_chunk_0000', '.mc_chunk_0002', '.mc_chunk_0003']
+            assert len(list(folder.rglob('draws.csv'))) == 1
+            if baseline is None:
+                baseline = reports[-1]
+            else:
+                assert_same_campaign(baseline, reports[-1])
+        finally:
+            tb.module.close()

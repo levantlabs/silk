@@ -15,7 +15,7 @@ import pytest
 
 from silk.circuit.monte_carlo import _SampleSpec, derive_sample_seed
 from tests._env import needs_ngspice, needs_pdk
-from tests.test_monte_carlo_mismatch_off import build_two_pairs
+from tests import test_monte_carlo_mismatch_off as mismatch_off
 
 pytestmark = [pytest.mark.slow, needs_ngspice, needs_pdk]
 
@@ -29,12 +29,17 @@ def _offset(ckt):
 
 
 @pytest.fixture
-def pair_tb(tmp_path):
+def junction_geometry():
+    return 'estimate'
+
+
+@pytest.fixture
+def pair_tb(tmp_path, junction_geometry):
     from silk import load_pdk, sources
     from silk.circuit.circuit_elements import PortDir
     from silk.circuit.modules import Module
     from silk.simulation import analysis
-    pdk = load_pdk('sky130')
+    pdk = load_pdk('sky130', junction_geometry=junction_geometry)
     mod = Module('PDK_skywater130', str(tmp_path), 'pair.cir',
                  pdk_details=pdk, module_name='pair')
     mod.define_module_ports({'g1': PortDir.INOUT, 'g2': PortDir.INOUT,
@@ -60,9 +65,14 @@ def _rawfile_without_date(path):
     return re.sub(rb'^Date:[^\n]*\n', b'', data, count=1, flags=re.M)
 
 
-def test_identical_devices_differ_under_mismatch_and_match_without(pair_tb):
+@pytest.mark.parametrize('junction_geometry', ['pdk_default', 'estimate'])
+def test_identical_devices_differ_under_mismatch_and_match_without(pair_tb, junction_geometry):
     nominal = pair_tb.run()
-    assert nominal.metrics['offset'] == 0.0
+    if junction_geometry == 'pdk_default':
+        assert nominal.metrics['offset'] == 0.0
+    else:
+        # Identical cards can still differ by solver rounding.
+        assert abs(nominal.metrics['offset']) <= 1e-12
     mc = pair_tb.run_monte_carlo(2)
     offsets = [r.metrics['offset'] for r in mc.reports.values()]
     assert all(abs(o) > 1e-5 for o in offsets)
@@ -115,8 +125,14 @@ def test_diff_pair_offset_sigma_matches_task_300(pair_tb):
 
 
 # TASK-430: a block with mismatch off draws nothing while its twin draws.
-def test_block_with_mismatch_off_gives_exactly_zero_offset(tmp_path):
-    top = build_two_pairs(tmp_path)
+@pytest.mark.parametrize('junction_geometry', ['pdk_default', 'estimate'])
+def test_block_with_mismatch_off_gives_exactly_zero_offset(tmp_path, monkeypatch, junction_geometry):
+    from functools import partial
+    from silk import load_pdk
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mismatch_off, 'load_pdk', partial(load_pdk, junction_geometry=junction_geometry))
+        top = mismatch_off.build_two_pairs(tmp_path)
     off, on = [], []
     for i in range(4):
         top._mc_sample = _SampleSpec(
@@ -126,7 +142,11 @@ def test_block_with_mismatch_off_gives_exactly_zero_offset(tmp_path):
         v = lambda n: float(np.asarray(top.load_signal(n, 'V').y).ravel()[-1])
         off.append(v('a1') - v('a2'))
         on.append(v('b1') - v('b2'))
-    assert all(x == 0.0 for x in off), off
+    if junction_geometry == 'pdk_default':
+        assert all(x == 0.0 for x in off), off
+    else:
+        # Identical cards can still differ by solver rounding.
+        assert all(abs(x) <= 1e-12 for x in off), off
     assert np.std(on) > 0.0, on
 
 

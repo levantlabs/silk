@@ -485,9 +485,9 @@ class TestSubcktUniqueness:
     #    though the name-keyed module_dict used to treat them as two
     #    independent keys — emitting two `.subckt` blocks that ngspice
     #    silently collapses into one, with every instance of the discarded
-    #    body silently reading the wrong body's values. Reproducer measured
-    #    by the reviewer on main @ec1c08a2 (v1#branch = -2.000e-3 instead of
-    #    the correct -1.5e-3 for sibling 1k/2k resistors sharing 'Bias'/'bias').
+    #    body silently reading the wrong body's values. The reproducer measured
+    #    v1#branch = -2.000e-3 instead of
+    #    the correct -1.5e-3 for sibling 1k/2k resistors sharing 'Bias'/'bias'.
 
     def test_case_variant_module_names_different_bodies_raises(self, pdk, tmp_dir):
         from silk.circuit.modules import Module

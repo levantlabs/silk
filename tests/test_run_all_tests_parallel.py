@@ -1,9 +1,9 @@
 """run_all_tests(n_workers=) -- parallel across tests (TASK-301.4).
 
 ``n_workers=None``/``1`` must keep calling ``test.run(**config)`` once per
-test, in-process, exactly as before (reviewer constraint, TASK-301.4 notes) --
-that path is untouched code, so it is not re-proved here. What these tests
-pin is the *parallel* walk (``n_workers>1``): identical per-test reports on a
+test in-process. These tests focus on the
+parallel path.
+It must produce identical per-test reports on a
 clean multi-test tree (AC#1), a shared output folder per test surviving the
 sweep with no path collisions (AC#2 second half), and ``ConfigurationError``
 still stopping the whole call while an ordinary run failure still becomes

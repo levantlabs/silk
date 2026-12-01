@@ -296,13 +296,15 @@ class TestExportSchemaLibraryBlock:
         assert sch['_meta']['device_count'] == sum(
             1 for k in sch if not k.startswith('_'))
 
-    def test_export_schema_legacy_pdk_has_no_library_block(self):
+    def test_export_schema_no_corners_reports_junction_policy(self):
         from silk.elements.schema import export_schema
         from silk.pdk.basepdk import BasePDK
         pdk = BasePDK('silk/pdk/data/skywater_130_device_details.yaml',
-                              library_location='/dev/null')
+                              library_location='/dev/null', junction_geometry='pdk_default')
         sch = export_schema(pdk)
-        assert '_library' not in sch
+        assert sch['_library']['corners'] == {}
+        assert sch['_library']['junction_geometry'] == 'pdk_default'
+        assert '_library' not in export_schema(pdk, include_metadata=False)
         assert sch['_meta']['device_count'] == sum(
             1 for k in sch if not k.startswith('_'))
 
@@ -334,7 +336,7 @@ class TestSchemaCLIStdoutIsCleanJSON:
 
 
 # ---------------------------------------------------------------------------
-# TASK-330.4 ruling (F): 'polarity' (that task), 'op_params'/
+# 'polarity' (from the device catalog, TASK-330.4), 'op_params'/
 # 'op_internal_name' (TASK-330.3), and 'op_backends' (TASK-330.5) are
 # per-device PDK catalog declarations not exported as device
 # parameters -- device_schema() builds its result dict from a fixed,
@@ -392,5 +394,74 @@ class TestOpTableDeclarationsExcludedFromExportSchema:
             'name', 'is_pdk_device', 'pdk_model', 'spice_prefix', 'category',
             'pins', 'parameters', 'code_template', 'source_class',
         }
-        assert set(schema['nmos1p8']) == expected_keys | {'derivedParams'}
-        assert set(schema['pmos1p8']) == expected_keys | {'derivedParams'}
+        assert set(schema['nmos1p8']) == expected_keys | {'derivedParams', 'junctionGeometry', 'layoutGeometry'}
+        assert set(schema['pmos1p8']) == expected_keys | {'derivedParams', 'junctionGeometry', 'layoutGeometry'}
+
+
+@pytest.mark.parametrize('include_metadata', [False, True])
+def test_private_junction_schema_exposes_only_mode(tmp_path, capsys, include_metadata):
+    from silk.elements.schema import export_schema, export_schema_json
+    from silk.pdk import BasePDK
+    from tests.test_sky130_fingers import _PRIVATE_FACTOR, _write_private_catalog
+
+    path = _write_private_catalog(tmp_path / 'secret-catalog.yaml')
+    pdk = BasePDK(path, '/dev/null', debug=True, junction_geometry='pdk_default')
+    output = capsys.readouterr()
+    schema = export_schema(pdk, include_metadata=include_metadata)
+    entry = schema['generic_fet']
+    assert entry['junctionGeometry'] == {'mode': 'expressions'}
+    params = {item['name']: item for item in entry['parameters']}
+    assert params['as']['emit_if_supplied'] and params['as']['quantity'] == 'area'
+    assert ('_library' in schema) is include_metadata
+    if include_metadata:
+        assert schema['_library']['junction_geometry'] == 'pdk_default'
+    serialized = export_schema_json(pdk, include_metadata=include_metadata)
+    for secret in (_PRIVATE_FACTOR, str(path), 'private-symbol'):
+        assert secret not in serialized + output.out + output.err
+
+
+def test_schema_export_contains_only_routing_capability(tmp_path):
+    from silk.pdk import BasePDK
+    from tests.layout.test_routing_model import _write_routing
+
+    catalog = tmp_path / 'devices.yaml'
+    catalog.write_text('{}')
+    routing = _write_routing(tmp_path / 'private_routing.yaml')
+    plain = BasePDK(catalog, '/dev/null', pdk_name='test')
+    private = BasePDK(catalog, '/dev/null', pdk_name='test', routing_details=routing)
+    assert export_schema(private, include_metadata=False) == export_schema(
+        plain, include_metadata=False) == {}
+    expected = export_schema(plain, include_metadata=True)
+    assert expected['_library']['routing_available'] is False
+    assert expected['_library']['routing_model_kind'] is None
+    expected['_library'].update(routing_available=True, routing_model_kind='area_plus_fringe')
+    assert export_schema(private, include_metadata=True) == expected
+    assert all(secret not in repr(private) for secret in
+               (str(routing), 'private_source', 'private_stack', '0.123456'))
+
+
+def test_private_layout_schema_exposes_only_mode(tmp_path, capsys):
+    from silk.elements.schema import export_schema, export_schema_json
+    from silk.pdk import BasePDK
+    from tests.test_sky130_fingers import _private_layout_spec, _write_private_catalog
+
+    path = _write_private_catalog(tmp_path / 'private.yaml', {'generic_fet': _private_layout_spec()})
+    pdk = BasePDK(path, '/dev/null', debug=True)
+    schema = export_schema(pdk, include_metadata=True)
+    assert schema['generic_fet']['layoutGeometry'] == {'mode': 'expressions'}
+    logs = capsys.readouterr()
+    evidence = (export_schema_json(pdk, include_metadata=True) + logs.out + logs.err
+                + repr(pdk._devices['generic_fet']) + repr(pdk.generic_fet('m', d='d', g='g', s='s', b='b')))
+    for secret in ('private_landing', 'private-layout-source', '0.789123'):
+        assert secret not in evidence
+
+
+def test_schema_exports_only_declared_allowed_domains(tmp_path):
+    from tests.test_load_pdk import private_allowed_pdk
+
+    pdk = private_allowed_pdk(tmp_path)
+    domain = export_schema(pdk)['private_step']['parameters']
+    by_name = {entry['name']: entry for entry in domain}
+    assert by_name['l']['allowed'] == [20e-9, 24e-9, 36e-9]
+    assert by_name['optional']['allowed'] == [2]
+    assert 'allowed' not in by_name['other']

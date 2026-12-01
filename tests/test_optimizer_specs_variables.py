@@ -29,7 +29,8 @@ def test_variable_objective_constraint_and_training_use_sample():
     assert opt.best is best
     assert [opt._record_params(r)['sample_bias'] for r in opt.history] == [1.0, 2.0, 3.0]
     assert opt.summary()['objectives'] == [
-        {'name': 'sample_bias', 'goal': 'minimize', 'value_source': 'variable'}]
+        {'name': 'sample_bias', 'goal': 'minimize', 'value_source': 'variable',
+         'reduction': 'worst', 'weight': 1.0}]
     assert opt.feasible({}, params={'sample_bias': 2.0})
 
 
@@ -38,7 +39,7 @@ def test_variable_nan_is_not_best():
     opt.add_objective(var)
     bad = opt.evaluate({'sample_bias': float('nan')})
     good = opt.evaluate({'sample_bias': 2.0})
-    assert bad['status'] == 'success'
+    assert bad['status'] == 'parameter_error'
     assert opt.best is good
 
 
@@ -316,3 +317,406 @@ def test_best_new_complex_constraint_keeps_refusal():
     opt.add_constraint('phase', min=0)
     with pytest.raises(ValueError, match='complex'):
         _ = opt.best
+
+
+@pytest.mark.parametrize('conflict', ['grouped', 'inherited_supply'])
+def test_overlap_preflight_uses_identity_before_apply(tmp_path, monkeypatch, conflict):
+    from silk.exceptions import SimulationConfigurationError
+    from tests.test_run_split import _replacement_bench
+
+    tb = _replacement_bench(tmp_path)
+    rail = Variable('rail', value=1, bounds=(0, 3))
+    tb.netlist.sig_sources_dict['vd'].dc = rail * 2
+    if conflict == 'grouped':
+        tb.set_temperatures([27, 85])
+        tb.set_variable_values(rail, [1, 1.5]).set_groups([[rail, 'temperature']])
+    else:
+        tb.module.set_supply_voltages([1.2, 1.8], source='vd')
+    opt = Optimizer(tb, VariableSpace({'alias': rail}))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('overlap reached sampling, application or preparation')
+
+    monkeypatch.setattr(opt.space, 'apply', forbidden)
+    monkeypatch.setattr(opt.space, '_sample', forbidden)
+    monkeypatch.setattr(tb, '_prepare_run', forbidden)
+    for operation in (lambda: opt.evaluate({'alias': 2}), lambda: opt.sweep(2)):
+        with pytest.raises(SimulationConfigurationError, match="'rail'.*both a design variable"):
+            operation()
+    assert rail.value == 1
+    assert opt.history == []
+    assert not list(tmp_path.rglob('*.cir'))
+
+
+def test_collection_limits_and_current_ranking(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from silk.circuit.spec_report import CornerResults, SpecReport
+    from tests.test_run_split import _replacement_bench
+
+    tb = _replacement_bench(tmp_path)
+    tb.set_corners(['tt', 'ss'])
+    tb.add_metric('response', lambda ckt: 0)
+    tb.add_spec('minimum', 'response', '>', 2)
+    tb.add_spec('maximum', 'response', '<=', 5)
+    design = Variable('design', value=1, bounds=(1, 3), resolution=0.5)
+    unrelated = Variable('design', value=1, bounds=(1, 3))
+    tb.netlist.sig_sources_dict['vg'].dc = unrelated
+    tb.set_variable_values(unrelated, [1, 2])
+
+    def run_plan(planned, **kwargs):
+        reports = {}
+        for run in planned:
+            gain = 2 if run.corner == 'tt' else 4
+            report = SpecReport('op', 'amp', {'gain': 10, 'response': gain})
+            report.check('minimum', 'response', '>', 2)
+            reports[run.key] = report
+        return CornerResults(reports)
+
+    monkeypatch.setattr(tb, '_run_plan', run_plan)
+    opt = Optimizer(tb, VariableSpace([design]))
+    opt.add_objective('response', reduction='mean').add_constraint(design, min=1.5)
+    record = opt.evaluate({'design': 1.6})
+    assert record['applied_params']['design'] == 1.5
+    assert not record['feasible']
+    assert record['objectives'][0]['value'] == 3
+    snapshot = deepcopy(record)
+    opt.add_constraint('response', min=2, max=5)
+    opt.add_objective(design, reduction='mean', weight=2)
+    assert opt.best is record
+    assert opt.pareto == [record]
+    assert any(not check['passed'] for row in record['conditions'] for check in row['checks'])
+    assert record == snapshot
+    tb.set_corners(['tt'])
+    assert opt.best is None
+    assert opt.pareto == []
+
+
+@pytest.mark.parametrize('conflict', ['grouped', 'supply', 'monte_carlo'])
+def test_suite_validates_later_member_before_applying(
+        tmp_path, monkeypatch, conflict):
+    from silk.exceptions import SimulationConfigurationError
+    from tests.test_run_split import _replacement_bench
+
+    first = _replacement_bench(tmp_path / 'first')
+    second = _replacement_bench(tmp_path / 'second')
+    design = Variable('rail', value=1, bounds=(0, 3))
+    second.netlist.sig_sources_dict['vd'].dc = design * 2
+    if conflict == 'grouped':
+        second.set_temperatures([27, 85])
+        second.set_variable_values(design, [1, 1.5]).set_groups([[design, 'temperature']])
+    elif conflict == 'supply':
+        second.module.set_supply_voltages([1.2, 1.8], source='vd')
+    else:
+        second.set_variable_values(design, [1, 1.5]).set_monte_carlo(n=2)
+    opt = Optimizer({'first': first, 'later': second}, VariableSpace([design]))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('invalid suite reached application, sampling or preparation')
+
+    monkeypatch.setattr(opt.space, 'apply', forbidden)
+    monkeypatch.setattr(opt.space, '_sample', forbidden)
+    monkeypatch.setattr(first, '_prepare_run', forbidden)
+    for operation in (lambda: opt.evaluate({'rail': 2}), lambda: opt.sweep(2)):
+        with pytest.raises(SimulationConfigurationError, match='both a design variable'):
+            operation()
+    assert opt.history == []
+    assert not list(tmp_path.rglob('*.cir'))
+
+
+def test_suite_limit_qualification_and_feasible_shape(tmp_path, monkeypatch):
+    from silk.circuit.spec_report import CornerResults, SpecReport
+    from tests.test_run_split import _replacement_bench
+
+    left = _replacement_bench(tmp_path / 'left')
+    right = _replacement_bench(tmp_path / 'right')
+    design = Variable('reading', value=2, bounds=(1, 3))
+    foreign = Variable('reading', value=2, bounds=(1, 3))
+    for tb in (left, right):
+        tb.set_corners(['tt', 'ss'])
+        tb.add_metric('reading', lambda ckt: 0)
+        tb.add_metric('offset', lambda ckt: 0)
+        tb.add_spec('floor', 'reading', '>', 1)
+        tb.add_spec('offset is zero', 'offset', '==', 0)
+
+    def run_plan(planned, **kwargs):
+        return CornerResults({run.key: SpecReport(
+            'op', 'amp', {'gain': 10, 'reading': 2 if run.corner == 'tt' else 4, 'offset': 0})
+            for run in planned})
+
+    for tb in (left, right):
+        monkeypatch.setattr(tb, '_run_plan', run_plan)
+    opt = Optimizer({'left': left, 'right': right}, VariableSpace([design]))
+    with pytest.raises(ValueError, match='left.*right'):
+        opt.add_constraint('reading', min=0)
+    with pytest.raises(ValueError, match='left.*right'):
+        opt.add_margin('floor', 1, test='other')
+    with pytest.raises(ValueError, match='design-global'):
+        opt.add_objective(design, test='right')
+    with pytest.raises(ValueError, match='exactly once'):
+        opt.add_constraint(foreign, min=0)
+    assert opt.summary()['objectives'] == []
+    assert len(opt.summary()['constraints']) == 6
+    opt.add_constraint('reading', min=1, test='left')
+    opt.add_constraint(design, min=2)
+    opt.add_margin('floor', 1, test='right')
+    opt.add_objective('reading', test='right').add_objective(design)
+    obs = {'left': {'gain': 10, 'reading': 1, 'offset': 0},
+           'right': {'gain': 10, 'reading': 3, 'offset': 0}}
+    assert opt.feasible(obs, {'reading': 2})
+    assert not opt.feasible(obs, {'reading': 1})
+    with pytest.raises(ValueError, match='missing.*right.*unexpected.*extra'):
+        opt.feasible({'left': obs['left'], 'extra': {}})
+    record = opt.evaluate({})
+    assert not record['feasible']
+    assert record['objectives'][0]['condition'] == {'test': 'right', 'key': 'ss'}
+    assert [row['feasible'] for row in record['conditions']] == [True, True, False, True]
+    assert [limit['test'] for limit in record['constraints']] == [
+        'left', 'left', 'left', 'right', 'right', 'right', None]
+    opt.add_margin('floor', 0.5, test='right')
+    assert opt.best is record
+    right.set_corners(['tt'])
+    assert opt.best is None
+
+
+@pytest.mark.parametrize(('method', 'arguments', 'keywords', 'message'), [
+    ('add_objective', ('gain',), {'percentile': True}, 'percentile'),
+    ('add_objective', ('gain',), {'percentile': 100.1}, 'percentile'),
+    ('add_objective', ('gain',), {'sigma': float('inf')}, 'sigma'),
+    ('add_objective', ('gain',), {'statistic': 'mean', 'sigma': 1}, 'only one'),
+    ('add_objective', ('gain',), {'statistic': 'yield'}, 'name=None'),
+    ('add_objective', (None,), {'statistic': 'mean'}, 'metric name'),
+    ('add_constraint', ('gain',), {'confidence': .95}, 'yield constraint'),
+    ('add_constraint', (None,), {'statistic': 'yield'}, 'min or max'),
+    ('add_constraint', (None,), {'statistic': 'yield', 'min': .8, 'max': .7}, 'at most'),
+    ('add_constraint', (None,), {'statistic': 'yield', 'min': False}, 'min'),
+    ('add_constraint', (None,), {'statistic': 'yield', 'min': 0, 'confidence': 1}, 'confidence'),
+])
+def test_invalid_optimizer_statistical_options_are_atomic(method, arguments, keywords, message):
+    opt, _ = make_optimizer()
+    before = opt.summary()
+    with pytest.raises((ValueError, TypeError), match=message):
+        getattr(opt, method)(*arguments, **keywords)
+    assert opt.summary() == before
+
+
+def test_statistical_selector_refuses_custom_run_before_applying():
+    from silk.exceptions import MonteCarloError
+
+    opt, var = make_optimizer(metrics={'yield': .7})
+    opt.add_objective('yield')
+    record = opt.evaluate({'sample_bias': 2})
+    assert opt.best is record
+    opt.add_objective(None, statistic='yield', maximize=True)
+    with pytest.raises(MonteCarloError, match='require declared Monte Carlo'):
+        opt.evaluate({'sample_bias': 3})
+    assert var.value == 2
+    assert opt.history == [record]
+    assert opt.best is None
+
+
+@pytest.mark.parametrize('positional', [('yield',), ('yield', .95)])
+def test_optimizer_add_constraint_statistical_arguments_are_keyword_only(positional):
+    opt, _ = make_optimizer()
+    opt.add_constraint('gain', min=1)
+    before = opt.summary()
+    with pytest.raises(TypeError, match='positional'):
+        opt.add_constraint(None, .5, None, *positional)
+    assert opt.summary() == before
+
+
+@pytest.mark.parametrize('archive', [False, True])
+def test_fixed_looks_restore_each_design_and_use_effective_checks(tmp_path, pdk, archive):
+    from silk.optimize import query_results
+    from silk.simulation.variation import Normal
+    from tests._variation_bench import chip
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, .001)}, n=1)
+    tb.set_monte_carlo(4, seed=11, output_mode='new')
+    design = Variable('size', value=1, bounds=(1, 3))
+    tb.add_metric('size_seen', lambda ckt: design.value)
+    tb.add_spec('minimum size', 'size_seen', '>=', 1)
+    path = tmp_path / 'fixed-look.sqlite'
+    opt = Optimizer(tb, VariableSpace([design]), db_path=path if archive else None)
+    opt.add_margin('minimum size', 1)
+    opt.add_constraint(None, statistic='yield', min=1)
+    opt.add_objective('size_seen', statistic='mean')
+
+    low, high = opt.sweep(2, method='grid', sampling='explore', keep=2, sample_counts=(2, 4))
+    assert low['feasible'] is False and high['feasible'] is True
+    assert [row['metrics']['size_seen'] for row in high['conditions']] == [3] * 4
+    assert [row['metrics']['size_seen'] for row in low['conditions'][:2]] == [1] * 2
+    assert high['verification']['monte_carlo'][0]['checks'][0]['target'] == 2
+    assert opt.best is high
+    if archive:
+        rows = query_results(path, optimizer=opt)
+        expected = {
+            (record['id'], condition['key']): condition
+            for record in (low, high)
+            for condition in record['conditions']
+            if condition['status'] == 'success'
+        }
+        assert len(rows) == len(expected)
+        assert {(row['candidate_id'], row['key']) for row in rows} == expected.keys()
+        for row in rows:
+            condition = expected[row['candidate_id'], row['key']]
+            assert row['metrics'] == condition['metrics']
+            assert row['sample_index'] == row['key'][1]
+            assert row['seed'] == condition['seed']
+            assert row['base_seed'] == condition['base_seed']
+            assert row['waveform_status'] == 'deleted'
+        assert not list(tmp_path.rglob('*.raw'))
+
+
+def test_fixed_looks_refuse_changed_declaration_after_an_observed_prefix(tmp_path, pdk):
+    from silk.exceptions import MonteCarloError
+    from silk.simulation.variation import Normal
+    from tests._variation_bench import chip
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, .001)}, n=1)
+    tb.set_monte_carlo(6, seed=11)
+    opt = Optimizer(tb, VariableSpace([Variable('size', value=1, bounds=(1, 3))]))
+
+    def strategy(history, remaining, *, budget, seed):
+        if budget['look_index'] == 1:
+            tb.set_monte_carlo(8, seed=11)
+        return [row['work_key'] for row in remaining]
+
+    with pytest.raises(MonteCarloError, match='declarations changed'):
+        opt.evaluate({'size': 2}, sampling=strategy, sample_counts=(2, 4, 6))
+    record, = opt.history
+    assert record['coverage']['planned'] == 6 and record['coverage']['executed'] == 2
+    assert [row['key'] for row in record['coverage']['missing']] == [('tt', i) for i in range(2, 6)]
+
+
+def _checked_archive_bench(folder, *, fixed_load=2000, selected=None):
+    from silk.elements import elements
+    from tests.circuit.test_selected_testbench import leaf, root
+
+    dut, bench = leaf(folder)
+    bias = Variable('bias', value=1000, bounds=(500, 2000))
+    rail = Variable('rail_v', value=0.5, bounds=(0.25, 1.0))
+    dut.update_element('r', ['value'], [bias])
+    dut.add(elements.resistor('fixed', p='out', n='vss', value=fixed_load))
+    bench.netlist.sig_sources_dict['rail'].dc = rail
+    bench.set_variable_values(rail, [0.25, 0.75])
+    dut.simulator = 'behavioral'
+    top = None
+    if selected is not None:
+        top = root(folder)
+        top.add_module(dut, 'low', out='a', vss='0')
+        top.add_module(dut, 'high', out='b', vss='0')
+        bench = top.get_test('step', instance=selected)
+    return dut, top, bench, bias, rail
+
+
+def test_measurement_fingerprint_revalidates_definition_payload(tmp_path):
+    from copy import deepcopy
+
+    from silk.db.identity import _fingerprint_structure, validate_structure_payload
+    from silk.db.structure_tracker import snapshot_structure
+    from silk.exceptions import EvidenceMismatchError
+
+    dut, _, bench, _, _ = _checked_archive_bench(tmp_path)
+    try:
+        scheme, digest, structure = snapshot_structure(bench.netlist)
+        expected = {name: definition['hash'] for name, definition in structure['modules'].items()}
+        assert validate_structure_payload(scheme, digest, structure) == expected
+
+        forged = deepcopy(structure)
+        definition = next(iter(forged['modules'].values()))
+        definition['passives'][0]['value'] = 999
+        # The root v4 digest uses the supplied module hashes. Validation
+        # recomputes those hashes from the corresponding definition bodies.
+        assert _fingerprint_structure(forged)[0].digest == digest
+        with pytest.raises(EvidenceMismatchError, match='Stored module hash'):
+            validate_structure_payload(scheme, digest, forged)
+    finally:
+        dut.close()
+
+
+@pytest.mark.parametrize('selected', [None, 'low'])
+def test_checked_optimizer_read_restores_archived_design_and_conditions(
+        tmp_path, monkeypatch, selected):
+    from silk.circuit.module_test import ModuleTestbench
+    from silk.optimize import query_results
+
+    source = _checked_archive_bench(tmp_path / 'source', selected=selected)
+    rebuilt = _checked_archive_bench(tmp_path / 'rebuilt', selected=selected)
+    _, _, bench, bias, rail = source
+    rebuilt_dut, rebuilt_top, rebuilt_bench, rebuilt_bias, rebuilt_rail = rebuilt
+    path = tmp_path / 'measurements.sqlite'
+    design_path = tmp_path / 'design.sqlite'
+    rebuilt_root = rebuilt_top if rebuilt_top is not None else rebuilt_dut
+    rebuilt_root._db_path = design_path
+    opt = Optimizer(bench, VariableSpace([bias]), db_path=path)
+    fresh_opt = Optimizer(rebuilt_bench, VariableSpace([rebuilt_bias]))
+
+    def refuse_runtime(*args, **kwargs):
+        pytest.fail('Checked read must not prepare or simulate a run')
+
+    try:
+        opt.evaluate({'bias': 700})
+        opt.evaluate({'bias': 1500})
+        rebuilt_root.create_circuit_version()
+        design_bytes = design_path.read_bytes()
+        monkeypatch.setattr(ModuleTestbench, '_prepare_run', refuse_runtime)
+        monkeypatch.setattr(ModuleTestbench, '_simulate_run', refuse_runtime)
+        before = sorted(tmp_path.rglob('*'))
+        rows = query_results(path, optimizer=opt)
+        assert query_results(path, optimizer=fresh_opt) == rows
+        assert sorted(tmp_path.rglob('*')) == before
+        assert design_path.read_bytes() == design_bytes
+        assert bias.value == 1500 and rebuilt_bias.value == 1000
+        assert rail.value == rebuilt_rail.value == 0.5
+        assert not fresh_opt.history
+        assert [row['metrics']['level'] for row in rows] == pytest.approx(
+            [0.25, 0.75, 0.25, 0.75])
+        assert rows[0]['variables'] == [['rail_v', 0.25]]
+        assert rows[0]['key'] == ('tt', None, None, (('rail_v', 0.25),))
+        assert len({row['structure_hash'] for row in rows}) == 4
+    finally:
+        for dut, top, *_ in (source, rebuilt):
+            if top is not None:
+                top.close()
+            dut.close()
+
+
+@pytest.mark.parametrize(
+    ('change', 'message'),
+    [('fixed', r'parameter high\.fixed\.value'), ('variable', r'variable binding design\.bias'),
+     ('placement', 'placement.*low'), ('pin', r'connection low\.out'),
+     ('bench', 'added passive injected')],
+)
+def test_checked_optimizer_read_names_circuit_mismatch(tmp_path, change, message):
+    from silk.elements import elements
+    from silk.exceptions import EvidenceMismatchError
+    from silk.optimize import query_results
+
+    source = _checked_archive_bench(tmp_path / 'source', selected='low')
+    rebuilt = _checked_archive_bench(
+        tmp_path / 'rebuilt', fixed_load=3000 if change == 'fixed' else 2000,
+        selected='high' if change == 'placement' else 'low')
+    _, _, bench, bias, _ = source
+    _, rebuilt_top, rebuilt_bench, rebuilt_bias, _ = rebuilt
+    if change == 'pin':
+        rebuilt_top.connect_module('low', out='rewired')
+    if change == 'bench':
+        rebuilt_bench.netlist.add(elements.resistor('injected', p='out', n='0', value=1000))
+    path = tmp_path / 'measurements.sqlite'
+    opt = Optimizer(bench, VariableSpace([bias]), db_path=path, archive_waveforms=True)
+    if change == 'variable':
+        # Same current value and same name, but the optimizer owns a
+        # different knob from the one bound in the circuit.
+        rebuilt_bias = Variable('bias', value=1000, bounds=(500, 2000))
+    fresh_opt = Optimizer(rebuilt_bench, VariableSpace([rebuilt_bias]))
+
+    try:
+        opt.evaluate({'bias': 1000})
+        with pytest.raises(EvidenceMismatchError, match=message):
+            query_results(path, optimizer=fresh_opt)
+        assert len(query_results(path)) == 2
+        assert not fresh_opt.history
+    finally:
+        for dut, top, *_ in (source, rebuilt):
+            top.close()
+            dut.close()

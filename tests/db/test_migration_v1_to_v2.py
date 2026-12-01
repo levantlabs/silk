@@ -390,8 +390,8 @@ def test_corrupt_group_abort_is_actionable_and_atomic(tmp_path, v1_fixture):
 
 def test_corrupt_group_abort_names_every_offending_group(tmp_path, v1_fixture):
     """Two independently corrupted groups must BOTH be named in one error —
-    the abort is not first-bad-row-wins (reviewer NOTE, accepted design §7
-    step 5). version_a/'tt' has 2 rows (cross-row temperature divergence);
+    the migration reports all invalid groups.
+    version_a/'tt' has 2 rows (cross-row temperature divergence);
     version_b/'tt' has only 1 row, so it is corrupted via the
     unsupported-structure-scheme path instead, which fires regardless of
     group size — together they prove both corruption paths are aggregated,

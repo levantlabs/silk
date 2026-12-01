@@ -366,7 +366,7 @@ circuits and saved quantities.
 
 | Item | Status |
 |---|---|
-| Op-table `gmbs`, `ft` and capacitance columns | **Xyce limit**: Xyce exposes only `id`, `vgs`, `vds`, `vbs`, `vth`, `vdsat`, `gm` and `gds` (`XYCE_OP_CAPABILITY`), so these cells are holes by design. Capture works on Xyce with `Op()` as the only declared analysis; see [operating-point.md](operating-point.md#xyce-support) |
+| Op-table `gmbs`, `ft` and capacitance columns | **Silk support on Xyce**. The global capability set (`XYCE_OP_CAPABILITY`) limits candidates to `id`, `vgs`, `vds`, `vbs`, `vth`, `vdsat`, `gm` and `gds`. Each device's declarations and backend mappings further restrict availability. The listed columns remain unavailable. Capture works on Xyce with `Op()` as the only declared analysis; see [operating-point.md](operating-point.md#xyce-support) |
 | Transient noise | **Xyce limit**: there is no transient noise source |
 | More than one analysis in one deck | **Xyce limit**: silk refuses at emission with `SimulationError`; split into separate tests |
 | Monte Carlo / statistics | Xyce sample decks emit `.SAMPLING useExpr=true`; Xyce refuses `set_mismatch(False)` on a block. Random expressions return the mean unless `.SAMPLING useExpr=true` is present |
@@ -400,9 +400,10 @@ See [the generator contract](codegen-contract.md#submodules).
 
 | # | Issue | Notes |
 |---|-------|-------|
-| P1 | **GF180MCU and SG13G2 are preview/catalog integrations** | Their manifests, device catalogs, corner/include assembly, and unit conversion remain available. They are not release-validated simulation targets: GF180MCU and SG13G2 have optional integration profiles. SG13G2 transistor simulation is limited to MOSFETs and needs compiled OSDI plugins and ngspice ≥ 44; ngspice 42 cannot load those plugins. Only sky130 is exercised by the release-gating SPICE profile. `silk.pdk.available()` means “registered catalog,” and a doctor's `[ ok ] pdk ...` means “installed files found”; neither is a broader support guarantee. |
-| P2 | **sky130 MOS geometry support is partial** | The nine ordinary MOS families accept optional `nf` (total `w`, finger width `w/nf`) and derive read-only `mult=m` when `m` differs from 1. ESD and 20 V families retain their previous interfaces. `ad/as/pd/ps/nrd/nrs/sa/sb/sd` remain unsupported; ordinary 1.8 V NMOS and PMOS wrappers default `ad`, `as`, `pd` and `ps` to zero, underestimating junction capacitance and making timing optimistic relative to a circuit with its junction geometry included. Gate-edge junction capacitance remains modelled, and extended-drain wrappers can supply internal junction geometry. The W·L·m layout estimate does not model fingers or diffusion. The GF180MCU catalog declares `nf`; SG13G2 declares `ng`. Explicit `nf` adds ngspice `wnflag=1` only if the caller has not set it; the option affects other multifinger devices in the deck. Xyce refuses `nf>1` or unprovable counts because it bins by total width. Existing `m>1` decks have deliberately changed mismatch spread through derived `mult` (see the changelog). |
+| P1 | **GF180MCU, SG13G2 and ASAP7 are preview/catalog integrations** | Their manifests, device catalogs, corner/include assembly, and unit conversion remain available. They are not release-validated simulation targets: All three have optional integration profiles. SG13G2 transistor simulation is limited to MOSFETs and needs compiled OSDI plugins and ngspice ≥ 44; ngspice 42 cannot load those plugins. Only sky130 is exercised by the release-gating SPICE profile. `silk.pdk.available()` means “registered catalog,” and a doctor's `[ ok ] pdk ...` means “installed files found”; neither is a broader support guarantee. |
+| P2 | **sky130 MOS junction geometry is estimated** | The nine ordinary MOS families estimate omitted `ad`, `as`, `pd` and `ps` using a shared-diffusion approximation from `w/nf`. These electrical inputs can change junction capacitance and timing. Use explicit geometry from a physical design when available, or load with `junction_geometry='pdk_default'` to use the model defaults. Extended-drain models can supply internal geometry. The junction geometry approximation excludes contacts, dummies, resistance and stress. The separate layout estimate uses catalog footprint rules by default or W·L·m times an explicit `packing_factor`. Explicit `nf` adds ngspice `wnflag=1` only if the caller has not set it. Xyce refuses `nf>1` or unprovable counts because it bins by total width. |
 | P3 | **sky130 res_hpo simulates with no voltage dependence** | The installed `res_high_po` model sets `p2`, `q2`, `p3`, `q3`, `sw_et` and `isnoisy` on its resistor models. ngspice 42 and Xyce 7.10 do not support these parameters and ignore them, with run-log warnings such as `unrecognized parameter (sw_et) - ignored` (ngspice) and `No model parameter P2 found for model RHEAD_MODEL of type R, parameter ignored` (Xyce). In measured sweeps on ngspice 42 and Xyce 7.10, a `res_hpo` with `w=1 l=10` (µm) reads the same 3550.44 Ω from 0.5 V to 5 V across the device; on ngspice 42, a `res_xhpo` of the same dimensions changes from 21218.55 Ω to 20800.63 Ω (about 2 percent) over that range. The warnings come from the PDK model and the simulator; silk passes the device through unchanged. A design that depends on the voltage coefficient of a `res_hpo` resistor is not checked by these simulations. |
+| P4 | **ASAP7 model availability and multiplicity** | Use the converted IIC-OSIC-TOOLS libraries. The 2026.11 image uses BSIM-CMG 111.2.1 for ngspice and Xyce uses its built-in 107 model. Silk refuses `m > 1` before launch on ngspice and Xyce. The ngspice plug-in reports per-copy operating points. The Xyce wrapper drops multiplicity. Size with `nfin`. Regions can stay unclassified when bias or saturation voltages are unavailable. [Installation and caveats](installing-the-pdk.md#asap7-iic-osic-tools-models), [manifest decisions](../silk/pdk/data/asap7.pdk.yaml), [device catalog decisions](../silk/pdk/data/asap7_device_details.yaml) |
 
 ## Database tracking
 
@@ -462,6 +463,11 @@ than emitting a different signal. Select ngspice 42 with `SILK_NGSPICE_BIN`, or
 use explicit PWL points. SG13G2 benches can use AM with a compatible newer
 ngspice, but SFFM remains unavailable there. Xyce retains the restrictions in
 the table above.
+
+`export_source_schema()` publishes these restrictions under each waveform's
+`simulator_support`, including exact SFFM version tokens, AM phase conditions
+and Xyce limits. Behavioral transient/DC availability is expressed by an
+analysis condition in the same entry shape.
 
 Phases are in degrees and SFFM modulation depth is in radians. Negative delays
 and unresolved arithmetic needed to infer a waveform initial value raise
@@ -741,24 +747,20 @@ Placed modules are live references. Injecting into a child before
 or after placement affects the parent's next netlist and its testbenches'
 next runs. Re-inject or rebuild explicitly when the layout estimate changes.
 
-`inject_parasitics(mode='rc')` adds a lumped RC **loading branch**. All
-original terminals remain on the original net. R connects that net to a new
-midpoint; C/2 connects each of those nodes to `return_net` (default global
-ground `'0'`). The return net itself gets no branch. Only recorded injected
-objects are removed on re-injection; unrelated nets remain. Only the added R and
-second capacitor touch the midpoint. It does not insert resistance between
-original terminals or model DC wire drop, branch-specific RC, or routed
-inter-terminal delay. The OTA bandwidth demonstration verifies added loading.
-
-`c_only` adds one lumped shunt capacitor with unchanged original connections
-and no resistor or midpoint. It is useful for first-order capacitive-loading
-estimates; neither mode offers signoff or extracted-layout accuracy. See the
-[exact injection network and units](api-reference.md#inject_parasiticsmodule-estimate-moderc---none).
-
-Connectivity (`Net.pins` / `PortBinding`), signed per-pin current summaries
-with vector provenance, conservative net current aggregates, and
-`HalfCircuit`-matched estimates are available. Injection does not choose a physical branch topology, map terminals
-to separate RC nodes, or distribute RC between terminals.
+`inject_parasitics()` defaults to `mode='c_only'` and adds one shunt capacitor
+per non-reference net using the estimate’s recorded return. Captures and older
+reports with unavailable capacitance evidence cannot be injected, even in
+historical replay. The original terminal connections remain intact and
+re-injection replaces only recorded objects. Checked injection verifies
+the authored circuit and effective routing models and files. Current
+annotations, manually chosen boxes, matching policy and arbitrary callbacks
+fall outside these checks. The estimate remains a statistical approximation.
+Verifying its inputs gives no proof of extracted physical layout.
+`mode='rc'` is refused because
+zero-order estimates lack placement-based endpoints. Strip resistance in a
+report is a per-net estimate. Modeling DC drop, branch-specific resistance
+and routed delay requires an interconnect topology. See the
+[injection API](api-reference.md#inject_parasiticsmodule-estimate-moderc---none).
 
 ## Monte Carlo
 

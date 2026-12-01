@@ -682,6 +682,7 @@ def test_ideal_source_spec_is_refused(kind, nets):
 
 def test_elements_schema_export_stays_byte_identical():
     # Repinned for TASK-475: additive integer source parameter kinds.
+    # Waveform entries now include simulator_support.
     # Pre-existing source entries are separately checked byte-for-byte.
     import hashlib
     import json
@@ -698,7 +699,7 @@ def test_elements_schema_export_stays_byte_identical():
     ).hexdigest()
     # TASK-535: sine voffset now defaults to 0; other schema fields are frozen.
     assert digest == (
-        '6a6a72d8560db820e0cdec002895c2338fdf8d8c0c6802a6211dc0b3997adbcb'
+        '41230e33da468c7311a90c0e08e78df4ba286bf281052c5635941d83357b68c7'
     )
 
 
@@ -793,3 +794,28 @@ def test_generated_source_numeric_precision(testbench, entry, expected):
         assert list(source.pwl.points) == [(0.0, 0.0), (1.23456789e-9, 123456789.123)]
     else:
         assert source.gain == 123456789.123
+
+
+@pytest.mark.parametrize('direct', [False, True])
+def test_numpy_source_values_build_as_native_scalars(tmp_path, direct):
+    import numpy as np
+    from silk.codegen.generator import CircuitSpec, SourceSpec
+
+    waveform = {'type': 'Pulse', 'params': {
+        'v1': np.int16(0), 'v2': np.float32(.3), 'td': np.float32(2e-9),
+        'tr': 1e-9, 'tf': 1e-9, 'pw': 10e-9, 'per': 20e-9}}
+    entry = {'type': 'VoltageSource', 'instance': 'pulse', 'positive': 'out',
+             'negative': 'gnd', 'waveform': waveform, 'ac': np.float16(.5)}
+    spec = dict(circuit_name='wave', output_dir=str(tmp_path), ports={})
+    if direct:
+        source = SourceSpec(**entry)
+        spec = CircuitSpec(**spec, sources=[source])
+    else:
+        spec['sources'] = [entry]
+    namespace = {}
+    exec(compile(Generator().generate(spec), '<generated>', 'exec'), namespace)
+    pulse = namespace['mod'].sig_sources_dict['pulse']
+    assert type(pulse.ac) is float and pulse.ac == .5
+    assert type(pulse.pulse.v2) is float and pulse.pulse.v2 == .3
+    assert pulse.pulse.td == 2e-9
+    assert isinstance(waveform['params']['v2'], np.float32)

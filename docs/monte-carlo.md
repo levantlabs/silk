@@ -232,6 +232,14 @@ still apply. Aggregate measurement attribution keeps a physical corner string.
 string for corner-only results.
 
 `yield_by_point()` maps each point to its per-spec fraction and Wilson interval.
+
+For design optimization, the [Optimizer](optimizer.md#monte-carlo-scores-and-joint-yield)
+can count checks that pass together per sample and apply exact one-sided
+confidence bounds with a search-wide allocation. Select `process`,
+`mismatch` or `both` on `set_monte_carlo()` as usual. Confidence-bearing
+searches require fresh declared streams. Rerunning a declared seed
+reproduces its sample identities.
+
 **Every point must meet `min_yield`**, including each corner of a corner-only
 campaign. A good point cannot hide a bad one. `yield_fraction()` remains pooled:
 it counts passing point/sample evaluations over all planned evaluations,
@@ -370,14 +378,10 @@ Use `tb.set_monte_carlo(200, seed=1, output_mode='new')` (or the one-off
 campaigns with `variation='both'`. `output_mode` accepts `'overwrite'` and `'new'`; other
 values raise `ValueError`.
 
-**Optimization:** `Optimizer.evaluate()` and
-`Optimizer.sweep()` refuse a bench declaring `set_monte_carlo(...)` with
-`NotSupportedError` before any point is applied, deck is written or simulation
-launches. They consume one report per point, not Monte Carlo collections.
-Declared `set_corners(...)` collections are refused too, even for one corner.
-Clear the declarations with `set_monte_carlo(None)` / `set_corners(None)` /
-`set_temperatures(None)` / `set_supply_voltages(None)`, including inherited
-declarations, to optimize ordinary runs. Yield optimization is not supported.
+**Optimization:** `Optimizer` accepts native deterministic and Monte Carlo
+plans declared on a test. See
+[Monte Carlo scores and joint yield](optimizer.md#monte-carlo-scores-and-joint-yield)
+for sample scoring, yield constraints and confidence rules.
 
 ## Several samples in one ngspice process
 
@@ -689,3 +693,34 @@ files on disk are unchanged. silk does **not** read or fingerprint model-file
 contents, and an in-place edit of a model file is outside this guarantee.
 Put updated models at a different path or section so the guard detects the
 change. Replay does not archive simulator or model files.
+
+
+## Optimizer run budgets
+
+The optimizer's budget counts primary condition and sample attempts. A
+declaration with `samples_per_process > 1` reserves one fallback attempt per
+sample even when execution uses fewer simulator processes. A retry retains the
+sample's identity and contributes only its original statistical trial.
+Worst-first ordering moves complete condition groups and preserves their
+original sample order and seeds. See [optimizer run budgets and condition
+order](optimizer.md#preview-run-budgets-and-condition-order).
+
+
+### Optimizer exploration
+
+By default, explore and callable sampling run every declared Monte Carlo
+sample at each selected point using the original indices and seeds.
+Survivor completion adds the remaining requested points to the same
+invocation and retains the earlier observations. Strict confidence allocates
+error across all admitted designs and full target points. The number of
+survivors and their initial subsets leave that allocation fixed. Partial
+target coverage cannot certify a candidate. See the
+[optimizer exploration controls](optimizer.md#explore-conditions-before-completing-candidates).
+
+With [fixed looks](optimizer.md#escalate-monte-carlo-samples-at-fixed-looks),
+`sample_counts` reuses measured prefixes within one optimizer invocation.
+Strict confidence divides each asserted tail's allocation across all
+declared looks, including any skipped looks. An independent confidence
+invocation requires fresh samples. Ordinary `MonteCarloResults` statistics,
+JSON output and Wilson interval methods continue to use their existing
+contracts.

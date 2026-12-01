@@ -1,11 +1,8 @@
 """Fail-loud device parameter validation on the factory path.
 
-2026-08-23 review finding, verified: ``pdk.nmos1p8('m1', ..., m=1.5, w=-1,
-l=0)`` was written verbatim into the simulation deck — ``AnalogElement.
-validate()`` is a no-op and nothing on the factory emission path checked the
-catalog's minval/maxval/integer constraints (only the legacy ``add_element``
-path even warned). Decision (owner, 2026-08-23): raise at netlist-emission
-time, i.e. in ``to_spice()``, the moment the deck line is produced.
+The factory checks the catalog's minval, maxval and integer constraints
+in ``to_spice()`` before producing a deck line. For example,
+``pdk.nmos1p8('m1', ..., m=1.5, w=-1, l=0)`` fails validation at emission.
 
 Scope pins:
 * only CALLER-supplied values are checked — a catalog default is the PDK

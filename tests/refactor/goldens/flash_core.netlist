@@ -2,15 +2,15 @@
 *** subckt definition for comparator
 .subckt comparator vdd vss vbias vinp vinn vout 
 *** M1.  Connections = ['d', 'g', 's', 'b'].
-XMM1 nd1 vinp tail vss sky130_fd_pr__nfet_01v8 m=1 w=2 l=0.5
+XMM1 nd1 vinp tail vss sky130_fd_pr__nfet_01v8 m=1 w=2 l=0.5 ad=0.58 as=0.58 pd=4.58 ps=4.58
 *** M2.  Connections = ['d', 'g', 's', 'b'].
-XMM2 vout vinn tail vss sky130_fd_pr__nfet_01v8 m=1 w=2 l=0.5
+XMM2 vout vinn tail vss sky130_fd_pr__nfet_01v8 m=1 w=2 l=0.5 ad=0.58 as=0.58 pd=4.58 ps=4.58
 *** M3.  Connections = ['d', 'g', 's', 'b'].
-XMM3 nd1 nd1 vdd vdd sky130_fd_pr__pfet_01v8 m=1 w=4 l=0.5
+XMM3 nd1 nd1 vdd vdd sky130_fd_pr__pfet_01v8 m=1 w=4 l=0.5 ad=1.16 as=1.16 pd=8.58 ps=8.58
 *** M4.  Connections = ['d', 'g', 's', 'b'].
-XMM4 vout nd1 vdd vdd sky130_fd_pr__pfet_01v8 m=1 w=4 l=0.5
+XMM4 vout nd1 vdd vdd sky130_fd_pr__pfet_01v8 m=1 w=4 l=0.5 ad=1.16 as=1.16 pd=8.58 ps=8.58
 *** M5.  Connections = ['d', 'g', 's', 'b'].
-XMM5 tail vbias vss vss sky130_fd_pr__nfet_01v8 m=1 w=4 l=1
+XMM5 tail vbias vss vss sky130_fd_pr__nfet_01v8 m=1 w=4 l=1 ad=1.16 as=1.16 pd=8.58 ps=8.58
 .ends
 .subckt flash_core vin vref vbias vdd vss out0 out1 out2 
 *** Rlad0.  Connections = ['p', 'n'].

@@ -511,10 +511,11 @@ def test_bad_behavioral_standalone_still_raises(behavioral_tests, route, monkeyp
     assert str(caught.value) == unportable_ground_port_message('helper', 'gnd')
 
 
+@pytest.mark.parametrize('route', ['walk', 'standalone', 'suite'])
 @pytest.mark.parametrize('boundary', ['resolution', 'planning'])
 @pytest.mark.parametrize('workers', [1, 2])
 def test_behavioral_preflight_configuration_error_propagates(
-        behavioral_tests, monkeypatch, boundary, workers):
+        behavioral_tests, monkeypatch, boundary, workers, route):
     from silk import Variable
     from silk.simulation.behavioral_backend import BehavioralBackend
     from silk.simulation import _behavioral_variation
@@ -536,12 +537,24 @@ def test_behavioral_preflight_configuration_error_propagates(
         bad.set_variable_values(Variable('knob', value=1), [1, 2])
         monkeypatch.setattr(bad, '_plan_runs', refuse)
     with pytest.raises(ConfigurationError, match='preflight setup refusal'):
-        top.run_all_tests(n_workers=workers)
+        if route == 'standalone':
+            from silk.circuit.modules_testbench import _check_process_sources
+
+            _check_process_sources((), standalone=bad)
+        elif route == 'suite':
+            from silk import Optimizer, VariableSpace
+
+            opt = Optimizer({'early': good, 'late': bad}, VariableSpace([Variable('x', value=1)]))
+            opt.evaluate({}, n_workers=workers)
+        else:
+            top.run_all_tests(n_workers=workers)
     assert calls == []
 
 
+@pytest.mark.parametrize('route', ['walk', 'suite', 'selected'])
 @pytest.mark.parametrize('workers', [1, 2])
-def test_behavioral_conflicts_after_unresolvable_test(behavioral_tests, tmp_path, workers):
+def test_behavioral_conflicts_after_unresolvable_test(
+        behavioral_tests, tmp_path, workers, route):
     from silk.simulation.variation import Normal
     from silk.exceptions import VariationError
 
@@ -565,8 +578,22 @@ def test_behavioral_conflicts_after_unresolvable_test(behavioral_tests, tmp_path
         helper.set_behavioral_model(model, execution='vector', params={
             'offset': Normal(0, sigma, variation='process', name='shared')})
         tb.netlist.add_module(helper, 'process', nets={'a': 'a', 'y': 'helper_y'})
-    with pytest.raises(VariationError, match='shared.*block.good.*block.later'):
-        top.run_all_tests(n_workers=workers)
+    if route == 'walk':
+        with pytest.raises(VariationError, match='shared.*block.good.*block.later'):
+            top.run_all_tests(n_workers=workers)
+    else:
+        from silk import Optimizer, Variable, VariableSpace
+
+        design = Variable('design', value=1, bounds=(1, 2))
+        if route == 'selected':
+            selections = {e.test_name: e.test for e in top.list_test_entries()}
+            good, bad, later = (selections[tb.test_name] for tb in (good, bad, later))
+        opt = Optimizer({'early': good, 'unresolvable': bad, 'late': later},
+                        VariableSpace([design]))
+        with pytest.raises(VariationError, match='shared.*early.*late'):
+            opt.evaluate({'design': 2}, n_workers=workers)
+        assert design.value == 2
+        assert opt.history == []
     assert calls == []
 
 
@@ -594,3 +621,54 @@ def test_behavioral_plain_value_error_is_per_test(behavioral_tests, monkeypatch,
     assert failure.error_type == 'ValueError'
     assert failure['error'] == 'resolution could not use this value'
     assert len(calls) >= 2  # both preflight and the normal run path
+
+
+@pytest.mark.parametrize('behavioral_tests', [False], indirect=True)
+def test_suite_process_preflight_uses_candidate_and_group_rows(behavioral_tests, monkeypatch):
+    from silk import Optimizer, Variable, VariableSpace
+    from silk.exceptions import VariationError
+    from silk.simulation.behavioral_backend import BehavioralBackend
+    from silk.simulation.variation import Normal
+
+    top, good, bad = behavioral_tests
+    design = Variable('design', value=0, bounds=(0, 1))
+    coordinate = Variable('coordinate', value=0, bounds=(0, 1))
+    calls = []
+
+    run_module = BehavioralBackend.run_module
+
+    def track(backend, *args, **kwargs):
+        calls.append('launched')
+        return run_module(backend, *args, **kwargs)
+
+    def modeled(ports, t, params):
+        ports.y.v = ports.a.v + params.offset
+
+    monkeypatch.setattr(BehavioralBackend, 'run_module', track)
+
+    # The two test sources agree for the first grouped row. They also agree
+    # in the second row while the design is zero.
+    for tb, offset, local_sigma in ((good, 0, 0.2), (bad, design * coordinate, 0.3)):
+        helper = Module(None, top.dir_folder, f'{tb.test_name}-process.cir', None,
+                        module_name=f'group_process_{tb.test_name}')
+        helper.define_module_ports({'a': 'in', 'y': 'out'})
+        helper.set_behavioral_model(modeled, execution='vector', params={
+            'offset': Normal(offset, 0.1, variation='process', name='grouped'),
+            'local': Normal(0, local_sigma),
+        })
+        tb.netlist.add_module(helper, 'process', nets={'a': 'a', 'y': 'helper_y'})
+    input_voltage = Variable('input_voltage', value=0.5, bounds=(0, 1))
+    bad.netlist.sig_sources_dict['input'].dc = input_voltage
+    bad.set_variable_values(coordinate, [0, 1])
+    bad.set_variable_values(input_voltage, [0.5, 0.75])
+    bad.set_groups([[coordinate, input_voltage]])
+    opt = Optimizer({'reference': good, 'group': bad}, VariableSpace([design]))
+    matching = opt.evaluate({'design': 0})
+    assert matching['verification']['complete'], matching
+    assert calls
+    calls.clear()
+    with pytest.raises(VariationError, match='grouped.*reference.*group'):
+        opt.evaluate({'design': 1})
+    assert calls == []
+    assert design.value == 1 and coordinate.value == 0
+    assert opt.history == [matching]

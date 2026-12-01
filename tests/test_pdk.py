@@ -406,14 +406,15 @@ class TestBasePDKInit:
         assert 'PDK loaded' in out
         assert 'nmos1p8' in out
 
-    def test_debug_true_prints_raw_config(self, pdk_yaml_path, capsys):
-        """debug=True also prints the raw config_data dict."""
+    def test_debug_true_omits_raw_config(self, pdk_yaml_path, capsys):
+        """Debug summaries omit the decoded device catalog."""
         from silk.pdk.basepdk import BasePDK
 
         BasePDK(pdk_yaml_path, library_location='/fake/lib', debug=True)
         out = capsys.readouterr().out
-        # config_data is a dict; its repr contains 'PDKDevice'
-        assert 'PDKDevice' in out
+        assert 'PDK loaded' in out
+        assert 'PDKDevice' not in out
+        assert 'junctionGeometry' not in out
 
 
 # ---------------------------------------------------------------------------
@@ -844,6 +845,254 @@ def test_yaml_loader_selection(monkeypatch):
     assert loaders[0].__bases__ == (selected,)
 
 
+def test_shipped_device_symbols_and_categories():
+    from pathlib import Path
+    import yaml
+
+    from silk import export_schema, load_pdk
+
+    expected = {
+        'asap7_device_details.yaml': {
+            'nmos_lvt': ('NFet', 'transistor'),
+            'nmos_rvt': ('NFet', 'transistor'),
+            'nmos_slvt': ('NFet', 'transistor'),
+            'nmos_sram': ('NFet', 'transistor'),
+            'pmos_lvt': ('PFet', 'transistor'),
+            'pmos_rvt': ('PFet', 'transistor'),
+            'pmos_slvt': ('PFet', 'transistor'),
+            'pmos_sram': ('PFet', 'transistor'),
+        },
+        'gf180mcu_device_details.yaml': {
+            'cap_mim_1f0': ('Capacitor', 'passive'),
+            'cap_mim_1f5': ('Capacitor', 'passive'),
+            'cap_mim_2f0': ('Capacitor', 'passive'),
+            'cap_nmos3p3': ('Capacitor', 'passive'),
+            'cap_nmos3p3_b': ('Capacitor', 'passive'),
+            'cap_nmos6p0': ('Capacitor', 'passive'),
+            'cap_nmos6p0_b': ('Capacitor', 'passive'),
+            'cap_pmos3p3': ('Capacitor', 'passive'),
+            'cap_pmos3p3_b': ('Capacitor', 'passive'),
+            'cap_pmos6p0': ('Capacitor', 'passive'),
+            'cap_pmos6p0_b': ('Capacitor', 'passive'),
+            'diode_dw2ps': ('Diode', 'diode'),
+            'diode_nd2ps_3p3': ('Diode', 'diode'),
+            'diode_nd2ps_6p0': ('Diode', 'diode'),
+            'diode_nw2ps_3p3': ('Diode', 'diode'),
+            'diode_nw2ps_6p0': ('Diode', 'diode'),
+            'diode_pd2nw_3p3': ('Diode', 'diode'),
+            'diode_pd2nw_6p0': ('Diode', 'diode'),
+            'diode_pw2dw': ('Diode', 'diode'),
+            'diode_schottky': ('Diode', 'diode'),
+            'nmos3p3': ('NFet', 'transistor'),
+            'nmos3p3_dss': ('NFet', 'transistor'),
+            'nmos6p0': ('NFet', 'transistor'),
+            'nmos6p0_dss': ('NFet', 'transistor'),
+            'nmos6p0_nvt': ('NFet', 'transistor'),
+            'npn_05x05': ('BJT_NPN4T', 'transistor'),
+            'npn_0p54x02': ('BJT_NPN4T', 'transistor'),
+            'npn_0p54x04': ('BJT_NPN4T', 'transistor'),
+            'npn_0p54x08': ('BJT_NPN4T', 'transistor'),
+            'npn_0p54x16': ('BJT_NPN4T', 'transistor'),
+            'npn_10x10': ('BJT_NPN4T', 'transistor'),
+            'pmos3p3': ('PFet', 'transistor'),
+            'pmos3p3_dss': ('PFet', 'transistor'),
+            'pmos6p0': ('PFet', 'transistor'),
+            'pmos6p0_dss': ('PFet', 'transistor'),
+            'pnp_05x05': ('BJT_PNP', 'transistor'),
+            'pnp_05x0p42': ('BJT_PNP', 'transistor'),
+            'pnp_10x0p42': ('BJT_PNP', 'transistor'),
+            'pnp_10x10': ('BJT_PNP', 'transistor'),
+            'res_nplus_s': ('Resistor3T', 'passive'),
+            'res_nplus_u': ('Resistor3T', 'passive'),
+            'res_npolyf_s': ('Resistor3T', 'passive'),
+            'res_npolyf_u': ('Resistor3T', 'passive'),
+            'res_nwell': ('Resistor3T', 'passive'),
+            'res_pplus_s': ('Resistor3T', 'passive'),
+            'res_pplus_u': ('Resistor3T', 'passive'),
+            'res_ppolyf_1k': ('Resistor3T', 'passive'),
+            'res_ppolyf_1k_6p0': ('Resistor3T', 'passive'),
+            'res_ppolyf_2k': ('Resistor3T', 'passive'),
+            'res_ppolyf_2k_6p0': ('Resistor3T', 'passive'),
+            'res_ppolyf_3k': ('Resistor3T', 'passive'),
+            'res_ppolyf_s': ('Resistor3T', 'passive'),
+            'res_ppolyf_u': ('Resistor3T', 'passive'),
+            'res_rm1': ('Resistor', 'passive'),
+            'res_rm2': ('Resistor', 'passive'),
+            'res_rm3': ('Resistor', 'passive'),
+            'res_rm4': ('Resistor', 'passive'),
+            'res_tm11k': ('Resistor', 'passive'),
+            'res_tm30k': ('Resistor', 'passive'),
+            'res_tm6k': ('Resistor', 'passive'),
+            'res_tm9k': ('Resistor', 'passive'),
+        },
+        'sg13g2_device_details.yaml': {
+            'nmos_hv': ('NFet', 'transistor'),
+            'nmos_lv': ('NFet', 'transistor'),
+            'pmos_hv': ('PFet', 'transistor'),
+            'pmos_lv': ('PFet', 'transistor'),
+        },
+        'skywater_130_device_details.yaml': {
+            'cap_mim1': ('Capacitor', 'passive'),
+            'cap_mim2': ('Capacitor', 'passive'),
+            'cap_vpp_11p5x11p7': ('Capacitor3T', 'passive'),
+            'diode_nw': ('Diode', 'diode'),
+            'diode_pwnd': ('Diode', 'diode'),
+            'diode_std': ('Diode', 'diode'),
+            'nmos1p8': ('NFet', 'transistor'),
+            'nmos1p8_lvt': ('NFet', 'transistor'),
+            'nmos20v': ('NFet', 'transistor'),
+            'nmos20v_iso': ('NFet5T', 'transistor'),
+            'nmos20v_native': ('NFet', 'transistor'),
+            'nmos20v_zvt': ('NFet', 'transistor'),
+            'nmos3p3_native': ('NFet', 'transistor'),
+            'nmos5v': ('NFet', 'transistor'),
+            'nmos5v_native': ('NFet', 'transistor'),
+            'nmos_esd': ('NFet', 'transistor'),
+            'npn_11v': ('BJT_NPN4T', 'transistor'),
+            'npn_std': ('BJT_NPN4T', 'transistor'),
+            'pmos1p8': ('PFet', 'transistor'),
+            'pmos1p8_hvt': ('PFet', 'transistor'),
+            'pmos1p8_lvt': ('PFet', 'transistor'),
+            'pmos20v': ('PFet', 'transistor'),
+            'pmos5v': ('PFet', 'transistor'),
+            'pmos_esd': ('PFet', 'transistor'),
+            'pnp_large': ('BJT_PNP', 'transistor'),
+            'pnp_small': ('BJT_PNP', 'transistor'),
+            'res_generic_nd': ('Resistor3T', 'passive'),
+            'res_generic_pd': ('Resistor3T', 'passive'),
+            'res_hpo': ('Resistor3T', 'passive'),
+            'res_iso_pw': ('Resistor3T', 'passive'),
+            'res_xhpo': ('Resistor3T', 'passive'),
+            'varactor_nmos': ('Capacitor3T', 'passive'),
+            'varactor_pmos': ('Capacitor3T', 'passive'),
+        },
+    }
+    expected_mos = {
+        'asap7': {
+            'nmos_lvt', 'nmos_rvt', 'nmos_slvt', 'nmos_sram', 'pmos_lvt', 'pmos_rvt',
+            'pmos_slvt', 'pmos_sram',
+        },
+        'gf180mcu': {
+            'cap_nmos3p3', 'cap_nmos3p3_b', 'cap_nmos6p0', 'cap_nmos6p0_b',
+            'cap_pmos3p3', 'cap_pmos3p3_b', 'cap_pmos6p0', 'cap_pmos6p0_b', 'nmos3p3',
+            'nmos3p3_dss', 'nmos6p0', 'nmos6p0_dss', 'nmos6p0_nvt', 'pmos3p3',
+            'pmos3p3_dss', 'pmos6p0', 'pmos6p0_dss',
+        },
+        'sg13g2': {
+            'nmos_hv', 'nmos_lv', 'pmos_hv', 'pmos_lv',
+        },
+        'sky130': {
+            'nmos1p8', 'nmos1p8_lvt', 'nmos20v', 'nmos20v_iso', 'nmos20v_native',
+            'nmos20v_zvt', 'nmos3p3_native', 'nmos5v', 'nmos5v_native', 'nmos_esd',
+            'pmos1p8', 'pmos1p8_hvt', 'pmos1p8_lvt', 'pmos20v', 'pmos5v', 'pmos_esd',
+            'varactor_nmos', 'varactor_pmos',
+        },
+    }
+
+    data = Path(__file__).resolve().parents[1] / 'silk' / 'pdk' / 'data'
+    terminal_counts = {
+        'NFet': 4, 'PFet': 4, 'NFet5T': 5, 'PFet5T': 5,
+        'Resistor': 2, 'Resistor3T': 3, 'Capacitor': 2, 'Capacitor3T': 3,
+        'Diode': 2, 'BJT_NPN': 3, 'BJT_PNP': 3, 'BJT_NPN4T': 4, 'BJT_PNP4T': 4,
+    }
+    paths = sorted(data.glob('*_device_details.yaml'))
+    assert {path.name for path in paths} == expected.keys()
+
+    for path in paths:
+        with path.open(encoding='utf-8') as stream:
+            devices = yaml.safe_load(stream)
+
+        pairs = expected[path.name]
+        legacy_hints = {name for name, spec in devices.items() if 'schemdraw' in spec}
+        assert not legacy_hints, (path.name, legacy_hints)
+        assert {
+            name: (spec.get('symbol'), spec.get('category'))
+            for name, spec in devices.items()
+            if 'symbol' in spec or 'category' in spec
+        } == pairs
+        assert pairs.keys() == devices.keys()
+        for name in pairs:
+            spec = devices[name]
+            assert terminal_counts[spec['symbol']] == len(spec['pinList']), (path.name, name)
+            keys = list(spec)
+            start = keys.index('PDKDevice') + 1
+            assert keys[start:start + 2] == ['symbol', 'category'], (path.name, name)
+
+        catalog = path.name.removesuffix('_device_details.yaml')
+        if catalog == 'skywater_130':
+            catalog = 'sky130'
+        pdk = load_pdk(catalog)
+        assert {
+            name for name, device in pdk._devices.items()
+            if device._emission_spec.get('mos_derived') is True
+        } == expected_mos[catalog]
+
+        categories = {name: category for name, (_, category) in pairs.items()}
+        schema = export_schema(pdk, include_metadata=False)
+        assert {name: entry['category'] for name, entry in schema.items()} == categories
+        assert all('symbol' not in entry for entry in schema.values())
+
+
+@pytest.mark.parametrize('symbol', ['NFet5T', 'PFet5T'])
+def test_five_terminal_symbol_marks_mos_derived(symbol):
+    from silk.elements._pdk_emission import validate_emission_spec
+
+    spec = {'PDKDevice': 'model', 'symbol': symbol, 'pinList': ['d', 'g', 's', 'b', 'sub']}
+    assert validate_emission_spec('isolated_fet', spec)['mos_derived'] is True
+
+
+@pytest.mark.parametrize('symbol', ['Resistor', 'Unknown', None, '', 3, ['Resistor3T']])
+def test_pdk_rejects_invalid_symbols(tmp_path, symbol):
+    import yaml
+
+    from silk.elements._pdk_emission import validate_emission_spec
+    from silk.exceptions import PDKError
+
+    name = 'custom_resistor'
+    spec = {
+        'PDKDevice': 'model',
+        'symbol': symbol,
+        'pinList': {'a': 'first', 'b': 'second', 'sub': 'substrate'},
+        'paramList': {},
+    }
+    path = tmp_path / 'devices.yaml'
+    path.write_text(yaml.safe_dump({name: spec}), encoding='utf-8')
+    with pytest.raises(ValueError, match=name) as direct:
+        validate_emission_spec(name, spec)
+    with pytest.raises(PDKError, match=name) as loaded:
+        BasePDK(str(path), library_location='/fake')
+    with pytest.raises(ValidationError, match=name):
+        PDKDevice.from_dict(name, spec)
+    assert str(direct.value) in str(loaded.value)
+    message = str(direct.value)
+    assert repr(symbol) in message
+    if symbol == 'Resistor':
+        assert '2 terminals' in message
+        assert all(repr(pin) in message for pin in spec['pinList'])
+    else:
+        assert 'Resistor3T' in message
+        assert 'BJT_PNP4T' in message
+
+
+def test_pdk_loads_device_without_symbol(tmp_path):
+    path = tmp_path / 'devices.yaml'
+    path.write_text(
+        'custom_resistor:\n'
+        '  PDKDevice: model\n'
+        '  pinList: {a: first, b: second, sub: substrate}\n'
+        '  paramList: {}\n',
+        encoding='utf-8',
+    )
+    assert BasePDK(str(path), library_location='/fake').model_names == ['custom_resistor']
+
+
+def test_non_pdk_symbol_bypasses_terminal_validation():
+    from silk.elements._pdk_emission import validate_emission_spec
+
+    spec = {'symbol': 'VSource', 'pinList': ['p', 'n']}
+    assert 'mos_derived' not in validate_emission_spec('ideal_source', spec)
+
+
 def test_yaml_shipped_parser_parity():
     from pathlib import Path
     import yaml
@@ -927,9 +1176,14 @@ def test_yaml_duplicate_refusals(tmp_path, capsys, text):
                 instance.dispose()
     with pytest.raises(PDKError, match='device defined multiple times') as wrapped:
         BasePDK(str(path), library_location='/fake')
-    assert str(caught.value) in str(wrapped.value)
+    mark = caught.value.problem_mark
+    location = f'{path}: line {mark.line + 1}, column {mark.column + 1}'
+    assert location in str(wrapped.value) and 'duplicate key' in str(wrapped.value)
+    assert wrapped.value.__cause__ is None
     assert validate.main(['--yaml', str(path)]) == 1
-    assert str(caught.value) in capsys.readouterr().out
+    diagnostic = capsys.readouterr().out
+    assert location in diagnostic and 'duplicate key' in diagnostic
+    assert str(caught.value) not in diagnostic
 
 
 @pytest.mark.parametrize('site', [
@@ -1020,8 +1274,13 @@ def test_yaml_read_site_malformed_controls(tmp_path, monkeypatch, capsys, site):
         label = '<unicode string>' if site in ('certificate', 'waivers', 'exclusions') else str(path)
         assert exc.problem_mark.name == label
     else:
-        assert str(path) in str(exc)
+        label = path.name if site == 'registry' else str(path)
+        assert label in str(exc)
         assert 'line 2, column 10' in str(exc)
+        if site == 'registry':
+            assert str(path) not in str(exc)
+            assert text.strip().splitlines()[-1] not in str(exc)
+            assert exc.__context__ is None
 
 
 def test_yaml_eof_coordinates():
@@ -1074,3 +1333,100 @@ raise SystemExit(pytest.main(['-q', *sys.argv[1:]]))
                                 env=dict(os.environ, PYTHONPATH=str(root)),
                                 text=True, capture_output=True, timeout=120)
         assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_junction_anchor_is_parsed_once_per_family_without_mutating_data(tmp_path, monkeypatch):
+    import ast
+    import copy
+    from silk.pdk import BasePDK
+    from tests.test_sky130_fingers import _private_junction_spec, _write_private_catalog
+
+    first, second = _private_junction_spec(), _private_junction_spec()
+    second['junctionGeometry'] = first['junctionGeometry']
+    second['paramList']['fins']['default'] = 4
+    path = _write_private_catalog(tmp_path / 'anchor.yaml', {'first_fet': first, 'second_fet': second})
+    assert '&id' in path.read_text() and '*id' in path.read_text()
+
+    from silk.pdk import basepdk
+    original_load = basepdk.yaml.load
+    raw_catalogs = []
+
+    def observe_load(*args, **kwargs):
+        catalog = original_load(*args, **kwargs)
+        raw_catalogs.append((catalog, copy.deepcopy(catalog)))
+        return catalog
+
+    monkeypatch.setattr(basepdk.yaml, 'load', observe_load)
+    original_parse = ast.parse
+    calls = []
+
+    def observe_parse(source, *args, **kwargs):
+        if isinstance(source, str) and kwargs.get('mode') == 'eval':
+            calls.append(source)
+        return original_parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(ast, 'parse', observe_parse)
+    pdk = BasePDK(path, '/dev/null')
+    other = BasePDK(path, '/dev/null')
+    assert len(calls) == 16
+    assert pdk.first_fet._emission_spec is pdk._devices['first_fet']._emission_spec
+    assert pdk.first_fet._emission_spec is not other.first_fet._emission_spec
+    assert pdk.first_fet._emission_spec is not pdk.second_fet._emission_spec
+    pins = dict(d='d', g='g', s='s', b='b', wide=4)
+    assert ' ad=3 ' in pdk.first_fet('m1', **pins).to_spice()
+    assert ' ad=1.5 ' in pdk.second_fet('m2', **pins).to_spice()
+    assert ' ad=3 ' in other.first_fet('m1', **pins).to_spice()
+    assert len(calls) == 16
+    for raw, before in raw_catalogs:
+        assert raw['first_fet']['junctionGeometry'] is raw['second_fet']['junctionGeometry']
+        assert raw == before
+
+
+def test_junction_expression_alias_allows_different_constants(tmp_path):
+    from silk.pdk import BasePDK
+    from tests.test_sky130_fingers import _PRIVATE_FACTOR, _private_junction_spec, _write_private_catalog
+
+    first, second = _private_junction_spec(), _private_junction_spec()
+    second['junctionGeometry']['expressions'] = first['junctionGeometry']['expressions']
+    second['junctionGeometry']['constants'][_PRIVATE_FACTOR]['value'] = 1
+    path = _write_private_catalog(tmp_path / 'alias.yaml', {'first_fet': first, 'second_fet': second})
+    pdk = BasePDK(path, '/dev/null')
+    pins = dict(d='d', g='g', s='s', b='b', wide=4)
+    assert ' ad=3 ' in pdk.first_fet('m1', **pins).to_spice()
+    assert ' ad=6 ' in pdk.second_fet('m2', **pins).to_spice()
+
+
+def test_junction_alias_rejects_merge_keys(tmp_path):
+    from silk.pdk import BasePDK
+    from silk.pdk.basepdk import ValidationError
+
+    path = tmp_path / 'merge.yaml'
+    path.write_text("family: {junctionGeometry: &rule {mode: model, source: private}}\n"
+                    "other: {junctionGeometry: {<<: *rule}}\n")
+    with pytest.raises(ValidationError, match=r'merge.yaml.*line 2, column'):
+        BasePDK(path, '/dev/null')
+
+
+def test_numpy_integer_bounds_keep_unbounded_sentinel(capsys):
+    import numpy as np
+
+    from silk.pdk.basepdk import ParameterConstraint
+
+    constraint = ParameterConstraint(minval=np.int32(-1), maxval=np.int64(-1), value=None)
+    assert constraint.minval == constraint.maxval == '-1'
+    constraint.validate_value(1e6, 'm')
+    assert capsys.readouterr().out == ''
+
+
+@pytest.mark.parametrize('value', [False, True])
+def test_junction_rating_and_numeric_geometry_bool_policy(value):
+    import numpy as np
+
+    from silk.pdk.basepdk import _numeric_or_none, parse_junction_rating
+
+    for scalar in (value, np.bool_(value)):
+        with pytest.raises(TypeError, match='got a bool, expected volts'):
+            parse_junction_rating('Vbs', scalar)
+        assert parse_junction_rating('Vbs', {'min': -1, 'max': scalar}) == (-1., float(value))
+        assert _numeric_or_none(scalar) == (None, False)
+        assert _numeric_or_none(scalar, spice_suffixes=True) == (None, False)

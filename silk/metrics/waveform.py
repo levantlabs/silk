@@ -15,7 +15,7 @@ import numpy as np
 
 from silk.utils._compat import trapezoid
 from silk.signals.base import Signal, _mirror_x
-from silk.signals.schema import metric, AnySignal
+from silk.signals.schema import metric, AnySignal, _complex_reader
 from silk.metrics._guards import (
     _check_nonempty,
     _any_nan,
@@ -328,6 +328,10 @@ def crossings(sig: Signal, *,
     >>> crossings(sig, threshold=0.5, edge='any').tolist()
     [0.5, 1.5]
     """
+    return _crossing_times(sig, threshold, edge, start, end)
+
+
+def _crossing_times(sig, threshold, edge, start, end, *, reader_metric=''):
     _check_nonempty(sig, 'crossings')
     _axis(sig, 'crossings')
     _check_edge(edge, 'crossings')
@@ -339,26 +343,35 @@ def crossings(sig: Signal, *,
     ):
         return np.array([float('nan')])
     return _select_crossings(
-        sig, _magnitude_samples(sig), threshold, edge, None, start, end,
+        sig, _magnitude_samples(sig, reader_metric), threshold, edge, None, start, end,
         metric='crossings', lo=lo, hi=hi, details=_timing_details(sig),
     )
 
 
-def _magnitude_samples(sig: Signal) -> np.ndarray:
-    """Legacy sample reading for time-only metrics."""
-    y = np.asarray(sig.y)
+def _magnitude_y(values) -> np.ndarray:
+    y = np.asarray(values)
     return _nan_safe_transform(y, np.abs) if np.iscomplexobj(y) else y.astype(float)
 
 
-def _samples(sig: Signal, metric: str) -> np.ndarray:
-    """Read samples according to the metric: complex, magnitude, or ordered real."""
+def _magnitude_samples(sig: Signal, metric: str = '', slot: str = 'sig') -> np.ndarray:
+    """Use the declared reader, with legacy magnitude handling for helpers."""
+    reader = _complex_reader(metric, slot) or _magnitude_y
+    return reader(sig.y)
+
+
+def _preserve_samples(values) -> np.ndarray:
+    """Read samples without discarding either component."""
+    y = np.asarray(values)
+    return y if np.iscomplexobj(y) else y.astype(float)
+
+
+def _samples(sig: Signal, metric: str, slot: str = 'sig') -> np.ndarray:
+    """Read samples using the metric's declared reader or require real data."""
+    reader = _complex_reader(metric, slot)
+    if reader is not None:
+        return reader(sig.y)
     y = np.asarray(sig.y)
     if np.iscomplexobj(y):
-        if metric == 'rms':
-            return _nan_safe_transform(y, np.abs)
-        if metric in ('average', 'integral', 'value_at', 'final_value',
-                      'stddev', 'variance'):
-            return y
         reason = 'Ordering requires a chosen real-valued projection.'
         raise ValueError(
             f'{metric}: complex samples require an explicit projection; '
@@ -811,7 +824,8 @@ def argmax_x(sig: AnySignal, *, start: Optional[float] = None,
 
 
 @metric(domain='tran', unit='[y]*[x]',
-        param_units={'start': '[x]', 'end': '[x]'})
+        param_units={'start': '[x]', 'end': '[x]'},
+        complex_readers={'sig': _preserve_samples})
 def integral(sig: AnySignal, *, start: Optional[float] = None,
              end: Optional[float] = None,
              interpolate: bool = True) -> float | complex:
@@ -1066,7 +1080,8 @@ def derivative(sig: Signal) -> Signal:
     )
 
 
-@metric(domain='tran', unit='[y]', param_units={'x': '[x]'})
+@metric(domain='tran', unit='[y]', param_units={'x': '[x]'},
+        complex_readers={'sig': _preserve_samples})
 def value_at(sig: AnySignal, x: float) -> float | complex:
     """Linearly interpolated y at the given x.
 
@@ -1153,7 +1168,8 @@ def value_at(sig: AnySignal, x: float) -> float | complex:
         axis.interp(x, _samples(sig, 'value_at')))
 
 
-@metric(domain='tran', unit='[y]')
+@metric(domain='tran', unit='[y]',
+        complex_readers={'sig': _preserve_samples})
 def final_value(sig: AnySignal) -> float | complex:
     """The trace's value at its last x — the settled end point.
 

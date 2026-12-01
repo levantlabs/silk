@@ -12,6 +12,7 @@ from silk.exceptions import EvidenceMismatchError
 from silk.signals.rawfile import read_rawfile
 from silk.simulation import Transient, ConditionState
 from silk.simulation.backend import NgspiceBackend, RawResult
+from tests._env import needs_pdk
 
 
 @pytest.fixture(autouse=True)
@@ -1310,3 +1311,44 @@ def test_variable_list_plan_is_not_checked_without_planning(stored, monkeypatch)
     assert _emission_state([dut, tb.netlist]) == before
     assert set(Path(dut.dir_folder).rglob('*')) == files
     assert source.dc is knob and knob.value == 1
+
+
+@needs_pdk
+@pytest.mark.parametrize('explicit', [False, True])
+def test_junction_geometry_policy_uses_existing_deck_check(tmp_path, launch, explicit):
+    from silk import load_pdk
+    from silk.circuit.test_execution import normalized_deck_digest
+
+    def build_device(folder, mode):
+        pdk = load_pdk('sky130', junction_geometry=mode)
+        dut = Module('sky130', str(folder), 'dut', pdk, module_name='dut',
+                     db_path=str(tmp_path / 'junction.db'))
+        dut.define_module_ports({'out': 'out', 'vss': 'ground'})
+        overrides = dict(ad=0, pd=0, ps=0, **{'as': 0}) if explicit else {}
+        dut.add(pdk.nmos1p8('mn', d='out', g='vss', s='vss', b='vss', **overrides))
+        tb = dut.create_test('gain')
+        tb.add_module_under_test({'out': 'out', 'vss': '0'})
+        tb.add_source(sources.VoltageSource('stim', positive='out', negative='0', dc=1))
+        tb.add_sim_type(Transient(step=1e-9, stop=10e-9))
+        tb.add_metric('out_V', lambda c: float(c.load_signal('out').y[-1]))
+        return dut, tb, tb.add_spec('level', 'out_V', '>=', .5)
+
+    a, ta, _ = build_device(tmp_path / 'a', 'estimate')
+    b, tb, spec = build_device(tmp_path / 'b', 'pdk_default')
+    try:
+        version = a.create_circuit_version()
+        a.run_test('gain', store=True)
+        assert b.create_circuit_version() == version
+        da, reason_a = normalized_deck_digest(ta.netlist, 'tt')
+        db, reason_b = normalized_deck_digest(tb.netlist, 'tt')
+        assert reason_a is reason_b is None
+        assert (da == db) is explicit
+        if explicit:
+            assert b.restore_spec_measurements() == 1
+        else:
+            with pytest.raises(EvidenceMismatchError, match='gain'):
+                b.restore_spec_measurements()
+            assert not spec.measurements
+    finally:
+        a.close()
+        b.close()

@@ -13,7 +13,8 @@ import numpy as np
 
 from silk.utils._compat import trapezoid
 from silk.signals.base import Signal
-from silk.signals.schema import metric, AnySignal, ReferenceWaveform, Transient
+from silk.signals.schema import (metric, AnySignal, ReferenceWaveform,
+                                 Transient, _complex_reader)
 from silk.metrics._guards import _any_nan, _axis
 from silk.metrics.diagnostics import emit
 from silk.metrics.waveform import (
@@ -23,12 +24,15 @@ from silk.metrics.waveform import (
     _crossing_window,
     _interpolated_window,
     _magnitude_samples,
+    _magnitude_y,
+    _preserve_samples,
     _window,
 )
 
 
 @metric(domain='tran', unit='[y]',
-        param_units={'start': '[x]', 'end': '[x]'})
+        param_units={'start': '[x]', 'end': '[x]'},
+        complex_readers={'sig': _preserve_samples})
 def average(sig: AnySignal, *, start: Optional[float] = None,
             end: Optional[float] = None,
             interpolate: bool = True) -> float | complex:
@@ -106,7 +110,8 @@ def average(sig: AnySignal, *, start: Optional[float] = None,
 
 
 @metric(domain='tran', unit='[y]',
-        param_units={'start': '[x]', 'end': '[x]'})
+        param_units={'start': '[x]', 'end': '[x]'},
+        complex_readers={'sig': _magnitude_y})
 def rms(sig: AnySignal, *, start: Optional[float] = None,
         end: Optional[float] = None,
         interpolate: bool = True) -> float:
@@ -190,7 +195,8 @@ def _variance(sig: AnySignal, start: Optional[float], end: Optional[float],
 
 
 @metric(domain='tran', unit='[y]',
-        param_units={'start': '[x]', 'end': '[x]'})
+        param_units={'start': '[x]', 'end': '[x]'},
+        complex_readers={'sig': _preserve_samples})
 def stddev(sig: AnySignal, *, start: Optional[float] = None,
            end: Optional[float] = None,
            interpolate: bool = True) -> float:
@@ -234,7 +240,8 @@ def stddev(sig: AnySignal, *, start: Optional[float] = None,
 
 
 @metric(domain='tran', unit='[y]^2',
-        param_units={'start': '[x]', 'end': '[x]'})
+        param_units={'start': '[x]', 'end': '[x]'},
+        complex_readers={'sig': _preserve_samples})
 def variance(sig: AnySignal, *, start: Optional[float] = None,
              end: Optional[float] = None,
              interpolate: bool = True) -> float:
@@ -430,6 +437,10 @@ def histogram(sig: Transient, *, bins, start: Optional[float] = None,
     return HistogramResult(edges, time / duration)
 
 
+def _norm_samples(values) -> np.ndarray:
+    return np.asarray(values, dtype=complex if np.iscomplexobj(values) else float)
+
+
 def _error_series(sig, goal, kind, metric_name):
     """Shared front half of :func:`error_norm` / :func:`relative_error_norm`.
 
@@ -481,8 +492,8 @@ def _error_series(sig, goal, kind, metric_name):
             suggestion='Check the source result for the affected waveform samples.',
         )
         return None, None, None
-    sig_y = np.asarray(sig_y, dtype=complex if np.iscomplexobj(sig_y) else float)
-    goal_y = np.asarray(goal_y, dtype=complex if np.iscomplexobj(goal_y) else float)
+    sig_y = _complex_reader(metric_name)(sig_y)
+    goal_y = _complex_reader(metric_name, 'goal')(goal_y)
     goal_resampled = goal_axis.interp(sig_x, goal_y)
     err = sig_y - goal_resampled
     err_mag = np.abs(err)
@@ -499,7 +510,8 @@ def _norm_of(x: np.ndarray, e: np.ndarray, kind: str) -> float:
     return float(np.sqrt(trapezoid(e * e, x) / span))
 
 
-@metric(domain='tran', unit='[y]', param_units={'start': '[x]', 'end': '[x]'})
+@metric(domain='tran', unit='[y]', param_units={'start': '[x]', 'end': '[x]'},
+        complex_readers={'sig': _norm_samples, 'goal': _norm_samples})
 def error_norm(sig: AnySignal, goal: ReferenceWaveform, *,
                kind: Literal['max', 'rms', 'mean_abs'] = 'rms',
                start: Optional[float] = None,
@@ -579,7 +591,8 @@ def error_norm(sig: AnySignal, goal: ReferenceWaveform, *,
 
 
 @metric(domain='tran', unit='', param_units={'floor': '[y]', 'start': '[x]',
-                                              'end': '[x]'})
+                                              'end': '[x]'},
+        complex_readers={'sig': _norm_samples, 'goal': _norm_samples})
 def relative_error_norm(sig: AnySignal, goal: ReferenceWaveform, *,
                         kind: Literal['max', 'rms', 'mean_abs'],
                         floor: float,

@@ -7,6 +7,7 @@ not a driver conflict)."""
 import pytest
 import numpy as np
 
+from silk import load_pdk
 from silk.examples import cml_cells as cml
 from silk.lint import RuleRegistry
 
@@ -87,12 +88,34 @@ def _expected(taps, main_mul, rl, pd_rl):
     return exp
 
 
-def test_flattened_devices_match_the_pre_split_recipe():
-    drv = cml.build_cml_ffe_driver(taps=TAPS, main_mul=20, rl=33.0, pd_rl=150.0)
+def test_flattened_devices_match_the_pre_split_recipe(monkeypatch):
+    kwargs = dict(taps=TAPS, main_mul=20, rl=33.0, pd_rl=150.0)
+    drv = cml.build_cml_ffe_driver(**kwargs)
     got = _devices(drv)
-    want = _expected(TAPS, 20, 33, 150)
+    old = _expected(TAPS, 20, 33, 150)
+    dims = {'4': ('1.16', '8.58'), '5': ('1.45', '10.58'),
+            '16': ('4.64', '32.58'), '80': ('23.2', '160.58')}
+    want = []
+    for part in old:
+        if part[0] == 'R':
+            want.append(part)
+            continue
+        kind, model, params, nets = part
+        area, perimeter = dims[dict(params)['w']]
+        params = tuple(sorted((*params, ('ad', area), ('as', area),
+                               ('pd', perimeter), ('ps', perimeter))))
+        want.append((kind, model, params, nets))
     assert len(got) == len(want) == 4 * 8 + 2
     assert sorted(got, key=repr) == sorted(want, key=repr)
+
+    monkeypatch.setattr(cml, 'pdk', load_pdk('sky130', junction_geometry='pdk_default'))
+    native = cml.build_cml_ffe_driver(**kwargs)
+    assert sorted(_devices(native), key=repr) == sorted(old, key=repr)
+    expected_native = drv.generate_netlist()
+    for area, perimeter in dims.values():
+        expected_native = expected_native.replace(
+            f' ad={area} as={area} pd={perimeter} ps={perimeter}\n', '\n')
+    assert native.generate_netlist() == expected_native
 
 
 def test_default_lint_has_no_driver_conflict():

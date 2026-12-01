@@ -2,24 +2,27 @@
 through the noise work (Tasks 2-3). These literals are the CURRENT output,
 captured from main on 2026-06-25."""
 import os
+
+import pytest
 from silk.circuit.spice_netlister import PySpiceNetlister
 from silk.simulation import AC, Transient, DC, Noise
 from silk.sources.classes import VoltageSource
-from silk.examples.ota_5t_guide import build_5t_ota
+from silk.examples import ota_5t_guide
 from silk.pdk.basepdk import BasePDK
 from silk.circuit.modules import Module
-from silk import sources
+from silk import load_pdk, sources
 
 _PDK_YAML = os.path.join(os.path.dirname(__file__), '..', 'silk', 'pdk',
                          'data', 'skywater_130_device_details.yaml')
 
 
-def _generate_top_netlist(dir_folder):
+def _generate_top_netlist(dir_folder, mode):
     """Build a fixed top-level netlist and return its text with the
     env-specific dir_folder normalized to '<DIR>'. Deterministic: the .lib
     path is a fixed placeholder; the only env-specific bit is the control
     block's `write <dir>/rawfile.raw` line."""
-    pdk = BasePDK(_PDK_YAML, library_location='/PDK/sky130.lib.spice')
+    pdk = BasePDK(_PDK_YAML, library_location='/PDK/sky130.lib.spice',
+                  junction_geometry=mode)
     top = Module('PDK_skywater130', dir_folder, 'top_fixture.cir', pdk_details=pdk)
     top.set_output_options(mode='overwrite')
     top.add_net('vout'); top.add_net('vdd'); top.add_net('0')
@@ -80,21 +83,32 @@ def test_generate_analysis_commands_full_block_unchanged():
     )
 
 
-def test_ota_5t_subckt_golden():
+@pytest.mark.parametrize('mode', ['estimate', 'pdk_default'])
+def test_ota_5t_subckt_golden(monkeypatch, mode):
     """The 5T OTA subckt emission is byte-identical to the committed golden.
     Guards subckt-mode emission (which stays silk-level through the C1 refactor)."""
     with open(os.path.join(_GOLDEN_DIR, 'ota_5t.subckt'), encoding='utf-8') as f:
         expected = f.read()
-    assert build_5t_ota().generate_netlist() == expected
+    if mode == 'estimate':
+        expected = (expected
+                    .replace('w=4 l=0.5\n', 'w=4 l=0.5 ad=1.16 as=1.16 pd=8.58 ps=8.58\n')
+                    .replace('w=8 l=0.5\n', 'w=8 l=0.5 ad=2.32 as=2.32 pd=16.58 ps=16.58\n')
+                    .replace('w=6 l=1\n', 'w=6 l=1 ad=1.74 as=1.74 pd=12.58 ps=12.58\n'))
+    monkeypatch.setattr(ota_5t_guide, '_PDK', load_pdk('sky130', junction_geometry=mode))
+    assert ota_5t_guide.build_5t_ota().generate_netlist() == expected
 
 
-def test_top_level_netlist_golden(tmp_path):
+@pytest.mark.parametrize('mode', ['estimate', 'pdk_default'])
+def test_top_level_netlist_golden(tmp_path, mode):
     """The complete top-level netlist (header, .lib, devices, sources, options,
     analysis, control block) is byte-identical to the committed golden. This is
     the byte-identical guard for the C1 netlist-wrapper refactor."""
     with open(os.path.join(_GOLDEN_DIR, 'top_netlist_ac.cir'), encoding='utf-8') as f:
         expected = f.read()
-    assert _generate_top_netlist(str(tmp_path)) == expected
+    if mode == 'estimate':
+        expected = expected.replace(
+            'w=1 l=0.15\n', 'w=1 l=0.15 ad=0.29 as=0.29 pd=2.58 ps=2.58\n')
+    assert _generate_top_netlist(str(tmp_path), mode) == expected
 
 
 def test_control_blocks_end_with_quit_zero():

@@ -1,0 +1,21 @@
+# ASAP7 is a predictive FinFET PDK for research. It cannot be manufactured.
+# Simulator libraries use the IIC-OSIC-TOOLS installation layout.
+# Nominal core supply is 0.7 V (informational only). No published temperature range.
+# Area and routing estimates are unavailable because footprint and wire-parasitic
+# data are absent. The catalog has no mismatch model; the wrapper's mm stays off.
+# The IIC-OSIC-TOOLS libraries adapt the raw ASAP7 cards for both simulators.
+# ngspice loads the plug-in by path. Tested configurations include BSIM-CMG 107
+# from the pinned pdksetup 0.3.2 recipe and 111.2.1 from the 2026.11 image.
+name: asap7
+device_details: asap7_device_details.yaml
+user_units: u
+vendor: ASU and Arm
+library:
+  lib_path: asap7/libs.tech/ngspice/models/asap7.lib
+  xyce_lib_path: asap7/libs.tech/xyce/models/asap7.lib
+  osdi: [asap7/libs.tech/ngspice/osdi/bsimcmg.osdi]
+  default_corner: tt
+  corners:
+    tt: {kind: process, desc: typical}
+    ff: {kind: process, desc: fast}
+    ss: {kind: process, desc: slow}

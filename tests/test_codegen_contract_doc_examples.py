@@ -120,8 +120,8 @@ class TestControlledSourceExamples:
 
     @needs_pdk
     def test_ctrl_vname_resolves_to_the_documented_h_card(self, tmp_path):
-        # TASK-282.4, reviewer-requested addition: the doc's "ctrl_vname at
-        # deck emission" subsection asserts the exact emitted H card
+        # The documented "ctrl_vname at deck emission" subsection
+        # (TASK-282.4) asserts the exact emitted H card
         # (Hh1 vout gnd Biprobe 1000) — ctrl_vname='iprobe' (the instance
         # name) resolves to iprobe's own SPICE element name (Biprobe), not
         # emitted verbatim.

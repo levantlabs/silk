@@ -14,6 +14,8 @@ from numbers import Real
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
+import numpy as np
+
 if TYPE_CHECKING:
     from silk.circuit.modules import Module
     from silk.db.context import CharacterizationContext
@@ -715,7 +717,7 @@ def _literal_volts(value) -> Optional[float]:
     """The volts a source's ``dc`` denotes, or ``None`` when it is not a
     literal. A parameter reference or an unassigned variable establishes no
     setpoint, and silk does not evaluate SPICE expressions."""
-    if isinstance(value, bool):
+    if isinstance(value, (bool, np.bool_)):
         return None
     try:
         return validate_supply(_parse_si(value))
@@ -1000,7 +1002,6 @@ def driven_supply(request: _SupplyRequest, module: Module, driven, *, axis=None)
     *driven* maps net name -> the array the run produced for it. Returns
     ``(volts, 'configured-and-driven', source)``.
     """
-    import numpy as np
     source = (getattr(module, 'sig_sources_dict', {}) or {}).get(request.source)
     net = getattr(source, 'positive', None)
     values = None if net is None else driven.get(net)
@@ -1516,7 +1517,7 @@ def _literal_zero(value) -> bool:
     """True only for a literal zero ``dc``. A parameter reference or an
     unassigned variable is not a literal: silk does not evaluate SPICE
     expressions."""
-    if isinstance(value, bool):
+    if isinstance(value, (bool, np.bool_)):
         return False
     try:
         return _parse_si(value) == 0

@@ -67,13 +67,16 @@ def _legal_supplied(cls):
     it (sky130's MIM caps: min w = 2 µm; its ESD FET: max l = 0.55 µm) —
     converted from the catalog's PDK
     unit back to author units through the same scale the emitter uses.
-    Dimensionless counts stay 1."""
+    Discrete parameters use their first allowed value. Fin counts use 3."""
     supplied = {}
     for p in cls._param_names:
         c = cls._param_constraints.get(p)
-        if getattr(c, 'pdk_unit', None):
+        allowed = cls._emission_spec['paramList'][p].get('allowed')
+        scale = cls._param_scales.get(p, 1.0)
+        if allowed:
+            supplied[p] = allowed[0] / scale
+        elif getattr(c, 'pdk_unit', None):
             v = 1.0
-            scale = cls._param_scales.get(p, 1.0)
             for end, op in (('minval', max), ('maxval', min)):
                 b = getattr(c, end, None)
                 if b not in (None, '-1'):
@@ -83,7 +86,7 @@ def _legal_supplied(cls):
                         pass
             supplied[p] = v
         else:
-            supplied[p] = 1
+            supplied[p] = 3 if p == 'nfin' else 1
     return supplied
 
 
@@ -98,7 +101,6 @@ def test_add_element_and_the_factory_emit_the_same_device(pdk_name, supply, tmp_
 
     checked = 0
     for dev_name, cls in sorted(pdk._device_classes.items()):
-        # A geometry gets 1.0 (one author-unit); a dimensionless count gets 1.
         supplied = _legal_supplied(cls) if supply else {}
         try:
             legacy, factory = _emit_both(pdk, cls, supplied)
@@ -146,6 +148,10 @@ def test_a_micron_reaches_the_models_as_a_micron_on_both_paths(pdk_name, tmp_pat
 
     monkeypatch.chdir(tmp_path)
     pdk = load_pdk(pdk_name)
+
+    if all('w' not in cls._param_names and 'nfin' in cls._param_names
+           for cls in pdk._device_classes.values()) and pdk._device_classes:
+        pytest.skip(f'{pdk_name}: FinFET catalog has no width parameter')
 
     checked = 0
     for dev_name, cls in sorted(pdk._device_classes.items()):

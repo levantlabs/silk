@@ -17,6 +17,7 @@ import warnings
 import weakref
 from dataclasses import dataclass, field, replace
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 import time
 from uuid import uuid4
 from urllib.parse import quote
@@ -34,6 +35,7 @@ from silk.circuit.modules_results import (
 )
 from silk.db.context import build_characterization_context, freeze_parameters
 from silk.exceptions import (
+    ConfigurationError,
     DuplicateNameError,
     AmbiguousBranchCurrentError,
     MetricBindingError,
@@ -1269,6 +1271,8 @@ class _RunSpec:
     variable_values: tuple = ()
     attempt_id: str = field(default_factory=lambda: uuid4().hex)
     attempt_context: object = field(init=False, repr=False)
+    measurement_structure: object = None
+    measurement_cleanup: Optional[bool] = None   # None means no measurement consumer
 
     def __post_init__(self):
         self.attempt_context = _build_attempt_context(self)
@@ -1359,6 +1363,9 @@ class _RunOutcome:
     details: dict = None
     run: object = None
     error_fallback: bool = False   # the carried error is a stand-in (see __getstate__)
+    waveform_files: tuple = ()
+    launched: Optional[bool] = None
+    measurement_facts: Optional[dict] = None
 
     def __post_init__(self):
         if self.error is not None:
@@ -1415,14 +1422,18 @@ def _simulate_run_outcome(spec, simulate=None):
     import traceback
     from silk.circuit.modules_sim import _track_result_replacement, _track_attempt_stage
     context = _attempt_context(spec)
-    from silk.simulation.generation import attempt_scope
+    from silk.simulation.generation import attempt_scope, _capture_waveforms
     from silk.simulation.launch_fact import track_launch
+    from silk.simulation.backend import _capture_measurement_waveforms
     from silk.circuit.test_placement import prepared_execution
+    measurement_cleanup = getattr(spec, 'measurement_cleanup', None)
     with prepared_execution(spec), attempt_scope(spec.attempt_id), _track_result_replacement(spec.netlist) as state, _track_attempt_stage() as stage, track_launch() as launch:
+        token = _capture_measurement_waveforms.set(measurement_cleanup)
         try:
             result = (ModuleTestbench._simulate_run if simulate is None else simulate)(spec)
         except Exception as error:
             failure_stage = getattr(error, '_silk_attempt_stage', stage[0])
+            launched = launch['launched'] or getattr(error, '_silk_measurement_launched', False)
             run = getattr(error, '_silk_run_record', None)
             if run is None and launch['launched']:
                 # The real launch boundary was crossed (SPICE: the process
@@ -1435,13 +1446,46 @@ def _simulate_run_outcome(spec, simulate=None):
                     error._silk_run_record = run
                 except Exception:
                     pass
+            files = getattr(error, '_silk_measurement_waveforms', ())
+            if measurement_cleanup and launch['files'] is not None:
+                files = _capture_waveforms(files=launch['files'])
             return _RunOutcome(error=error, replacement_started=state[0],
                                attempt_context=context, run=run,
                                failure_stage=failure_stage,
+                               waveform_files=files, launched=launched,
                                error_text=f'{type(error).__name__}: {error}\n'
                                           f'{traceback.format_exc()}')
+        finally:
+            _capture_measurement_waveforms.reset(token)
+        files = ()
+        if measurement_cleanup and launch['files'] is not None:
+            files = _capture_waveforms(files=launch['files'])
+        launched = launch['launched']
+        if measurement_cleanup is not None and not launched:
+            gen = getattr(getattr(result.netlist, '_raw', None), '_generation', None)
+            launched = getattr(gen, 'launched', False)
         return _RunOutcome(result=result, replacement_started=state[0],
-                           attempt_context=context)
+                           attempt_context=context, waveform_files=files,
+                           launched=launched,
+                           measurement_facts={} if measurement_cleanup is not None else None)
+
+
+def _measurement_waveforms(outcome):
+    """Return the generation or the captured unmanaged files of this attempt."""
+    if outcome is None:
+        return ()
+    netlist = getattr(outcome.result, 'netlist', None)
+    raw = getattr(netlist, '_raw', None)
+    generation = getattr(raw, '_generation', None)
+    if generation is not None:
+        return generation
+    if outcome.waveform_files:
+        return outcome.waveform_files
+    from silk.simulation.generation import _WAVEFORM_KINDS
+    run_files = getattr(raw, 'run_files', None)
+    return tuple((path, None, 'unowned waveform from an unmanaged backend')
+                 for kind in _WAVEFORM_KINDS
+                 if (path := getattr(run_files, kind, None)) is not None and os.path.lexists(path))
 
 
 def _spec_attempt_scope(test):
@@ -1516,6 +1560,91 @@ class _PlannedRun:
     def point(self):
         return self.key[0] if self.sample is not None else self.key
 
+
+
+_optimizer_order = ContextVar('_optimizer_order', default=None)
+# Authored test, placement, capture callback, completion callback, cleanup
+# choice, and batch completion callback. Consumed by the native run entry.
+_measurement_scope = ContextVar('_measurement_scope', default=None)
+_partial_measurement_facts = ContextVar('_partial_measurement_facts', default=None)
+
+
+@contextmanager
+def _optimizer_run_order(test, owner_path, order):
+    token = _optimizer_order.set((test, owner_path, order) if order is not None else None)
+    try:
+        yield
+    finally:
+        _optimizer_order.reset(token)
+
+
+def _optimizer_plan_inventory(test, planned, corner):
+    if planned is None:
+        return 'scalar', [test._default_corner() if corner is None else corner], 0
+    keys = [run.key for run in planned]
+    if planned and planned[0].sample is not None:
+        reserve = len(keys) if planned[0].monte_carlo.samples_per_process > 1 else 0
+        return 'monte_carlo', keys, reserve
+    return 'deterministic', keys, 0
+
+
+def _validate_optimizer_plan(test, planned, corner, order):
+    from silk.exceptions import SimulationConfigurationError
+
+    kind, keys, reserve = _optimizer_plan_inventory(test, planned, corner)
+    ordered = order['ordered']
+    try:
+        unique = set(ordered)
+    except TypeError:
+        unique = set()
+    retained = order.get('retained')
+    pending = set(keys)
+    if retained is not None:
+        pending.difference_update(retained['planned'], order['attempted'])
+    valid = (keys == order['canonical'] and reserve == order['reserve']
+             and kind == order['kind'] and len(unique) == len(ordered)
+             and (retained is None or bool(unique)) and unique <= pending
+             and (retained is not None or unique == pending))
+    point_count = len(ordered)
+    if valid and kind == 'monte_carlo':
+        groups = {}
+        for point, index in keys:
+            groups.setdefault(point, []).append((point, index))
+        selected_points = dict.fromkeys(key[0] for key in ordered)
+        looks = order.get('sample_counts')
+        if looks and retained is not None:
+            look = order['look_index']
+            completing = order['completion']
+            previously_selected = order['selected_points']
+            expected = []
+            accounted = retained['reports'].keys() | retained['errors'].keys()
+            for point in selected_points:
+                canonical = groups[point]
+                prefix = [key for key in canonical if key in order['attempted']]
+                start = len(prefix)
+                stop = len(canonical) if completing else looks[look]
+                prior = looks[look - 1] if look else 0
+                if (looks[-1] != len(canonical) or prefix != canonical[:start]
+                        or not set(prefix) <= accounted or start >= stop
+                        or (completing and start not in (0, *looks))
+                        or (not completing and (start != prior
+                                                or bool(look) != (point in previously_selected)))):
+                    valid = False
+                    break
+                expected.extend(canonical[start:stop])
+            valid = valid and ordered == expected
+            point_count = len(previously_selected | selected_points.keys())
+        else:
+            valid = ordered == [key for point in selected_points for key in groups[point]]
+            point_count = len(selected_points)
+    if retained is not None:
+        valid = valid and point_count <= order['quota']
+    if not valid:
+        error = SimulationConfigurationError(
+            'Optimizer: declared run inventory or dispatch order changed before allocation. '
+            'Start a new invocation with the current declarations.')
+        order['invalid'] = error
+        raise error
 
 
 @contextmanager
@@ -1884,8 +2013,7 @@ def _configure_capture(test, netlist):
     # right now (TASK-330.8) — what emission requests (building the
     # save/print lines) and what read time compares against to tell "the
     # backend/version could not supply this" apart from "this probe did
-    # not exist when the loaded results were produced" (reviewer's
-    # MISSING 2 — lifecycle).
+    # not exist when the loaded results were produced".
     netlist._pending_device_probes = _device_probe_requests(
         test._probe_registry)
     # Save physical operands while retaining each probe's analysis selection.
@@ -3760,7 +3888,7 @@ class ModuleTestbench:
         # A 'v(...)'/'i(...)' wrapper ALWAYS means the raw net/branch
         # spelling inside it — checked FIRST, before the colon dispatch
         # below, so 'v(M1:gm)' bypasses the device branch entirely and
-        # always means the net (owner decision 2026-09-28, point 3): the
+        # always means the net. The
         # colon dispatch must never see a name still wrapped in
         # 'v(...)'/'i(...)'.
         head, inner = _split_spice_selector(raw)
@@ -3792,8 +3920,7 @@ class ModuleTestbench:
         # path the terminal spelling uses). The two sets are disjoint by
         # construction (asserted in tests/test_device_param_probe.py).
         # Anything else is refused HERE, before any deck is even built —
-        # not deferred to a read-time raise (reviewer gate finding on
-        # 85cd1657, 2026-09-28): an unrecognised name can abort ngspice's
+        # an unrecognised name can abort ngspice's
         # whole write, or come back a real, populated, all-zero reading
         # with no warning at all, depending on what else that run happens
         # to save. `type=` is accepted but ignored for a device-parameter
@@ -4975,6 +5102,9 @@ class ModuleTestbench:
                 invocation.failures[key] = error
             if error is exc:
                 raise
+            if spec.measurement_cleanup is not None:
+                error._silk_measurement_launched = getattr(exc, '_silk_measurement_launched', False)
+                error._silk_measurement_waveforms = getattr(exc, '_silk_measurement_waveforms', ())
             raise error from exc
         conditions = netlist.operating_conditions
         if conditions is None:
@@ -5032,6 +5162,9 @@ class ModuleTestbench:
             raise outcome.error
         from silk.specs.attempt import _evaluation_attempt
         token = _evaluation_attempt.set((outcome.attempt_context, outcome.completed_at))
+        measurement_token = None
+        if outcome.measurement_facts is not None:
+            measurement_token = _partial_measurement_facts.set((self, outcome.measurement_facts))
         try:
             try:
                 return self._evaluate_run(outcome.result)
@@ -5040,6 +5173,8 @@ class ModuleTestbench:
                 attach_failure_info(error, run=getattr(outcome.result, 'run', None))
                 raise
         finally:
+            if measurement_token is not None:
+                _partial_measurement_facts.reset(measurement_token)
             _evaluation_attempt.reset(token)
 
     def _evaluate_run(self, result):
@@ -5096,8 +5231,8 @@ class ModuleTestbench:
         netlist._last_sim_label = result.corner_str
         netlist.characterization_context = self._context_from_conditions(result.conditions)
         sample = getattr(result.netlist, '_mc_sample', None)
-        # A Monte Carlo sample records no design-stage measurement (owner
-        # ruling D3): one slot per corner would hold whichever random sample
+        # A Monte Carlo sample records no design-stage measurement:
+        # one slot per corner would hold whichever random sample
         # ran last.
         self._record_measurements = sample is None
         try:
@@ -5232,8 +5367,8 @@ class ModuleTestbench:
                 and netlist.sim_analysis_dict):
             from silk.simulation.behavioral_backend import _declared_analyses
             _declared_analyses(netlist)
-        # TASK-406 + TASK-407 (merged by the reviewer). Label versus evidence
-        # (design 2026-10-01 section 3.1): a silk run keeps the corner it was
+        # TASK-406 + TASK-407: distinguish the run label from evidence.
+        # A silk run keeps the corner it was
         # requested at as its label (SpecReport.corner, the sweep table) even
         # when its evidence records corner none. An external file's corner
         # comes from the caller or set_corner(); with neither it is unknown,
@@ -5378,6 +5513,13 @@ class ModuleTestbench:
         metrics = {}
         metric_warnings = {}
         metric_errors = {}
+        measurement = _partial_measurement_facts.get()
+        archive = None
+        if measurement is not None and measurement[0] is self:
+            _partial_measurement_facts.set(None)
+            archive = measurement[1]
+            archive.update(metrics=metrics, metric_warnings=metric_warnings,
+                           metric_errors=metric_errors, operating_conditions=conditions)
         inventory_loaded = False
         available_signals = None
         for metric, outputs in zip(self._metrics, output_declarations):
@@ -5425,9 +5567,8 @@ class ModuleTestbench:
                     if own_warnings:
                         # Recorded BEFORE any re-emission below, which may raise
                         # under the caller's own filterwarnings('error',
-                        # MetricWarning) policy -- the ruling requires the
-                        # record to survive on the report either way, and a
-                        # raise from inside the loop must not skip this.
+                        # MetricWarning) policy. This preserves the report
+                        # record if re-emission raises.
                         metric_warnings[name] = tuple(own_warnings)
                     for item in reemit:
                         try:
@@ -5458,7 +5599,16 @@ class ModuleTestbench:
                     expanded[f'{name}.{field}'] = float(scalar)
                 metrics[name] = value
                 metrics.update(expanded)
-            except (MetricBindingError, AmbiguousBranchCurrentError):
+            except (MetricBindingError, AmbiguousBranchCurrentError) as exc:
+                if archive is not None:
+                    failed = {name, *(f'{name}.{field}' for field in outputs)}
+                    for output in metric_types.keys() - metrics.keys():
+                        metric_errors[output] = {
+                            'message': (str(exc) if output in failed else
+                                        f'Not evaluated after the extraction failure in {name!r}.'),
+                            'exception_type': type(exc).__name__,
+                            'available_signals': None,
+                        }
                 # TASK-449: an ambiguous i(x) is equally the caller's error.
                 # TASK-215.7: a Signal slot that could not be bound, or was
                 # bound to the wrong kind of signal, is the caller's error
@@ -5484,7 +5634,7 @@ class ModuleTestbench:
                                               else list(available_signals)),
                     }
 
-        # TASK-330.4 (op_table), reviewer ruling (A): capture a plain-data
+        # TASK-330.4 (op_table): capture a plain-data
         # operating-point device inventory HERE, once, rather than let
         # op_table() hold a live Module reference or re-read the rawfile
         # later (a report is pickled across the parallel test executor,
@@ -5567,6 +5717,8 @@ class ModuleTestbench:
             provenance=run_provenance,
             behavioral_elements=behavioral_element_notes(netlist),
         )
+        if archive is not None:
+            archive['report'] = report
         # Record a Measurement on each attached first-class Spec, in
         # addition to the legacy SpecReport.check() path. The recorded
         # backend determines the source, even if the live selection changed
@@ -5871,6 +6023,23 @@ class ModuleTestbench:
             backend's ``run()``, before the shared evaluation tail, so no
             Measurement is recorded.
         """
+        handoff = _optimizer_order.get()
+        order = None
+        if handoff is not None and handoff[0] is self and handoff[1] == self.owner_path:
+            pending = handoff[2]
+            if not pending.get('consumed'):
+                # Callbacks can run the same authored bench while this call is active.
+                pending['consumed'] = True
+                order = pending
+        archive = _measurement_scope.get()
+        if archive is not None:
+            test, owner_path = archive[:2]
+            if test is self and owner_path == self.owner_path:
+                # The callback can run auxiliary simulations, including this
+                # bench. Only the admitted invocation is archived.
+                _measurement_scope.set(None)
+            else:
+                archive = None
         if n_workers is not None:
             from silk.simulation.executor import resolve_n_workers
             n_workers = resolve_n_workers(
@@ -5878,19 +6047,50 @@ class ModuleTestbench:
         if self.monte_carlo is not None:
             from silk.circuit.modules_testbench import _check_process_sources
             _check_process_sources((), standalone=self, corner=corner)
-        planned = self._plan_runs(corner=corner, temperature=temperature, voltage=voltage, run_label=run_label)
+        planned = self._plan_runs(corner=corner, temperature=temperature, voltage=voltage,
+                                  run_label=run_label,
+                                  **({'_order': order} if order is not None else {}))
         if planned is not None:
             return self._run_plan(planned, temperature=temperature,
                                   voltage=voltage, run_label=run_label,
-                                  n_workers=n_workers)
-        prepared = self._prepare_run(corner, temperature=temperature,
-                                     voltage=voltage, run_label=run_label)
+                                  n_workers=n_workers,
+                                  **({'_measurement': archive} if archive is not None else {}),
+                                  **({'_order': order} if order is not None else {}))
+        key = corner if corner is not None or archive is None else self._default_corner()
+        try:
+            prepared = self._prepare_run(
+                corner, temperature=temperature, voltage=voltage, run_label=run_label,
+                **({'use_cache': False} if archive is not None else {}))
+        except Exception as error:
+            if archive is not None:
+                archive[3](self, key, None, None, None, error, None, None)
+            raise
+        if archive is not None:
+            _, _, capture, store, cleanup, _ = archive
+            spec = prepared if isinstance(prepared, _RunSpec) else None
+            structure = capture(self, spec)
+            if spec is not None:
+                prepared = replace(prepared, measurement_structure=structure, measurement_cleanup=cleanup)
         if not isinstance(prepared, _RunSpec):
             # A cache hit: _prepare_run() already returned the SpecReport,
             # exactly as run() itself used to.
+            if order is not None:
+                order.update(submitted=[], rerun=[])
+            if archive is not None:
+                store(self, key, None, None, prepared, None, None, structure)
             return prepared
-        return self._consume_run_outcome(
-            _simulate_run_outcome(prepared, self._simulate_run))
+        outcome = _simulate_run_outcome(prepared, self._simulate_run)
+        if order is not None:
+            order.update(submitted=list(order['canonical']), rerun=[])
+        if archive is None:
+            return self._consume_run_outcome(outcome)
+        try:
+            report = self._consume_run_outcome(outcome)
+        except Exception as error:
+            store(self, key, prepared, outcome, None, error, None, structure)
+            raise
+        store(self, key, prepared, outcome, report, None, None, structure)
+        return report
 
     # --- the run plan (TASK-426) -------------------------------------------
     #
@@ -6183,17 +6383,83 @@ class ModuleTestbench:
                 f"declares {' and '.join(declarations)}, which returns a collection. "
                 "Clear those declarations with None before optimizing.")
 
-    def _prepare_single_run(self, *, corner=None, run_label=None):
+    def _prepare_single_run(self, *, corner=None, run_label=None, use_cache=True):
         """Prepare a scalar consumer through the ordinary testbench planner."""
         from silk.exceptions import NotSupportedError
         self._require_single_run()
         if self._plan_runs(corner=corner, run_label=run_label) is not None:
             raise NotSupportedError('Optimizer cannot consume a declared run collection.')
-        return self._prepare_run(corner=corner, run_label=run_label)
+        return self._prepare_run(corner=corner, run_label=run_label,
+                                 **({'use_cache': False} if not use_cache else {}))
 
     def _plan_runs(self, *, corner=None, temperature=None, voltage=None,
                    run_label=None, _monte_carlo=None, _deterministic=False,
-                   _sample=None):
+                   _sample=None, _allocate_output=True, _order=None):
+        """Build and validate the complete plan before allocating campaign paths."""
+        saved = self.__dict__.get('_behavioral_mc_records', _UNSET)
+        subset = _order is not None and 'retained' in _order
+        try:
+            planned = self._build_run_plan(
+                corner=corner, temperature=temperature, voltage=voltage, run_label=run_label,
+                _monte_carlo=_monte_carlo, _deterministic=_deterministic, _sample=_sample,
+                _allocate_output=_allocate_output and not subset)
+            if _order is not None:
+                if _order['validate']:
+                    _validate_optimizer_plan(self, planned, corner, _order)
+                else:
+                    _, keys, _ = _optimizer_plan_inventory(self, planned, corner)
+                    _order.update(canonical=keys, ordered=list(keys))
+            if planned is not None and subset:
+                selected = set(_order['ordered'])
+                planned = [run for run in planned if run.key in selected]
+                if _allocate_output and planned and planned[0].sample is not None:
+                    count = len({run.point for run in planned})
+                    if _order.get('sample_counts'):
+                        print(f'Monte Carlo: {count} selected condition(s), '
+                              f'{len(planned)} simulations')
+                    else:
+                        samples = len(planned) // count
+                        print(f'Monte Carlo: {count} selected condition(s) × {samples} samples = '
+                              f'{len(planned)} simulations')
+            if (_allocate_output and planned and planned[0].sample is not None
+                    and planned[0].monte_carlo.output_mode == 'new'):
+                from silk.simulation.run_files import RunFiles
+
+                paths = {}
+                if subset and _order.get('sample_counts'):
+                    for retained in _order['retained']['planned'].values():
+                        campaign = retained.corner_subdir[:-1]
+                        folder = campaign[:-1]
+                        if folder not in paths:
+                            paths[folder], _ = self._output_paths(run_label, corner_subdir=campaign)
+                for index, run in enumerate(planned):
+                    folder = run.corner_subdir[:-1]
+                    if folder not in paths:
+                        tb_dir, deck_name = self._output_paths(run_label, corner_subdir=folder)
+                        files = RunFiles.resolve(os.path.join(tb_dir, deck_name), tb_dir).prepare_new()
+                        paths[folder] = files.directory
+                    directory = paths[folder]
+                    sample = run.sample
+                    if sample.wrapper_path is not None:
+                        sample = replace(sample, wrapper_path=os.path.join(
+                            directory, os.path.basename(sample.wrapper_path)))
+                    planned[index] = replace(
+                        run, sample=sample,
+                        corner_subdir=folder + (os.path.basename(directory), run.corner_subdir[-1]))
+            return planned
+        except ConfigurationError as exc:
+            if _order is not None and _order['validate']:
+                _order['invalid'] = exc
+            raise
+        finally:
+            if not _allocate_output:
+                if saved is _UNSET:
+                    self.__dict__.pop('_behavioral_mc_records', None)
+                else:
+                    self._behavioral_mc_records = saved
+
+    def _build_run_plan(self, *, corner, temperature, voltage, run_label,
+                        _monte_carlo, _deterministic, _sample, _allocate_output):
         """This test's declared runs as a list of :class:`_PlannedRun`, or
         ``None`` when it declares nothing (today's single-run path).
 
@@ -6211,6 +6477,8 @@ class ModuleTestbench:
         before any deck is written. The private ``_sample`` selector requires
         one resolved point before allocating a campaign directory and expands
         only that original sample index (public ``prepare(sample=...)``).
+        With ``_allocate_output=False``, validation and sample identities are
+        preserved and new campaign folders are omitted from the preview.
 
         A subclass that overrides ``run()`` gets ``None`` too: its override
         decides what a run is (the parallel walk already runs it in-process
@@ -6277,7 +6545,7 @@ class ModuleTestbench:
                 'multi-deck runs are unsupported.')
         if settings is None:
             if len(names) >= 2:
-                self._warn_identical_corners(names, stacklevel=4)
+                self._warn_identical_corners(names, stacklevel=5)
             return [_PlannedRun(key=key, corner=name, corner_subdir=folder,
                                 temperature=temp, supply=supply,
                                 supply_source=source, grid=grid, temperature_basis=basis, temperature_option=option,
@@ -6316,21 +6584,17 @@ class ModuleTestbench:
                     warnings.warn(
                         f"Monte Carlo process-model advisory for PDK {pdk_name!r}, "
                         f"test {self.report_key!r}, device types {', '.join(matched)}: {message}",
-                        UserWarning, stacklevel=3)
+                        UserWarning, stacklevel=4)
         indices = range(settings.n) if _sample is None else (_sample,)
         count = (f"{len(points)} point{'s' if len(points) != 1 else ''}" if grid else
                  f"{len(names)} corner{'s' if len(names) != 1 else ''}")
-        print(f'Monte Carlo: {count} × {len(indices)} samples = '
-              f'{len(points) * len(indices)} simulations')
+        if _allocate_output:
+            print(f'Monte Carlo: {count} × {len(indices)} samples = '
+                  f'{len(points) * len(indices)} simulations')
         planned = []
         for name, temp, supply, source, point, folder, basis, option in points:
             campaign_subdir = folder if isinstance(folder, tuple) else (folder,)
-            tb_dir, deck_name = self._output_paths(run_label, corner_subdir=folder)
-            if settings.output_mode == 'new':
-                from silk.simulation.run_files import RunFiles
-                files = RunFiles.resolve(os.path.join(tb_dir, deck_name), tb_dir).prepare_new()
-                tb_dir = files.directory
-                campaign_subdir += (os.path.basename(tb_dir),)
+            tb_dir, _ = self._output_paths(run_label, corner_subdir=folder)
             wrapper = None
             if settings.variation == 'both' and self._effective_simulator() != 'behavioral':
                 wrapper = os.path.join(tb_dir, 'mc_both.lib.spice')
@@ -6654,7 +6918,7 @@ class ModuleTestbench:
                 UserWarning, stacklevel=stacklevel)
 
     def _prepare_plan(self, planned, *, temperature=None, voltage=None,
-                      run_label=None):
+                      run_label=None, _measurement=None):
         """Prepare every planned run in this process, in plan order.
 
         Each prepared netlist is deep-copied before the next run's
@@ -6665,7 +6929,7 @@ class ModuleTestbench:
         propagates: the request is wrong for every run.
         """
         import traceback
-        from silk.exceptions import ConfigurationError
+        from silk.exceptions import ConfigurationError, DatabaseError
         prepared, errors = {}, {}
         for run in planned:
             try:
@@ -6673,7 +6937,7 @@ class ModuleTestbench:
                     spec = self._prepare_run(
                         run.corner, temperature=temperature, voltage=voltage,
                         run_label=run_label, corner_subdir=run.corner_subdir,
-                        sample=run.sample)
+                        sample=run.sample, **({'use_cache': False} if _measurement is not None else {}))
                     if isinstance(spec, _RunSpec):
                         spec = replace(spec, variable_values=run.variable_values)
                         from silk.circuit.test_execution import current_invocation
@@ -6682,16 +6946,29 @@ class ModuleTestbench:
                             spec = coordinator.prepare(spec)
                         from silk.simulation._worker_pickle import copy_simulation_netlist
                         spec = replace(spec, netlist=copy_simulation_netlist(spec.netlist))
-            except ConfigurationError:
+                    if _measurement is not None:
+                        _, _, capture, store, cleanup, _ = _measurement
+                        structure = capture(self, spec if isinstance(spec, _RunSpec) else None)
+                        if isinstance(spec, _RunSpec):
+                            spec = replace(spec, measurement_structure=structure, measurement_cleanup=cleanup)
+            except ConfigurationError as exc:
+                if _measurement is not None:
+                    _measurement[3](self, run.key, None, None, None, exc, run, None)
                 raise
             except Exception as exc:
+                if _measurement is not None and isinstance(exc, DatabaseError):
+                    raise
                 errors[run.key] = (f'{type(exc).__name__}: {exc}\n'
                                    f'{traceback.format_exc()}')
+                if _measurement is not None:
+                    _measurement[3](self, run.key, None, None, None, exc, run, None)
                 continue
+            if _measurement is not None and not isinstance(spec, _RunSpec):
+                store(self, run.key, None, None, spec, None, run, structure)
             prepared[run.key] = spec
         return prepared, errors
 
-    def _evaluate_plan(self, planned, prepared, outcomes, errors):
+    def _evaluate_plan(self, planned, prepared, outcomes, errors, *, _measurement=None):
         """Evaluate every simulated planned run in this process, in plan
         order; return key -> ``SpecReport``.
 
@@ -6703,10 +6980,12 @@ class ModuleTestbench:
         from silk.exceptions import ConfigurationError
         for outcome in outcomes.values():
             _reconcile_run_outcome(self, outcome)
-        for run in planned:
-            outcome = outcomes.get(run.key)
-            if outcome is not None and isinstance(outcome.error, ConfigurationError):
-                self._consume_run_outcome(outcome)
+        if _measurement is None:
+            for run in planned:
+                outcome = outcomes.get(run.key)
+                if outcome is not None and isinstance(outcome.error, ConfigurationError):
+                    self._consume_run_outcome(outcome)
+        configuration_error = None
         reports = {}
         for run in planned:
             if run.key not in prepared:
@@ -6730,16 +7009,29 @@ class ModuleTestbench:
                     if run.variable_values:
                         reports[run.key].parameters['silk_run_variables'] = {
                             var.name: value for var, value in spec.variable_values}
-            except ConfigurationError:
-                raise
+            except ConfigurationError as exc:
+                if _measurement is None:
+                    raise
+                # Every worker outcome in this batch already finished. Save
+                # those measurements before propagating the refusal.
+                _measurement[3](self, run.key, spec, outcome, None, exc, run, spec.measurement_structure)
+                if configuration_error is None:
+                    configuration_error = exc
             except Exception as exc:
                 errors[run.key] = outcome.error_text or (
                     f'{type(exc).__name__}: {exc}\n{traceback.format_exc()}')
+                if _measurement is not None:
+                    _measurement[3](self, run.key, spec, outcome, None, exc, run, spec.measurement_structure)
+            else:
+                if _measurement is not None:
+                    _measurement[3](self, run.key, spec, outcome, report, None, run, spec.measurement_structure)
+        if configuration_error is not None:
+            raise configuration_error
         return reports
 
     def _collect_runs(self, planned, reports, errors, *, rerun_config=None,
                       replay_signature=None, campaign_source=None, draw_scheme=None,
-                      rerun_samples=()):
+                      rerun_samples=(), reordered=False, _order=None):
         """The :class:`~silk.circuit.spec_report.CornerResults` of a plan.
 
         *reports*: key -> ``SpecReport``; *errors*: key -> formatted error.
@@ -6763,7 +7055,24 @@ class ModuleTestbench:
         """
         from silk.circuit.spec_report import CornerResults
         from silk.circuit.monte_carlo import SampleFailure
+        latest = next(reversed(reports.values()), None)
+        new_points = None
+        if _order is not None and 'retained' in _order:
+            retained = _order['retained']
+            new_points = {run.point for run in planned}
+            retained['planned'].update((run.key, run) for run in planned)
+            retained['reports'].update(reports)
+            retained['errors'].update(errors)
+            retained['reruns'].update(rerun_samples)
+            planned = [retained['planned'][key] for key in _order['canonical']
+                       if key in retained['planned']]
+            reports, errors = retained['reports'], retained['errors']
+            rerun_samples = [run.key for run in planned if run.key in retained['reruns']]
+            reordered = True
         order = [run.key for run in planned]
+        if reordered:
+            reports = {key: reports[key] for key in order if key in reports}
+
         failed = {key: errors[key] for key in order if key in errors}
         samples = [run for run in planned if run.sample is not None]
         inventory = [dict(key=run.key, corner=run.corner, temperature=run.temperature,
@@ -6786,6 +7095,8 @@ class ModuleTestbench:
                 self._sweep_table = {}
                 self._sweep_states = {}
                 self._sweep_generations = {}
+            if _order is not None and 'retained' in _order and not failed:
+                raise SimulationError(f"test {self.test_name!r}: no declared run produced evidence")
             first = next(iter(failed))
             raise SimulationError(
                 f"test {self.test_name!r}: every declared run failed "
@@ -6796,11 +7107,21 @@ class ModuleTestbench:
                      for run in samples}
                     if samples else failed))
         from silk.circuit.test_placement import retain_plan
+
+        def retain():
+            retain_plan(self, reports, samples=bool(samples))
+            selection = current_placement(self)
+            if reordered and selection is not None and latest is not None:
+                selection.evidence.report = latest
+                selection.evidence.results = latest.sim_results
+                selection.evidence.values['_metric_values'] = dict(latest.metrics)
+                self._metric_values = dict(latest.metrics)
+
         if not samples:
             self._sweep_table = _retained_sweep(reports)
             self._sweep_generations = {key: getattr(report, '_raw_generation', None)
                                        for key, report in reports.items()}
-            retain_plan(self, reports)
+            retain()
             return CornerResults(reports, failed=failed, skip_unavailable=True, **metadata)
         from silk.circuit.monte_carlo import MonteCarloResults, SampleFailure
         seeds = {run.key: run.sample.seed for run in samples}
@@ -6812,12 +7133,12 @@ class ModuleTestbench:
         self._sweep_table = {_sample_label(key): path
                              for key, path in retained.items()}
         self._mc_samples = retained
-        retain_plan(self, reports, samples=True)
+        retain()
         settings = samples[0].monte_carlo
         draws = None
         if settings.record_draws:
             draws = self._draw_table(samples, reports, seeds,
-                                     (rerun_config or {}).get('run_label'))
+                                     (rerun_config or {}).get('run_label'), new_points)
         return MonteCarloResults(
             {key: reports[key] for key in order if key in reports},
             settings=settings,
@@ -6831,7 +7152,7 @@ class ModuleTestbench:
             rerun_samples=rerun_samples,
             spec_declarations=self._specs, **metadata)
 
-    def _draw_table(self, samples, reports, seeds, run_label):
+    def _draw_table(self, samples, reports, seeds, run_label, new_points=None):
         """The run's :class:`~silk.circuit.monte_carlo_draws.DrawTable`, written
         beside the corner's sample folders (inside its campaign folder in new
         mode): one row per sample that produced a report.
@@ -6866,6 +7187,8 @@ class ModuleTestbench:
             {run.key: reports[run.key]._mc_draws for run in samples
              if run.key in reports}, sorted(map(str, skipped)), raw=raw)
         for point in dict.fromkeys(run.point for run in samples):
+            if new_points is not None and point not in new_points:
+                continue
             sample = next(run for run in samples if run.point == point)
             tb_dir, _ = self._output_paths(
                 run_label, corner_subdir=sample.corner_subdir[:-1])
@@ -6950,7 +7273,7 @@ class ModuleTestbench:
         return rerun
 
     def _run_plan(self, planned, *, temperature=None, voltage=None,
-                  run_label=None, n_workers=None):
+                  run_label=None, n_workers=None, _order=None, _measurement=None):
         """Run a declared plan: prepare, simulate through the shared
         executor, evaluate in plan order, collect.
 
@@ -6994,45 +7317,60 @@ class ModuleTestbench:
                                       for run in planned
                                       if run.sample.wrapper_path):
                 _write_wrapper(self.pdk_details, path)
-        elif workers == 1:
+        elif workers == 1 and (_order is None or 'retained' not in _order):
             size = max(len(planned), 1)
-        reports, errors = {}, {}
+        dispatch = planned
+        if _order is not None and _order['ordered'] != _order['canonical']:
+            by_key = {run.key: run for run in planned}
+            dispatch = [by_key[key] for key in _order['ordered']]
+        reports, errors, submitted = {}, {}, []
+        archive = {'_measurement': _measurement} if _measurement is not None else {}
         if per_process > 1:
             return self._run_chunked(planned, workers, per_process, config,
-                                     replay_signature, campaign_source, draw_scheme)
+                                     replay_signature, campaign_source, draw_scheme,
+                                     dispatch=dispatch, order=_order, **archive)
         for start in range(0, len(planned), size):
-            batch = planned[start:start + size]
-            prepared, batch_errors = self._prepare_plan(batch, **config)
+            batch = dispatch[start:start + size]
+            prepared, batch_errors = self._prepare_plan(batch, **config, **archive)
             keys, tasks = _plan_tasks(batch, prepared)
+            submitted.extend(keys)
             outcomes = {key: _planned_outcome(o, prepared[key]) for key, o in
                         zip(keys, run_tasks(tasks, n_workers=workers))}
             reports.update(self._evaluate_plan(batch, prepared, outcomes,
-                                               batch_errors))
+                                               batch_errors, **archive))
+            if _measurement is not None:
+                _measurement[5]()
             errors.update(batch_errors)
             del prepared, keys, tasks, outcomes
+        if _order is not None:
+            _order.update(submitted=submitted, rerun=[])
         return self._collect_runs(planned, reports, errors,
                                   rerun_config=config, replay_signature=replay_signature,
-                                  campaign_source=campaign_source, draw_scheme=draw_scheme)
+                                  campaign_source=campaign_source, draw_scheme=draw_scheme,
+                                  reordered=dispatch is not planned, _order=_order)
 
     def _run_chunked(self, planned, workers, per_process, config,
-                     replay_signature, campaign_source, draw_scheme):
+                     replay_signature, campaign_source, draw_scheme, *, dispatch=None,
+                     order=None, _measurement=None):
         """Run Monte Carlo samples ``per_process`` to an ngspice process. A chunk is up to *per_process* consecutive samples of
         one corner and one :class:`~silk.simulation.executor.RunTask`;
         *workers* chunks run at a time. Evaluation, collection and result
         order are those of the one-process-per-sample path."""
         from silk.simulation.executor import RunOutcome, RunTask, run_tasks
         chunks = []
-        for run in planned:
+        for run in planned if dispatch is None else dispatch:
             if (chunks and chunks[-1][0].point == run.point
                     and len(chunks[-1]) < per_process):
                 chunks[-1].append(run)
             else:
                 chunks.append([run])
-        reports, errors, rerun_samples = {}, {}, []
+        reports, errors, rerun_samples, submitted = {}, {}, [], []
+        archive = {'_measurement': _measurement} if _measurement is not None else {}
+        retries_known = True
         for start in range(0, len(chunks), workers):
             group = chunks[start:start + workers]
             batch = [run for chunk in group for run in chunk]
-            prepared, batch_errors = self._prepare_plan(batch, **config)
+            prepared, batch_errors = self._prepare_plan(batch, **config, **archive)
             tasks, task_keys = [], []
             for chunk in group:
                 keys = [run.key for run in chunk
@@ -7045,9 +7383,11 @@ class ModuleTestbench:
                 tasks.append(RunTask(fn=_chunk_simulate_task, run_dir=chunk_dir,
                                      args=(specs, chunk_dir), simulator='ngspice'))
                 task_keys.append(keys)
+                submitted.extend(keys)
             outcomes = {}
             for keys, result in zip(task_keys, run_tasks(tasks, n_workers=workers)):
                 if result.error is not None:
+                    retries_known = False
                     for key in keys:
                         outcomes[key] = _planned_outcome(result, prepared[key])
                     continue
@@ -7058,7 +7398,9 @@ class ModuleTestbench:
                                    value=member), prepared[key])
                 rerun_samples += [(keys[position], why) for position, why in rerun]
             reports.update(self._evaluate_plan(batch, prepared, outcomes,
-                                               batch_errors))
+                                               batch_errors, **archive))
+            if _measurement is not None:
+                _measurement[5]()
             errors.update(batch_errors)
         if rerun_samples:
             import warnings
@@ -7070,10 +7412,14 @@ class ModuleTestbench:
                 f"launched) and were rerun one per process: {detail}. See "
                 f"MonteCarloResults.rerun_samples.", RuntimeWarning, stacklevel=2)
         rerun_samples = [key for key, _ in rerun_samples]
+        if order is not None:
+            order.update(submitted=submitted, rerun=rerun_samples if retries_known else None)
+        rerun_keys = set(rerun_samples)
         return self._collect_runs(planned, reports, errors,
                                   rerun_config=config, replay_signature=replay_signature,
                                   campaign_source=campaign_source, draw_scheme=draw_scheme,
-                                  rerun_samples=rerun_samples)
+                                  rerun_samples=[run.key for run in planned if run.key in rerun_keys],
+                                  reordered=dispatch is not None and dispatch is not planned, _order=order)
 
     def _check_sweep_sources(self):
         """Refuse a DC or Noise analysis whose source this bench lacks.
@@ -7329,7 +7675,7 @@ class ModuleTestbench:
         )
         workers = resolve_n_workers(n_workers, backend=self._effective_simulator())
 
-        # --- Prepare every corner in THIS process (owner ruling). Each
+        # --- Prepare every corner in this process. Each
         # corner's netlist state is deep-copied immediately after preparing
         # it, before the next corner's _prepare_run() mutates the one live
         # netlist (self.netlist) again for the corner after that —
@@ -7367,7 +7713,7 @@ class ModuleTestbench:
         outcome_by_corner = dict(zip(to_simulate, outcomes))
 
         # --- Evaluate every simulated corner in THIS process, one at a
-        # time, in request order (owner ruling) — so serial and parallel
+        # time, in request order so serial and parallel
         # sweeps make the identical sequence of self.netlist mutations and
         # cache writes.
         reports = {}

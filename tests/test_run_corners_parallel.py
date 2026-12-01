@@ -174,7 +174,7 @@ def test_netlist_identity_unchanged_after_parallel_run_corners(tmp_path):
 @needs_ngspice
 @pytest.mark.filterwarnings('ignore:run\\(voltage=...\\) is deprecated:DeprecationWarning')
 def test_first_corner_evaluates_with_its_own_state_not_the_last_prepared_corner(tmp_path):
-    """Reviewer note (TASK-301.5 cross-check): run_corners() prepares every
+    """run_corners() prepares every
     corner in this process before simulating or evaluating any of them, so
     by the time the FIRST corner is evaluated, the live netlist's own
     preparation-phase bookkeeping (``_declared_supply`` and friends, set
@@ -257,9 +257,8 @@ def test_serial_and_parallel_are_identical_on_a_real_sky130_bench(tmp_path):
 @needs_pdk
 @needs_ngspice
 def test_measured_speedup_on_a_five_corner_sky130_bench(tmp_path):
-    """AC #3: measured speed-up on a 5-corner sky130 bench, recorded in the
-    task notes (not asserted here beyond 'still correct' -- wall-clock
-    speed-up is a measurement, not a fast-suite gate)."""
+    """Measure serial and parallel elapsed time across five sky130 corners.
+    Assert result equivalence. Elapsed times are diagnostic."""
     pdk = load_pdk('sky130')
     corners = ['tt', 'ff', 'ss', 'sf', 'fs']
 

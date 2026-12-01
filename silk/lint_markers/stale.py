@@ -120,9 +120,9 @@ def find_stale_markers(module) -> list:
 
     elem_dict = getattr(module, 'elem_dict', None) or {}
     for marker in getattr(module, '_no_connect_ports', []):
-        entry = elem_dict.get(marker.instance)
-        device = entry.get('device') if entry else None
-        pin = (getattr(device, 'pin_list', None) or {}).get(marker.port)
+        entry = elem_dict.get(marker.instance) or {}
+        pins = entry.get('pin_list', getattr(entry.get('device'), 'pin_list', None))
+        pin = (pins or {}).get(marker.port)
         net_name = getattr(pin, 'net', None) if pin is not None else None
         if net_name:
             stale.append(StaleMarker(kind='port', reason=marker.reason,

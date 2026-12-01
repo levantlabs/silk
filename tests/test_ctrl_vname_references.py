@@ -109,7 +109,8 @@ def test_control_eligibility_follows_source_class_not_type_spelling(monkeypatch)
     with pytest.raises(ValueError, match="unknown type 'Ammeter'"):
         CircuitSpec.from_dict(spec)
     from silk.codegen.generator import _source_meta
-    monkeypatch.setitem(_source_meta()['sources'], 'Ammeter', {'alias': 'v'})
+    catalog = _source_meta()['sources']
+    monkeypatch.setitem(catalog, 'Ammeter', dict(catalog['VoltageSource'], alias='v'))
     CircuitSpec.from_dict(spec)
     assert "sources.vdc('target'" in Generator().generate(spec)
 
@@ -183,12 +184,10 @@ def test_ccvs_sensing_behavioral_current_raises_via_full_codegen():
 
 
 def test_source_schema_export_stays_byte_identical():
-    # TASK-535: Sine.voffset now defaults to zero; positional order is unchanged.
-    # Re-pin deliberately on the next intentional schema change; the six
-    # pre-existing entries' own byte-identity is separately asserted in
-    # tests/test_source_schema.py::test_six_pre_existing_entries_byte_identical.
+    # Removing simulator_support from each waveform recovers the previous
+    # export digest. The historical source entries have a separate fixture.
     assert hashlib.sha256(export_source_schema_json().encode('utf-8')).hexdigest() == (
-        '3ba8bde9b845b5ad26417bba2f30556975f1fc6e3076c0368f9fd631e5434273'
+        '2a460c8d16919e2a74f2a052547bbc6ce1efd798394b3bd6ee5047e10345258f'
     )
 
 
@@ -206,7 +205,7 @@ def test_eligible_control_senses_one_milliamp_in_ngspice(tmp_path, target_cls,
     ``ctrl_vname`` here — ``target``'s own (for the CCVS case) and
     ``readout``'s — is the referenced source's PYTHON INSTANCE NAME, exactly
     as documented and as a caller would write it; silk translates each to its
-    SPICE element name at deck emission (owner ruling, TASK-282.4), so the
+    SPICE element name at deck emission, so the
     test never touches ``to_spice()`` to build a reference.
     """
     CircuitSpec.from_dict(_spec(target_cls.__name__, params))

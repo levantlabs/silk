@@ -16,13 +16,13 @@ def _make_amp(pdk, tmp_path):
 
 def _routing_model():
     from silk.layout.routing_model import RoutingModel
-    return RoutingModel(sheet_resistance=0.1, cap_per_um2=0.04,
+    return RoutingModel(sheet_resistance=0.1, cap_area_per_um2=0.04, cap_fringe_per_um=0,
                         j_max=1e-3, min_width=0.14, max_width=10.0)
 
 
 def _run_estimate(module):
     from silk.layout.estimator import estimate_layout
-    return estimate_layout(module, _routing_model())
+    return estimate_layout(module, _routing_model(), return_net='vss')
 
 
 # ---------------------------------------------------------------------------
@@ -192,8 +192,8 @@ class TestLayoutProvenanceMarkdown:
         assert 'routing overhead 2' in md
 
     def test_packing_factor_only_does_not_raise(self, pdk, tmp_path):
-        """routing_overhead is None while packing_factor is set — the bug
-        the reviewer found: f'{None:g}' used to raise TypeError here."""
+        """A packing factor can be present without routing overhead.
+        Formatting the report must handle the missing value."""
         from silk.circuit.report import generate_report
         amp = _make_amp(pdk, tmp_path)
         est = _make_estimate(packing_factor=1.5, routing_overhead=None)
@@ -257,13 +257,19 @@ def _layout_dict(**provenance):
 
 class TestLayoutProvenanceJsonCompatibility:
 
-    def test_old_format_missing_keys(self):
+    def test_old_format_missing_keys(self, pdk, tmp_path):
         """A file written before packing_factor/routing_overhead existed:
         the keys are absent entirely, not null."""
         from silk.circuit.report import _layout_from_dict
+        from silk.layout import inject_parasitics
+
         le = _layout_from_dict(_layout_dict())
         assert le.packing_factor is None
         assert le.routing_overhead is None
+        assert le.return_net is None
+        assert le.capacitance_basis is None
+        with pytest.raises(ValueError, match="no complete wire-capacitance basis"):
+            inject_parasitics(_make_amp(pdk, tmp_path), le)
 
     def test_captured_both_null(self):
         from silk.circuit.report import _layout_from_dict
@@ -288,7 +294,7 @@ def _run_capped_estimate(module):
     from silk.layout.estimator import estimate_layout
     for net in module.net_dict.values():
         net.peak_current = 0.020
-    return estimate_layout(module, _routing_model())
+    return estimate_layout(module, _routing_model(), return_net='vss')
 
 
 class TestRequiredWidthExceedsMaxReportPaths:
@@ -370,22 +376,31 @@ def test_child_footprint_reaches_attached_markdown_and_json(pdk, tmp_path):
     import math
 
     from silk.circuit.modules import Module
-    from silk.circuit.report import generate_report
+    from silk.circuit.report import CircuitReport, _layout_from_dict, generate_report
     from silk.layout import estimate_layout
 
     child = _make_amp(pdk, tmp_path)
     child_est = _run_estimate(child)
+    child_report = generate_report(child, layout_estimate=child_est, auto_discover_config=False)
+    child_path = tmp_path / 'automatic.json'
+    child_report.save_json(str(child_path))
+    restored_child = CircuitReport.load_json(str(child_path)).layout_estimate
+    assert restored_child.area_basis == 'pdk'
+    assert restored_child.devices == child_est.devices
+    assert restored_child.nets == child_est.nets
+    assert restored_child.bounding_box == child_est.bounding_box
     child_area = math.prod(child_est.bounding_box)
-    assert child_area == pytest.approx(3.6)
+    assert child_area == pytest.approx(2 * (4 + 0.57) * (0.18 + 0.57))
+    assert child_est.area_basis == 'pdk'
     parent = Module('PDK_skywater130', str(tmp_path), 'parent.cir',
                     pdk_details=pdk)
     parent.add_module(child, 'xamp')
     instance = parent.elem_dict['xamp']['device']
     assert instance is child
-    est = estimate_layout(parent, _routing_model(), packing_factor=7)
-    side = math.sqrt(7.2)
+    est = estimate_layout(parent, _routing_model(), return_net='0', packing_factor=7)
+    side = math.sqrt(2 * child_area)
     assert est.bounding_box == pytest.approx((side, side))
-    assert est.devices['xamp'].area == instance.estimated_area == pytest.approx(3.6)
+    assert est.devices['xamp'].area == instance.estimated_area == pytest.approx(child_area)
     assert instance.bounding_box == child_est.bounding_box
 
     report = generate_report(parent, layout_estimate=est,
@@ -397,7 +412,14 @@ def test_child_footprint_reaches_attached_markdown_and_json(pdk, tmp_path):
     assert layout['bounding_box'] == pytest.approx([side, side])
     assert layout['devices']['xamp']['area'] == pytest.approx(child_area)
     assert layout['packing_factor'] == 7
+    assert layout['area_basis'] == 'manual'
+    assert CircuitReport.load_json(str(out)).layout_estimate.area_basis == 'manual'
+    del layout['area_basis']
+    assert _layout_from_dict(layout).area_basis is None
     assert layout['routing_overhead'] == 2
+    assert CircuitReport.load_json(str(out)).layout_estimate.child_footprints == est.child_footprints
+    del layout['child_footprints']
+    assert _layout_from_dict(layout).child_footprints == {}
 
 
 def test_attached_estimate_and_warning_reach_markdown_json_and_html(tmp_path):
@@ -418,9 +440,9 @@ def test_attached_estimate_and_warning_reach_markdown_json_and_html(tmp_path):
     ckt.declare_match_pair('pair12', 'r1', 'r2')
     ckt.declare_match_pair('pair23', 'r2', 'r3')
     estimate = estimate_layout(ckt, RoutingModel(
-        sheet_resistance=0.1, cap_per_um2=0.04,
+        sheet_resistance=0.1, cap_area_per_um2=0.04, cap_fringe_per_um=0,
         j_max=1e-3, min_width=0.14, max_width=10.0,
-    ))
+    ), return_net='vss')
     report = generate_report(ckt, layout_estimate=estimate,
                              auto_discover_config=False)
     plain = generate_report(ckt, auto_discover_config=False)
@@ -445,3 +467,201 @@ def test_attached_estimate_and_warning_reach_markdown_json_and_html(tmp_path):
     assert 'Layout Estimate' not in plain._to_html()
     assert 'Layout Estimate' not in plain._to_markdown()
     ckt.close()
+
+
+def test_sourced_layout_round_trip_preserves_injectable_evidence(pdk, tmp_path):
+    from dataclasses import replace
+
+    from silk.circuit.report import CircuitReport, generate_report
+    from silk.layout import RoutingModel, estimate_layout, inject_parasitics
+
+    amp = _make_amp(pdk, tmp_path)
+    metal = RoutingModel.from_pdk('sky130')
+    estimate = estimate_layout(amp, metal, return_net='VSS')
+    estimate = replace(estimate, child_footprints={'child': (4.0, 'estimated')})
+    report = generate_report(amp, layout_estimate=estimate, auto_discover_config=False)
+    path = tmp_path / 'layout.json'
+    report.save_json(path)
+    reloaded = CircuitReport.load_json(path)
+    assert reloaded.layout_estimate == estimate
+    for rendered in (reloaded._to_html(), reloaded._to_markdown()):
+        for label in ('Area C', 'Fringe C', 'Strip R', 'Return net', 'Child Footprints',
+                      'vss', 'area plus fringe', 'substrate'):
+            assert label in rendered
+    inject_parasitics(amp, reloaded.layout_estimate, 'c_only', routing_model=metal)
+    assert amp.passives_dict['__par_C_vout'].nets['n'] == 'vss'
+
+
+def test_qualified_report_records_assertions(pdk, tmp_path):
+    from silk import RoutingModel, estimate_layout
+    from silk.circuit.report import CircuitReport, generate_report
+
+    amp = _make_amp(pdk, tmp_path)
+    amp.net_dict['vout'].rms_current = 0.0061
+    estimate = estimate_layout(amp, RoutingModel.from_pdk('sky130'), return_net='vss',
+                               current_statistic='rms', current_temperature=90,
+                               current_direction='bidirectional')
+    report = generate_report(amp, layout_estimate=estimate, auto_discover_config=False)
+    markdown = report._to_markdown()
+    assert 'Caller-asserted current temperature' in markdown
+    assert 'Caller-asserted current direction' in markdown
+    assert 'Governing current check' in report._render_layout_html()
+    path = str(tmp_path / 'report.json')
+    report.save_json(path)
+    assert 'nominal_current' not in (tmp_path / 'report.json').read_text()
+    restored = CircuitReport.load_json(path).layout_estimate
+    assert restored.current_temperature == 90
+    assert restored.current_direction == 'bidirectional'
+    assert restored.nets == estimate.nets
+
+
+def test_qualified_width_domain_governs_in_report_and_json(pdk, tmp_path):
+    from dataclasses import replace
+    from silk import RoutingModel, estimate_layout
+    from silk.circuit.report import CircuitReport, generate_report
+
+    amp = _make_amp(pdk, tmp_path)
+    amp.net_dict['vout'].avg_current = 0.002
+    amp.net_dict['vout'].rms_current = 0.001
+    model = replace(RoutingModel.from_pdk('sky130'), _current_limits=(
+        ('average', 'annotated', 0.001, 'A/um', 90, None, 0.14, None, ()),
+        ('rms', 'annotated', 0.001, 'A/um', 90, None, 3, None, ()),
+    ))
+    for statistic, width in (('average', 2), ('rms', 3), ('worst', 3)):
+        estimate = estimate_layout(amp, model, return_net='vss',
+                                   current_statistic=statistic, current_temperature=90)
+        assert estimate.nets['vout'].width == pytest.approx(width)
+    assert estimate.nets['vout'].current_governing_check == 'rms'
+
+    report = generate_report(amp, layout_estimate=estimate, auto_discover_config=False)
+    path = tmp_path / 'qualified-width-domain.json'
+    report.save_json(path)
+    reloaded = CircuitReport.load_json(path)
+    assert reloaded.layout_estimate.nets['vout'].current_governing_check == 'rms'
+    for rendered in (report, reloaded):
+        assert '| average, rms | rms | peak |' in rendered._to_markdown()
+        assert '<td>average, rms</td><td>rms</td><td>peak</td>' in rendered._render_layout_html()
+
+
+def test_matched_groups_round_trip(pdk, tmp_path):
+    import json
+
+    from silk.circuit.report import CircuitReport, _layout_from_dict, generate_report
+
+    amp = _make_amp(pdk, tmp_path)
+    amp.add(pdk.nmos1p8('mn2', d='dn', g='gn', s='vss', b='vss', w=4, l=0.18))
+    amp.declare_match_pair('pair', 'mn1', 'mn2')
+    estimate = _run_estimate(amp)
+    assert len(estimate.equivalence_classes) == 2
+    report = generate_report(amp, layout_estimate=estimate, auto_discover_config=False)
+    path = tmp_path / 'groups.json'
+    report.save_json(str(path))
+    saved = json.loads(path.read_text())
+    layout = saved['layout']
+    assert layout['equivalence_classes'] == {
+        key: list(members) for key, members in estimate.equivalence_classes.items()
+    }
+    assert saved['schema_version'] == 5
+    for restored in (_layout_from_dict(layout), CircuitReport.load_json(str(path)).layout_estimate):
+        assert list(restored.equivalence_classes.items()) == list(estimate.equivalence_classes.items())
+        assert restored.nets == estimate.nets
+    del layout['equivalence_classes']
+    assert _layout_from_dict(layout).equivalence_classes == {}
+    layout['equivalence_classes'] = {}
+    assert _layout_from_dict(layout).equivalence_classes == {}
+
+
+def test_layout_identity_json_allows_checked_injection_and_explicit_old_replay(tmp_path):
+    import json
+
+    from silk.circuit.report import CircuitReport, generate_report
+    from silk.layout import RoutingModel, capture_layout, estimate_layout, inject_parasitics
+    from silk.pdk import load_pdk
+
+    pdk = load_pdk('sky130')
+    dut = _make_amp(pdk, tmp_path)
+    model = RoutingModel.from_pdk(pdk, layer='met2', reference_layer='met1')
+    estimate = estimate_layout(dut, model, return_net='vss', current_temperature=90,
+                               current_direction='unidirectional')
+    report = generate_report(dut, layout_estimate=estimate, auto_discover_config=False)
+    path = tmp_path / 'report.json'
+    report.save_json(str(path))
+    payload = json.loads(path.read_text())
+    assert payload['schema_version'] == 5
+    layout = payload['layout']
+    assert layout['structure_scheme'] == 'silk.structure/v4'
+    assert layout['structure_hash'] == estimate.structure_hash
+    assert layout['routing_files'] == [{
+        'routing_model_id': model.id,
+        'file_sha256': model.routing_file_sha256,
+        'layer': 'met2',
+        'reference_layer': 'met1',
+    }]
+    assert model.routing_file_sha256 is not None
+    assert layout['caller_asserted_current_temperature_c'] == 90
+    assert layout['caller_asserted_current_direction'] == 'unidirectional'
+    del model
+
+    reloaded = CircuitReport.load_json(str(path)).layout_estimate
+    assert reloaded.digest() == estimate.digest()
+    inject_parasitics(dut, reloaded)
+    assert dut.passives_dict['__par_C_vout'].value == estimate.nets['vout'].c_farads
+
+    for key in ('structure_scheme', 'structure_hash', 'routing_files'):
+        del layout[key]
+    path.write_text(json.dumps(payload))
+    legacy = CircuitReport.load_json(str(path)).layout_estimate
+    assert legacy.structure_scheme is legacy.structure_hash is legacy.routing_files is None
+    with pytest.raises(ValueError, match='no supported source-design identity'):
+        inject_parasitics(dut, legacy)
+    inject_parasitics(dut, legacy, historical_replay=True)
+    assert dut._parasitics_stamp['historical_replay'] is True
+    assert dut._parasitics_stamp['routing_files'] is None
+
+    captured_report = generate_report(dut, layout_estimate=capture_layout(dut),
+                                      auto_discover_config=False)
+    captured_report.save_json(str(path))
+    capture = CircuitReport.load_json(str(path)).layout_estimate
+    with pytest.raises(ValueError, match='no complete wire-capacitance basis'):
+        inject_parasitics(dut, capture, historical_replay=True)
+
+
+def test_applied_parasitics_provenance_round_trips_and_renders_safely(pdk, tmp_path):
+    from dataclasses import replace
+
+    from silk.circuit.report import CircuitReport, generate_report
+    from silk.circuit.report_diff import diff_reports
+    from silk.simulation.provenance import RunProvenance
+
+    stamp = {
+        'owner_path': '$/child<img>',
+        'estimate_sha256': 'a' * 64,
+        'routing_model_id': 'b' * 16,
+        'routing_files': None,
+        'mode': 'c_only',
+        'element_counts': {'C': 3, 'R': 0},
+        'historical_replay': True,
+    }
+    record = RunProvenance.from_dict({
+        'scheme': 'silk.provenance/v4', 'run_origin': 'silk-launch',
+        'parasitics': [stamp],
+    })
+    report = generate_report(_make_amp(pdk, tmp_path), auto_discover_config=False)
+    report.provenance = [record]
+    path = tmp_path / 'report.json'
+    report.save_json(str(path))
+    loaded = CircuitReport.load_json(str(path))
+    assert loaded.provenance[0].to_dict()['parasitics'] == [stamp]
+    without_injection = replace(loaded, provenance=[replace(record, parasitics=[])])
+    diff = diff_reports(without_injection, loaded)
+    assert diff.provenance_diff.changed == [
+        {'record': 0, 'field': 'parasitics', 'a': [], 'b': [stamp]},
+    ]
+    markdown, html = loaded._to_markdown(), loaded._to_html()
+    assert r'\$/child&lt;img&gt;' in markdown
+    assert '$/child&lt;img&gt;' in html
+    for output in (markdown, html):
+        assert 'Applied parasitics' in output
+        assert 'a' * 64 in output
+        assert 'historical replay' in output
+        assert '<img>' not in output

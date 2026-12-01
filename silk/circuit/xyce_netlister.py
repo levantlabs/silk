@@ -118,26 +118,52 @@ class XyceNetlister(PySpiceNetlister):
 
         walk(module_dict)
 
-    def generate_pdk_include(self, corner='tt', sample=None):
-        # Xyce has no OSDI loader — the compiled-Verilog-A mechanism is
-        # ngspice's. A PDK that declares `library.osdi:` cannot run here at
-        # all, so refuse at netlist time with the reason instead of letting
-        # Xyce fail on every model card.
-        #
-        # The refusal is scoped to decks that actually reference PDK models by
-        # virtue of WHERE it lives: `generate_complete_netlist` calls this
-        # method only when `deck_uses_pdk_devices` says the include block is
-        # needed. An ideal R/C/V bench under a loaded SG13G2 therefore emits
-        # and runs on Xyce instead of being refused for models it never names.
-        if getattr(self.pdk_details, 'osdi_files', None):
-            from silk.exceptions import NotSupportedError
-            raise NotSupportedError(
-                'This PDK\'s device models are compiled Verilog-A (OSDI), '
-                'which Xyce cannot load — OSDI is an ngspice mechanism. '
-                "Use simulator='ngspice' (with the plugins compiled: see "
-                'docs/installing-the-pdk.md).'
-            )
-        return super().generate_pdk_include(corner, sample=sample)
+    def _primary_pdk_route(self, corner, sample):
+        pdk = self.pdk_details
+        route, cards = super()._primary_pdk_route(corner, sample)
+        if getattr(pdk, 'osdi_files', None):
+            native_library = getattr(pdk, 'xyce_library_location', None)
+            if route == 'corner':
+                meta = pdk.corners[corner]
+                native = bool(meta.get('xyce_includes'))
+            elif route == 'wrapper':
+                # The generated wrapper includes these process files directly.
+                native = bool(native_library and
+                              native_library in pdk.statistical.process_includes)
+            else:
+                native = bool(native_library)
+            if not native:
+                from silk.exceptions import NotSupportedError
+                remedy = (
+                    "Set xyce_includes for this corner or use xyce_lib_path "
+                    "when the corner has no generic includes."
+                    if sample is None else
+                    "Set xyce_lib_path for the sample library and include that "
+                    "file in the process includes if the sample uses a wrapper."
+                )
+                raise NotSupportedError(
+                    f"Corner {corner!r} has no Xyce-native model route for this "
+                    f"deck. OSDI plugins require ngspice. {remedy} "
+                    "Alternatively, use simulator='ngspice' with compiled plugins."
+                )
+        return route, cards
+
+    def require_native_model_files(self, corner, sample):
+        """Check the selected model files for an OSDI PDK's Xyce run."""
+        import os
+        from silk.exceptions import SimulationError
+
+        route, cards = self._primary_pdk_route(corner, sample)
+        paths = [file for file, _, _ in cards]
+        if route == 'wrapper':
+            paths.extend(self.pdk_details.statistical.process_includes)
+        paths.extend(self._pdk_extra_includes())
+        for file in paths:
+            if not os.path.isfile(file):
+                raise SimulationError(
+                    f"Xyce model file for corner {corner!r} is not on disk: {file}. "
+                    "Install the PDK's Xyce models or correct the manifest paths."
+                )
 
     # Prefer a manifest's `xyce_*` fields (xyce_includes per corner,
     # xyce_library_location, xyce_extra_includes) when it declares them —
@@ -250,17 +276,15 @@ class XyceNetlister(PySpiceNetlister):
         # TASK-330.8: resolved (and, for Xyce, capability-checked) BEFORE
         # anything below — one bad .print symbol aborts the WHOLE Xyce run,
         # so this must raise here, not read back as a missing vector.
-        # corner is unused on this path: the ngspice-only preflight
-        # (reviewer ruling 2026-09-28) never runs for simulator='xyce'.
+        # The corner is only used in ngspice preflight.
         probe_terms = self._resolve_device_probe_lines(
             elem_dict, device_probe_requests, sim_analysis_dict,
             simulator='xyce', corner=corner)
         current_terms = self._source_current_terms(
             current_probe_names, source_instance_names)
         if save_device_params:
-            # TASK-330.5, reviewer ruling (A): owner rule #1 ("device
-            # parameters are captured on an operating-point run only, never
-            # per timestep/sweep-point") applies on Xyce too. Appending
+            # TASK-330.5: capture device parameters only at the operating
+            # point. Appending
             # N()/ID() to a '.print tran' or a multi-point '.print dc' would
             # record them at EVERY solve point — forbidden regardless of
             # backend. Op() is the only analysis that renders as a

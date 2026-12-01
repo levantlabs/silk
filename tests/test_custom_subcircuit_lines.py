@@ -162,7 +162,7 @@ def test_child_custom_change_after_generation_refuses_launch(
     launch.assert_not_called()
 
 
-# --- structural identity stays custom-blind (reviewer ruling) ----------------
+# --- Structural identity ignores custom lines --------------------------------
 
 def _struct_hash(module):
     from silk.circuit.circuit_elements import _module_structure_hash

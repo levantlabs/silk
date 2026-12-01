@@ -149,9 +149,8 @@ def test_additional_sky130_mos_op_table(tmp_path, backend, kind, polarity, w, l,
 def _record(path='xm1', name=_UNSET, model='m', polarity='n', declared=(), values=None, **geom):
     """``name`` defaults to ``_UNSET`` rather than ``None`` so a caller who
     doesn't pass it gets a record with NO ``'name'`` key at all -- the
-    actual shape of a pre-TASK-330.7 ``op_devices`` record (never a present
-    key holding ``None``), which is what the backward-compatibility ruling
-    asks be tested against."""
+    shape of a pre-TASK-330.7 ``op_devices`` record: the key is absent,
+    rather than present with a ``None`` value."""
     base = {p: float('nan') for p in (
         'id', 'vgs', 'vds', 'vbs', 'vth', 'vdsat', 'gm', 'gds', 'gmbs',
         'cgg', 'cgs', 'cgd', 'cgso', 'cgdo', 'cgbo', 'capbd', 'capbs')}
@@ -280,7 +279,7 @@ class TestRegionRuleSynthetic:
 
     def test_cutoff_by_low_current(self):
         """vgs is NOT below vth - margin, but |id| < min_current_a alone
-        still cuts off (owner's 'or' rule)."""
+        selects cutoff when vgs is below vth."""
         rec = _record(declared=('vgs', 'vth', 'vds', 'vdsat', 'id'),
                        values={'vgs': 0.39, 'vth': 0.4, 'vds': 0.9, 'vdsat': 0.05,
                                'id': 1e-15})
@@ -289,7 +288,7 @@ class TestRegionRuleSynthetic:
 
     def test_region_none_on_missing_input(self):
         """Undeclared device: every raw column nan/source None, region is
-        None, never a default bucket (reviewer ruling)."""
+        None."""
         rec = _record(declared=())
         row = build_op_table([rec], None, None)[0]
         assert row.region is None
@@ -304,8 +303,8 @@ class TestRegionRuleSynthetic:
 
     def test_custom_thresholds_override(self):
         """min_current_a only ever gates the CUTOFF check when vgs < vth --
-        a device with vgs >= vth is never cutoff on current alone (reviewer
-        review of b7639171), so this exercises the override on a genuinely
+        a device with vgs >= vth is never cutoff on current alone. This
+        exercises the override on a genuinely
         subthreshold bias, not an on-switch."""
         rec = _record(declared=('vgs', 'vth', 'vds', 'vdsat', 'id'),
                        values={'vgs': 0.35, 'vth': 0.4, 'vds': 0.9, 'vdsat': 0.2,
@@ -315,10 +314,10 @@ class TestRegionRuleSynthetic:
         assert row.region == 'cutoff'
 
     def test_on_switch_with_no_current_is_never_cutoff(self):
-        """Reviewer review of b7639171: a fully-ON switch/pass device
+        """A fully conducting switch or pass device
         carrying near-zero current because its LOAD is off (not because the
-        device itself is off) must not read 'cutoff'. Real values from the
-        reviewer's own sky130 nested bench (xst2.XMMP): vgs=1.64 > vth=0.74,
+        device itself is off) must not read 'cutoff'. Real values from a
+        nested sky130 bench (xst2.XMMP): vgs=1.64 > vth=0.74,
         vds ~ 0 << vdsat=0.64, id=1.6e-11 (tiny, but vgs is well above vth)."""
         rec = _record(declared=('vgs', 'vth', 'vds', 'vdsat', 'id'),
                        values={'vgs': 1.63975, 'vth': 0.738665,
@@ -381,8 +380,8 @@ class TestRegionRuleSynthetic:
         """A declared parameter that happens to read nan on this bias (a
         genuine simulator reading, not a catalog gap) keeps source 'sim' --
         declared-ness, not nan-ness, is what the marker records. It also
-        keeps rendering the literal 'nan' text -- TASK-330.6's reviewer
-        ruling only replaces 'nan' with the placeholder for a true HOLE
+        renders the literal 'nan' for a measured NaN.
+        The placeholder is reserved for a missing column
         (source None); a real nan-valued reading is not a hole."""
         rec = _record(declared=('cgso',), values={'cgso': float('nan')})
         table = build_op_table([rec], None, None)
@@ -393,7 +392,7 @@ class TestRegionRuleSynthetic:
         assert 'nan' in table.to_markdown()
 
     def test_undeclared_hole_renders_placeholder_not_nan(self):
-        """TASK-330.6, reviewer ruling on AC #5: a column the model/backend
+        """A column the model/backend
         never supplied (source None, e.g. Xyce's gmbs/capacitances) renders
         the SAME '—' placeholder as a None-valued field (path/model/region),
         never the literal string 'nan' -- on console AND Markdown, not just
@@ -599,9 +598,8 @@ class TestOpTableRealNgspice:
             expected.subthreshold_margin_v)
 
     def test_op_only_bench_cgso_cgdo_cgbo_are_nan_never_a_silent_zero(self, monkeypatch, ngspice_bin):
-        """TASK-330.4 gate finding regression, at the op_table() level (not
-        just the backend seam -- see test_op_point_params.py::test_op_only
-        for the same check one layer down): an Op()-only sky130 bench (no
+        """Check unavailable columns through op_table().
+        An Op()-only sky130 bench (no
         preceding .tran in the same ngspice session) is exactly the case
         where BSIM4 reported cgso/cgdo/cgbo as a SILENT 0 rather than
         nan/unavailable, while every other declared column read identically
@@ -663,11 +661,10 @@ class TestOpTableRealNgspice:
 @needs_pdk
 @needs_ngspice
 class TestOpTableNestedHierarchy:
-    """op_table() over the reviewer's own nested dut -> st1/st2 -> MN/MP
-    bench (same shape TASK-330.3's gate finding was reproduced with)."""
+    """op_table() over a nested dut -> st1/st2 -> MN/MP bench."""
 
     def test_sky130_14_of_17_columns_dut_relative_paths(self):
-        """TASK-330.4 gate finding: cgso/cgdo/cgbo are undeclared on sky130
+        """cgso/cgdo/cgbo are undeclared on sky130
         too (BSIM4 fills them only after a transient has run in the same
         ngspice session; outside one they read a SILENT 0, which the arc
         forbids) -- same 14/17 shape as gf180mcu, for a different reason."""
@@ -712,10 +709,10 @@ class TestOpTableNestedHierarchy:
                 assert row.sources[p] == 'sim'
 
     def test_html_report_flags_cutoff_and_weak_saturation_rows(self):
-        """TASK-330.6, reviewer ruling on AC #6: op-flag applies to BOTH
-        weak-saturation AND cutoff rows, not saturation_weak alone --
+        """The op-flag class applies to both
+        weak-saturation and cutoff rows.
         xdut.xst1.XMMN is the real weakly-saturated row and xdut.xst2.XMMN is the
-        real cutoff row in this same reviewer bench (confirmed by a real
+        cutoff row in this bench (confirmed by a real
         run: xdut.xst1.XMMN saturation/weak=True, xdut.xst2.XMMN cutoff)."""
         from silk.circuit.report import generate_report
         amp, t = _nested_two_level_bench('sky130', 'nmos1p8', 'pmos1p8',
@@ -741,7 +738,7 @@ class TestOpTableNestedHierarchy:
     @pytest.mark.requires_gf180
     @needs_pdk_named('gf180mcu')
     def test_pmos_signs_are_positive_magnitudes_gf180(self):
-        """Ruling (D): gf180 PMOS verified separately
+        """Separate fixture decks verify the GF180MCU PMOS signs
         (tests/fixtures/op_point/gf180mcu/pmos3p3_sign_check.*) -- this
         confirms the passthrough end to end through op_table() too."""
         amp, t = _nested_two_level_bench('gf180mcu', 'nmos3p3', 'pmos3p3',
@@ -794,8 +791,7 @@ class TestOpTableNestedHierarchy:
 
     def test_filter_on_real_bench_cutoff_and_weak(self):
         """TASK-330.7 AC #3: the filter exercised on a real bench with at
-        least one cutoff and one weakly-saturated device -- the same
-        reviewer bench TASK-330.6's op-flag test already measured this on
+        least one cutoff and one weakly-saturated device
         (xdut.xst1.XMMN weakly saturated, xdut.xst2.XMMN cutoff)."""
         amp, t = _nested_two_level_bench('sky130', 'nmos1p8', 'pmos1p8',
                                          w=1.0, l=0.15, vdd=1.8)
@@ -822,7 +818,7 @@ class TestOpTableNestedHierarchy:
 @needs_pdk
 @needs_ngspice
 class TestAnchoredLookup:
-    """Ruling (B): the absolute path (DUT instance + relative path) anchors
+    """The absolute path (DUT instance + relative path) anchors
     the '@' lookup. A HELPER module placed beside the DUT (not inside it),
     sharing the DUT's own relative sub-path name, proves this matters: an
     unanchored relative-only search would find both and come back
@@ -967,7 +963,7 @@ class TestOpTableRealXyce:
             assert row.sources[name] == 'sim'
         # gmbs and every capacitance are UNAVAILABLE on Xyce -- nan, source
         # None, never 'sim' regardless of what the model declares for
-        # ngspice (ruling B's op_param_capability narrowing).
+        # ngspice.
         for p in ('gmbs', 'cgg', 'cgs', 'cgd', 'cgso', 'cgdo', 'cgbo',
                   'capbd', 'capbs'):
             assert row.sources[p] is None, f"{p}: must be None on Xyce"
@@ -981,7 +977,7 @@ class TestOpTableRealXyce:
         source-referenced positive-magnitude convention 330.1 measured on
         ngspice (never re-derive this from a plain node subtraction).
 
-        Reviewer gate finding (2026-09-27): Xyce's ID() uses the plain SPICE
+        Xyce's ID() uses the plain SPICE
         branch-current sign (current INTO the drain), negative for a PMOS in
         conduction -- a DIFFERENT convention from ngspice's own '@' vectors,
         which are already positive-magnitude for both polarities. An
@@ -1008,8 +1004,8 @@ class TestOpTableRealXyce:
         assert row.gm_id == pytest.approx(ngspice_row.gm_id, rel=1e-3)
 
     def test_transient_with_save_device_params_raises_not_supported(self, monkeypatch):
-        """Ruling (A): only Op() may pair with save_device_params on Xyce --
-        any other analysis would print device columns at every solve point."""
+        """Only Op() may pair with save_device_params on Xyce.
+        Other analyses would print device columns at every solve point."""
         from silk.exceptions import NotSupportedError
         monkeypatch.setenv('SILK_XYCE_BIN', _XYCE_BIN)
         from silk.pdk import load_pdk
@@ -1030,7 +1026,7 @@ class TestOpTableRealXyce:
             dut.run_test('opchk', corner='tt')
 
     def test_undeclared_device_still_completes_with_a_rawfile(self, monkeypatch):
-        """Ruling (D): an Op()-only Xyce bench with an UNDECLARED device
+        """An Op()-only Xyce bench with an undeclared device
         (no op_backends listing 'xyce') gets no N()/ID() columns for it, but
         the run is not aborted -- Xyce's abort-on-one-bad-symbol failure
         mode is exactly why an unverified device must never be guessed at."""
@@ -1052,8 +1048,7 @@ class TestOpTableRealXyce:
         through the same generate_report(spec_reports=[...]) seam as
         ngspice, with Xyce's narrower column set showing up as hole cells
         (gmbs and every capacitance are outside XYCE_OP_CAPABILITY -- 330.5)
-        and the PMOS id sign fix (330.5 gate finding) still holding: a
-        positive id, never the raw SPICE branch-current sign."""
+        and a positive PMOS id under the source-referenced convention."""
         from silk.circuit.report import generate_report
         dut = self._single_bench(monkeypatch, 'pmos1p8', vg=-1.0, vd=-1.0)
         report = dut.run_test('opchk', corner='tt')
@@ -1073,10 +1068,7 @@ class TestOpTableRealXyce:
     def _nested_two_level_op_bench(self, monkeypatch):
         """Same dut(amp) -> st1/st2(stage) -> MN/MP topology as
         tests.test_op_point_params._nested_two_level_bench, but with an
-        Op() analysis (ruling (A): save_device_params on Xyce requires
-        Op(), never Transient()) -- TASK-330.7's AC #(c) real-run check on
-        Xyce needs a nested bench, and the shared helper's Transient()
-        can't pair with save_device_params here."""
+        Op() analysis because save_device_params on Xyce requires it."""
         monkeypatch.setenv('SILK_XYCE_BIN', _XYCE_BIN)
         from silk.pdk import load_pdk
         pdk = load_pdk('sky130')

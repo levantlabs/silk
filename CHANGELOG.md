@@ -3,6 +3,19 @@
 Notable changes to **circuitsilk** (`import silk`). Pre-1.0: minor versions may
 change APIs.
 
+## 0.5.0 — 2026-12-01
+
+- sky130 and GF180MCU MOS decks include estimated junction areas and perimeters, so results change; load with `junction_geometry='pdk_default'` to keep the model defaults.
+- Layout: footprints come from PDK rules, wire estimates use sourced sky130 and GF180 routing files with an explicit `return_net`, and `inject_parasitics` adds capacitance only. `RoutingModel` is keyword-only and its area-only form is removed.
+- Wire sizing honours a routing file's `j_max` and the new sky130 and GF180 current limits.
+- PDK device files use top-level `symbol` and `category` instead of `schemdraw`, and symbols name their terminal count.
+- NumPy scalars get the same unit conversion and limit checks as Python numbers, and generated code writes them as plain numbers.
+- Code generation refuses unknown JSON fields and duplicate metric names.
+- Optimizer scores candidates across declared conditions, several tests and Monte Carlo yield, with a run budget and an optional measurement database.
+- Preview ASAP7 support: eight 20 nm FinFETs on ngspice and Xyce, with an example.
+- Device parameters can declare allowed values, and OSDI-declaring PDKs run on Xyce.
+- Fixes: report diffs keep spec transitions, NaN Variable values are refused, and stale no-connect markers are reported.
+
 ## 0.4.0 — 2026-11-19
 
 - Generated testbenches save device parameters such as `gm` and `vth` for metrics and, through a new per-test `probes` list, for plotting.

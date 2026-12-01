@@ -268,7 +268,7 @@ class LayoutNetDelta:
     width_a, width_b : float
         Estimated wire width in μm.
     r_a, r_b : float
-        Estimated total wire resistance in Ω.
+        Estimated strip resistance in Ω.
     c_a, c_b : float
         Estimated total wire capacitance in fF.
     """
@@ -277,10 +277,26 @@ class LayoutNetDelta:
     length_b: float   #: Wire length in B (μm).
     width_a:  float   #: Wire width in A (μm).
     width_b:  float   #: Wire width in B (μm).
-    r_a:      float   #: Total wire resistance in A (Ω).
-    r_b:      float   #: Total wire resistance in B (Ω).
+    r_a:      float   #: Strip resistance in A (Ω).
+    r_b:      float   #: Strip resistance in B (Ω).
     c_a:      float   #: Total wire capacitance in A (fF).
     c_b:      float   #: Total wire capacitance in B (fF).
+
+    c_area_a: Optional[float] = None
+    c_area_b: Optional[float] = None
+    c_fringe_a: Optional[float] = None
+    c_fringe_b: Optional[float] = None
+    layer_a: Optional[str] = None
+    layer_b: Optional[str] = None
+    reference_layer_a: Optional[str] = None
+    reference_layer_b: Optional[str] = None
+
+    current_checks_run_a: tuple = ()
+    current_checks_run_b: tuple = ()
+    current_governing_check_a: Optional[str] = None
+    current_governing_check_b: Optional[str] = None
+    current_unavailable_checks_a: tuple = ()
+    current_unavailable_checks_b: tuple = ()
 
     @property
     def delta_r(self) -> float:
@@ -309,7 +325,8 @@ class LayoutDiff:
 
     ``ReportDiff.layout_diff`` is ``None`` unless both reports carry a
     layout estimate. A net counts as unchanged when its length, width,
-    resistance and capacitance each differ by less than 1e-12.
+    resistance and capacitance each differ by less than 1e-12 and its
+    capacitance evidence matches.
 
     Parameters
     ----------
@@ -332,6 +349,8 @@ class LayoutDiff:
     nets_dropped: List[str]              #: Nets in A only.
     bbox_a:       tuple                  #: ``(width, height)`` in μm from A.
     bbox_b:       tuple                  #: ``(width, height)`` in μm from B.
+
+    evidence_changes: dict = field(default_factory=dict)
 
     @property
     def bbox_area_delta(self) -> float:
@@ -486,14 +505,7 @@ class ReportDiff:
         if self.spec_transitions:
             lines.append('')
             lines.append('Spec transitions:')
-            for t in self.spec_transitions:
-                bv = f'{t["before_value"]:g}' if t['before_value'] is not None else '-'
-                av = f'{t["after_value"]:g}' if t['after_value'] is not None else '-'
-                bs = t['before_status'] or '-'
-                as_ = t['after_status'] or '-'
-                lines.append(
-                    f'  {_spec_transition_label(t)}: {bs} ({bv}) -> {as_} ({av})'
-                )
+            lines.extend(f'  {_spec_transition_text(t, "->")}' for t in self.spec_transitions)
 
         return "\n".join(lines)
 
@@ -565,11 +577,7 @@ class ReportDiff:
         if self.spec_transitions:
             print("  Spec transitions:")
             for t in self.spec_transitions:
-                bv = f'{t["before_value"]:g}' if t['before_value'] is not None else '-'
-                av = f'{t["after_value"]:g}' if t['after_value'] is not None else '-'
-                bs = t['before_status'] or '-'
-                as_ = t['after_status'] or '-'
-                print(f"    {_spec_transition_label(t)}: {bs} ({bv}) → {as_} ({av})")
+                print(f'    {_spec_transition_text(t, "→")}')
 
     def save(self, path: str) -> None:
         """Write the diff as a Markdown file to *path*."""
@@ -577,6 +585,8 @@ class ReportDiff:
             f.write(self._to_markdown())
 
     def _to_markdown(self) -> str:
+        from silk.circuit.report import _pvt_text
+
         lines = []
         lines.append(f"# Circuit Report Diff: {self.label_a} → {self.label_b}")
         lines.append(f"Generated: {self.generated_at}")
@@ -740,6 +750,13 @@ class ReportDiff:
                 f"(area Δ {ld.bbox_area_delta:+.1f} μm²)"
             )
             lines.append("")
+            for key, (old, new) in ld.evidence_changes.items():
+                label = key.replace('_', ' ').capitalize()
+                old_text = _pvt_text(old, 'markdown') if old is not None else 'unavailable'
+                new_text = _pvt_text(new, 'markdown') if new is not None else 'unavailable'
+                lines.append(f"- **{label}** {old_text} → {new_text}")
+            if ld.evidence_changes:
+                lines.append("")
             if ld.changed:
                 lines.append(f"### Changed nets ({len(ld.changed)})")
                 lines.append("")
@@ -753,13 +770,25 @@ class ReportDiff:
                         f"| {d.delta_length:+.2f} | {d.delta_width:+.3f} |"
                     )
                 lines.append("")
+                for d in ld.changed:
+                    for key in ('c_area', 'c_fringe', 'layer', 'reference_layer',
+                                'current_checks_run', 'current_governing_check',
+                                'current_unavailable_checks'):
+                        old = getattr(d, f'{key}_a')
+                        new = getattr(d, f'{key}_b')
+                        if old != new:
+                            label = key.replace('_', ' ')
+                            old_text = 'unavailable' if old is None else str(old)
+                            new_text = 'unavailable' if new is None else str(new)
+                            lines.append(f"- {d.name} {label} {old_text} → {new_text}")
+                lines.append("")
             if ld.nets_added:
                 lines.append(f"### Nets added: {', '.join(f'`{n}`' for n in ld.nets_added)}")
                 lines.append("")
             if ld.nets_dropped:
                 lines.append(f"### Nets dropped: {', '.join(f'`{n}`' for n in ld.nets_dropped)}")
                 lines.append("")
-            if not ld.changed and not ld.nets_added and not ld.nets_dropped:
+            if not (ld.changed or ld.nets_added or ld.nets_dropped or ld.evidence_changes):
                 lines.append(f"No layout changes ({len(ld.unchanged)} nets unchanged).")
             lines.append("")
 
@@ -771,11 +800,18 @@ class ReportDiff:
                 lines.append(f"| Record | Field | {self.label_a} | {self.label_b} |")
                 lines.append("|---|---|---|---|")
                 for row in pd.changed:
-                    lines.append(f"| {row['record']} | {row['field']} "
-                                 f"| {row['a']!r} | {row['b']!r} |")
+                    old, new = repr(row['a']), repr(row['b'])
+                    if row['field'] == 'parasitics':
+                        old, new = _pvt_text(old, 'markdown'), _pvt_text(new, 'markdown')
+                    lines.append(f"| {row['record']} | {row['field']} | {old} | {new} |")
             else:
                 lines.append("No provenance changes.")
             lines.append("")
+
+        if self.spec_transitions:
+            lines.append("## Spec transitions")
+            lines.append("")
+            lines.extend(f'- {_spec_transition_text(t, "→")}' for t in self.spec_transitions)
 
         md = "\n".join(lines).rstrip()
         return md + "\n"
@@ -883,12 +919,22 @@ def _diff_provenance(a, b) -> ProvenanceDiff:
 
 
 def _spec_transition_label(transition: dict) -> str:
-    """One placement-qualified label for both diff text renderers."""
+    """One placement-qualified label for the diff renderers."""
     from silk.specs.report import _single_line
     owner = transition.get('owner_path')
     placement = 'unknown placement' if owner is None else owner
     return _single_line(
         f"{transition['spec_name']} [{placement}; key={transition.get('spec_key')}]")
+
+
+def _spec_transition_text(transition: dict, arrow: str) -> str:
+    before_value = transition['before_value']
+    after_value = transition['after_value']
+    before = f'{before_value:g}' if before_value is not None else '-'
+    after = f'{after_value:g}' if after_value is not None else '-'
+    before_status = transition['before_status'] or '-'
+    after_status = transition['after_status'] or '-'
+    return f'{_spec_transition_label(transition)}: {before_status} ({before}) {arrow} {after_status} ({after})'
 
 
 def _diff_spec_reconciliation(a, b) -> List[dict]:
@@ -969,12 +1015,34 @@ def _diff_layout(a, b) -> Optional[LayoutDiff]:
     changed:   List[LayoutNetDelta] = []
     unchanged: List[str] = []
 
+    evidence_changes = {}
+    for key in ('return_net', 'capacitance_basis', 'routing_model_id', 'child_footprints',
+                'structure_scheme', 'structure_hash', 'routing_files',
+                'current_statistic', 'current_temperature', 'current_direction'):
+        old, new = getattr(le_a, key), getattr(le_b, key)
+        if old != new:
+            label = f'caller_asserted_{key}' if key in ('current_temperature', 'current_direction') else key
+            evidence_changes[label] = (old, new)
+
     _EPS = 1e-12
+    def same_part(old, new):
+        if old is None or new is None:
+            return old is new
+        return abs(old - new) < _EPS
+
     for name in sorted(names_a & names_b):
         na, nb = nets_a[name], nets_b[name]
         if (abs(na.r - nb.r) < _EPS and abs(na.c - nb.c) < _EPS
                 and abs(na.length - nb.length) < _EPS
-                and abs(na.width - nb.width) < _EPS):
+                and abs(na.width - nb.width) < _EPS
+                and same_part(na.c_area, nb.c_area)
+                and same_part(na.c_fringe, nb.c_fringe)
+                and na.layer == nb.layer and na.reference_layer == nb.reference_layer
+                and na.current_checks_run == nb.current_checks_run
+                and na.current_governing_check == nb.current_governing_check
+                and na.current_unavailable_checks == nb.current_unavailable_checks
+                and not evidence_changes.keys() & {'return_net', 'capacitance_basis',
+                                                    'routing_model_id'}):
             unchanged.append(name)
         else:
             changed.append(LayoutNetDelta(
@@ -983,6 +1051,16 @@ def _diff_layout(a, b) -> Optional[LayoutDiff]:
                 width_a=na.width,   width_b=nb.width,
                 r_a=na.r,           r_b=nb.r,
                 c_a=na.c,           c_b=nb.c,
+                c_area_a=na.c_area, c_area_b=nb.c_area,
+                c_fringe_a=na.c_fringe, c_fringe_b=nb.c_fringe,
+                layer_a=na.layer, layer_b=nb.layer,
+                reference_layer_a=na.reference_layer, reference_layer_b=nb.reference_layer,
+                current_checks_run_a=na.current_checks_run,
+                current_checks_run_b=nb.current_checks_run,
+                current_governing_check_a=na.current_governing_check,
+                current_governing_check_b=nb.current_governing_check,
+                current_unavailable_checks_a=na.current_unavailable_checks,
+                current_unavailable_checks_b=nb.current_unavailable_checks,
             ))
 
     return LayoutDiff(
@@ -992,6 +1070,7 @@ def _diff_layout(a, b) -> Optional[LayoutDiff]:
         nets_dropped=sorted(names_a - names_b),
         bbox_a=le_a.bounding_box,
         bbox_b=le_b.bounding_box,
+        evidence_changes=evidence_changes,
     )
 
 

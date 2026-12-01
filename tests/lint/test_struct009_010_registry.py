@@ -22,7 +22,7 @@ these offenders, none of which is a wiring mistake:
 * STRUCT-010 on an LDO whose regulated ``vout`` is legitimately a
   ``PortRole.POWER`` port with direction OUT.
 
-RULED 2026-09-07 (TASK-93): STRUCT-009 STAYS opt-in and was not weakened.
+STRUCT-009 is opt-in.
 The *defect* it was written for — the hidden local supply in
 :func:`test_struct009_fires_on_hidden_local_supply_net` below — moved to
 STRUCT-013 HIDDEN_SUPPLY_NET, which keys on the WIRING rather than on the
@@ -32,7 +32,7 @@ in the default catalog and has its own cells in
 STRUCT-009's stricter demand (declare the rails whether or not you wire
 them), which no shipped example meets.
 
-RULED 2026-09-09 (TASK-94): STRUCT-010 is PROMOTED with a regulated-output
+STRUCT-010 is enabled by default with a regulated-output
 exemption. A supply-role port declared OUT is exempt when the block also
 declares a port of the SAME role that receives (direction IN, or the bare
 ``PortDir.POWER`` / ``PortDir.GROUND``): a block that takes a rail and
@@ -51,10 +51,10 @@ from silk.circuit.modules import Module
 from silk.lint.registry import RuleRegistry
 from silk.lint.rules import DEFAULT_CATALOG
 
-# Per-rule promotion state, pinned by
-# ``test_default_catalog_composition_matches_the_rulings``. STRUCT-009 stays
-# False on purpose (TASK-93 ruling, module docstring); STRUCT-010 flipped to
-# True in TASK-94. Every assertion below is written against the registry,
+# Per-rule defaults, pinned by
+# ``test_default_catalog_composition``. STRUCT-009 defaults to False and
+# STRUCT-010 defaults to True (TASK-93, TASK-94).
+# Every assertion below is written against the registry,
 # not the rule objects, so a future flip of STRUCT-009 changes only this
 # dict.
 _PROMOTED = {'STRUCT-009': False, 'STRUCT-010': True}
@@ -120,11 +120,10 @@ _OUT_NO_INPUT = ("Port '{port}' (role={role}) has direction OUT and the block "
 # Catalog composition — the promotion state, pinned
 # ---------------------------------------------------------------------------
 
-def test_default_catalog_composition_matches_the_rulings():
-    """The TASK-38 gate found legitimate shipped designs both rules flag;
-    the TASK-93 ruling kept STRUCT-009 opt-in and the TASK-94 ruling
-    promoted STRUCT-010 with the regulated-output exemption (module
-    docstring). Pin the composition so a silent flip is visible; a future
+def test_default_catalog_composition():
+    """Legitimate supply conventions can trigger STRUCT-009, so it is opt-in.
+    STRUCT-010 is enabled by default with the regulated-output exemption.
+    Pin the composition so a silent flip is visible. A future
     promotion of STRUCT-009 flips together with ``_PROMOTED``."""
     ids = {r.rule_id for r in DEFAULT_CATALOG()}
     for rule_id, promoted in _PROMOTED.items():
@@ -225,8 +224,8 @@ def test_struct010_warns_on_out_supply_port(pdk, tmp_path):
 
 
 def test_struct010_warns_on_inout_ground_port(pdk, tmp_path):
-    """INOUT is unchanged by the TASK-94 ruling: still reported so the
-    intent is documented (waive it when a rail genuinely sources and
+    """An INOUT power or ground port is reported to document its intent
+    (waive it when a rail genuinely sources and
     sinks)."""
     m = _inverter(pdk, tmp_path, 'inoutgnd',
                   {**_SIGNAL_PORTS, 'vdd': Port.supply(),

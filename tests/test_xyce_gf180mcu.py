@@ -10,7 +10,7 @@ libs.tech/xyce/ (verified to use the IDENTICAL `.LIB` section names as the
 ngspice file), so the fix is silk pointing Xyce at that file instead of
 translating anything.
 
-The route (reviewer-approved 2026-09-28) is generic and manifest-driven: any
+The route is generic and manifest-driven: any
 PDK's `library:` block may declare `xyce_lib_path` / `xyce_extra_includes`,
 and any corner's `includes:` may declare a sibling `xyce_includes:` — see
 silk/pdk/_loader.py and silk/circuit/xyce_netlister.py. gf180mcu.pdk.yaml is
@@ -21,7 +21,7 @@ Four groups of tests:
 * ``TestXyceModelSetSections`` -- the new `xyce_includes` sections actually
   exist in the PDK's Xyce-native model file (gf180mcu install only, no Xyce
   binary needed).
-* ``TestDeckEmissionUnchanged`` -- condition (2) of the ruling: gf180mcu's
+* ``TestDeckEmissionUnchanged`` checks the existing deck format: gf180mcu's
   ngspice deck and sky130's Xyce deck are byte-identical to before this
   change.
 * ``TestGF180XyceRealRun`` -- condition (3): real Xyce 7.10 vs real ngspice,
@@ -156,7 +156,7 @@ _XYCE_BIN = os.path.expanduser('~/xyce/Xyce-7.10.0/bin/Xyce')
 _have_xyce_and_gf180 = os.path.exists(_XYCE_BIN) and pdk_available('gf180mcu')
 
 
-def _build_nmos_dc(pdk, simulator, corner, tmp):
+def _build_nmos_dc(pdk, simulator, tmp):
     mod = Module('gf180mcu', tmp, 'nmos_dc.cir', pdk_details=pdk)
     mod.simulator = simulator
     mod.netlister = mod.backend.make_netlister(pdk)
@@ -168,11 +168,10 @@ def _build_nmos_dc(pdk, simulator, corner, tmp):
     mod.add_source(sources.vdc('vdd', positive='vdd', negative='0', dc=3.3))
     mod.add_source(sources.vdc('vg', positive='vg', negative='0', dc=1.65))
     mod.add_sim_type(analysis.Op())
-    mod.generate_netlist(corner=corner)
     return mod
 
 
-def _build_pmos_dc(pdk, simulator, corner, tmp):
+def _build_pmos_dc(pdk, simulator, tmp):
     mod = Module('gf180mcu', tmp, 'pmos_dc.cir', pdk_details=pdk)
     mod.simulator = simulator
     mod.netlister = mod.backend.make_netlister(pdk)
@@ -184,7 +183,6 @@ def _build_pmos_dc(pdk, simulator, corner, tmp):
     mod.add_source(sources.vdc('vdd', positive='vdd', negative='0', dc=3.3))
     mod.add_source(sources.vdc('vg', positive='vg', negative='0', dc=1.8))
     mod.add_sim_type(analysis.Op())
-    mod.generate_netlist(corner=corner)
     return mod
 
 
@@ -251,7 +249,8 @@ class TestGF180XyceRealRun:
         results = {}
         for sim in ('ngspice', 'xyce'):
             tmp = scratch_dir()
-            mod = builder(pdk, sim, corner, tmp)
+            mod = builder(pdk, sim, tmp)
+            mod.generate_netlist(corner=corner)
             mod.run_simulator()
             results[sim] = float(mod.load_signal('vout', 'V').y[0])
         return results
@@ -291,7 +290,9 @@ class TestGF180XyceRealRun:
         """The emitted deck actually names the PDK's xyce/ model file, not
         the ngspice one -- ties this test to the manifest fix, not an
         accidental pass."""
-        mod = _build_nmos_dc(pdk, 'xyce', 'typical', str(tmp_path))
-        deck = open(os.path.join(str(tmp_path), 'nmos_dc.cir')).read()
+        mod = _build_nmos_dc(pdk, 'xyce', str(tmp_path))
+        deck_path = mod.generate_netlist(corner='typical')
+        with open(deck_path) as deck_file:
+            deck = deck_file.read()
         assert '/xyce/sm141064.xyce' in deck
         assert '/ngspice/sm141064.ngspice' not in deck

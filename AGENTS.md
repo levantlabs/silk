@@ -14,11 +14,11 @@ silk (`import silk`, PyPI package `circuitsilk`) describes circuits in Python, e
 
 Doctor shows tool locations, their setting sources, dependencies and model installations. Exit 0 means required checks passed; exit 1 means a required check failed. Warnings and optional skips are not failures or support guarantees. For JSON output and the missing-numpy caveat, see [doctor's contract](docs/cli.md#silkdoctor--environment-check). There is no `silk` console command: use `python -m silk.<module>`.
 
-Settings resolve **environment variable → settings file → default**. Check doctor before declaring a tool unavailable because it is absent from `PATH`. Never create or edit the owner's settings file yourself. See [settings and defaults](docs/settings.md#the-settings) and [override precedence](docs/settings.md#precedence).
+Settings resolve **environment variable → settings file → default**. Check doctor before declaring a tool unavailable because it is absent from `PATH`. Leave the local settings file unchanged. See [settings and defaults](docs/settings.md#the-settings) and [override precedence](docs/settings.md#precedence).
 
 ngspice 42+ is the default simulator. Versions 45, 45.2 and 46 have a [sky130 loading slowdown](docs/known_issues.md#slow-sky130-library-loading-on-ngspice-45-and-46). Xyce is an optional preview backend: select `mod.simulator = 'xyce'`; see [backend selection](docs/agent-guide.md#choosing-a-simulator--ngspice-default-or-xyce).
 
-For sky130, `PDK_ROOT` must contain `sky130A/libs.tech/ngspice/sky130.lib.spice`. It defaults to `~/pdk`. Catalog loading and netlist generation need no installed models; transistor simulation does. See [installation](docs/installing-the-pdk.md#recommended-pdksetup) and [load_pdk overrides](docs/api-reference.md#silkpdk). Only sky130 is release-validated for transistor simulation. GF180MCU and SG13G2 are preview/catalog integrations; `silk.pdk.available()` means registered catalogs, not validated simulations.
+For sky130, `PDK_ROOT` must contain `sky130A/libs.tech/ngspice/sky130.lib.spice`. It defaults to `~/pdk`. Catalog loading and netlist generation need no installed models; transistor simulation does. See [installation](docs/installing-the-pdk.md#recommended-pdksetup) and [load_pdk overrides](docs/api-reference.md#silkpdk). Only sky130 is release-validated for transistor simulation. GF180MCU, SG13G2 and ASAP7 are preview/catalog integrations; `silk.pdk.available()` means registered catalogs, not validated simulations.
 
 Ideal-only SPICE needs a simulator but no PDK. Custom netlist content conservatively keeps model includes; see the [PDK-free walkthrough](docs/quickstart.md#the-middle-rung-real-spice-with-no-pdk). Behavioral simulation needs neither external simulator nor PDK. Run `.venv/bin/python -m silk.examples.behavioral_example` or try the [quickstart](docs/quickstart.md#1-60-second-start-no-pdk-no-ngspice).
 
@@ -38,7 +38,7 @@ Run these from the repo root:
 
 Plain pytest excludes `slow` automatically. Slow tests cover opt-in integration and artifacts. The fast suite must pass in both bare and configured environments. Dependency tests use `needs_pdk` / `needs_ngspice` from `tests/_env.py` and skip with a reason. A bare-profile failure usually means a new external dependency was not declared; do not hide it by installing that dependency in the bare job. CI checks every supported Python in the bare profile and Python 3.12 with sky130/ngspice.
 
-Optional profiles are non-gating; run the Xyce profile when changing Xyce paths. GF180MCU needs ngspice and its models. SG13G2 needs compiled OSDI models and ngspice 44+: set `SILK_NGSPICE_BIN` for that command, not in the owner's settings file. See [test profiles](CONTRIBUTING.md#running-tests).
+Optional profiles are non-gating; run the Xyce profile when changing Xyce paths. GF180MCU needs ngspice and its models. SG13G2 needs compiled OSDI models and ngspice 44+: set `SILK_NGSPICE_BIN` for that command and leave the local settings file unchanged. See [test profiles](CONTRIBUTING.md#running-tests).
 
 Record the commit, environment, command and actual pass/skip/deselection counts. Counts change; an older run does not verify today's candidate.
 

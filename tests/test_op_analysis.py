@@ -7,7 +7,7 @@ Companion coverage:
   and real ngspice/Xyce fixture plots classify as 'op'/'dc' respectively.
 - tests/test_signal_kinds.py — 'op' is deliberately absent from
   SignalKind.produced_by / SILK_ANALYSES (the published metric-schema
-  vocabulary); see the REVIEWER BINDING comments there.
+  vocabulary).
 
 This module is the one real-ngspice, end-to-end run: emission -> a live
 simulation -> a probed node voltage -> a plain-def metric and a declarative
@@ -146,7 +146,7 @@ def test_slow_plain_def_metric_and_spec_read_an_op_probe(tmp_path):
     assert report.metrics['vmid'] == pytest.approx(1.5)  # 3.0 * 1k/(1k+1k)
 
 
-# --- Xyce rendering (reviewer, TASK-330.2 gate) -----------------------------
+# --- Xyce operating-point rendering (TASK-330.2) -----------------------------
 # Xyce has no '.print op' form. A private zero-volt source supplies the
 # one-point sweep without changing any user source's operating-point value.
 

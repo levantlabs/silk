@@ -6,11 +6,9 @@ shape: a block owns its tests and users run them with ``block.run_all_tests()``.
 A designer with one block and five tests who wanted all five hot had to set it
 five times, or invent a wrapper circuit purely to hold the setting.
 
-The owner ruled for one default with a per-test override, so the guard changed
-from "is this a subcircuit" to "is there anything here for this setting to
-apply to". A subcircuit that owns NO tests is still refused -- there the
-setting would be accepted and then ignored, which is the condition
-``module_name`` was only ever a proxy for. Precedence is unchanged from
+A block's default applies to its tests unless an individual test overrides it.
+A subcircuit with no tests refuses the setting because it has nowhere to
+apply it. Precedence is inherited from
 TASK-162: nearest setting wins.
 
 Both settings are covered together because they share one inheritance

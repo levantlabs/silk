@@ -57,7 +57,7 @@ _DOC = os.path.join(_REPO, 'docs', 'examples.md')
 # row, to avoid the TASK-16/TASK-20 merge collision where a new label-vs-
 # vocabulary guard landed in parallel with a row using an unlisted label.
 LABELS = ('PDK-free', 'PDK only', 'PDK + ngspice', 'GF180MCU + ngspice',
-          'SG13G2 + ngspice', 'ngspice only')
+          'SG13G2 + ngspice', 'ASAP7 + ngspice', 'ngspice only')
 
 _PER_EXAMPLE_TIMEOUT_S = 300
 

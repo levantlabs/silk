@@ -5,15 +5,12 @@ usable in every analysis (``Op``, ``DC`` sweep, ``Transient``, ``AC``),
 alongside the existing node / ``i(...)`` / ``':'`` terminal-current probe
 spellings ``ModuleTestbench.probe`` already supports.
 
-**Spelling history**: TASK-330.8 originally shipped ``'st1.MN[gm]'`` (a
-trailing bracket). A regression on the merged commit
-(a492303d) found this collided with a net literally named the same way
-(a bus bit designed ``'bus[en]'`` was wrongly refused as a bad device
-parameter). OWNER DECISION (2026-09-28) dropped the bracket spelling
-ENTIRELY in favour of ``'st1.MN:gm'`` — ``':'`` was already reserved for
-the pre-330.8 terminal-current spelling (``'xdut.m1:d'``). TASK-553 now
-refuses separators and symbolic indices in authored names; numeric indices
-remain legal, and probe parsing is unchanged.
+``'st1.MN[gm]'`` used to look like a device parameter even when it was a
+literal net or bus bit (for example, ``'bus[en]'``).
+Device-parameter probes now use ``'st1.MN:gm'``, with the same separator
+as terminal-current probes (for example, ``'xdut.m1:d'``).
+TASK-553 refuses separators and symbolic indices in authored names.
+Numeric indices remain legal.
 ``probe()`` dispatches on the suffix after the LAST ``':'``
 (case-insensitive): one of the 4 terminals (``d``/``g``/``s``/``b``) is
 the unchanged terminal-current probe; one of the 17
@@ -33,20 +30,18 @@ MISSING 1 (joint node + ``i()`` + device probe, default save and
 probe-creation lifecycle raise), MISSING 3 (AC shape — real values, no
 complex, same ``xlabel``), and AC #6 (42-vs-47 diagnostic).
 
-``TestPreflightMechanism`` covers the reviewer's 2026-09-28 ruling on the
-fix (B) proposal: a rejected guarded re-run (a silent, unwarned all-zero
-vector at a ~10-saved-vector threshold cannot be caught by re-running) was
-replaced by a mandated ngspice-only pre-run availability check, scoped to
-params outside a device's declared ``op_params``, cached per (binary,
+``TestPreflightMechanism`` checks ngspice parameter availability before
+the main run because ngspice can silently return a zero vector once the
+save list reaches roughly 10 other vectors.
+The check covers params outside a device's declared ``op_params`` and cached per (binary,
 model, param) for the process.
 
-``TestColonDispatch`` covers the owner's 2026-09-28 ``':'``-spelling
-decision itself: the bracket spelling is dead (any bracket-shaped name,
+``TestColonDispatch`` checks the separator and suffix rules:
+a bracket-shaped name,
 including one that collides with a real device's designer name, is
-always a plain net — no fixture-byte-identical drift from pre-330.8);
-the two colon-suffix sets are disjoint; a ``'v(...)'`` wrapper always
-bypasses the device branch; and an unrecognised colon suffix is refused
-listing both sets.
+always a plain net.
+The two colon-suffix sets are disjoint. A ``'v(...)'`` wrapper bypasses the
+device branch, and an unrecognised suffix is refused with both sets listed.
 """
 import json
 import math
@@ -90,9 +85,7 @@ def _sky130():
 
 
 def _assert_probe_message(signal, designer_name, param, analysis_word):
-    """Reviewer gate finding 2026-09-28 on c0fa35b9 (bracket spelling;
-    still the correct shape for the current ':' spelling): an AC #6
-    diagnostic must render the probe as the caller typed it
+    """A diagnostic must render the colon probe as the caller typed it
     ("probe('<name>:<param>')"), and must name the analysis it actually
     read (*analysis_word*), never the literal 'analysis=None' a caller
     who didn't pass analysis= would otherwise see."""
@@ -124,7 +117,7 @@ def _single_bench(pdk=None, devname='nmos1p8', vg=1.0, vd=1.0, m1_name='M1',
     negative gives the PMOS bias the same way ``test_op_table.py`` does.
     *extra_ports*/*extra_nets* wire additional DUT ports straight through
     to like-named top-level nets, for the bracket-shaped bus-bit guard
-    tests (TASK-330.8 owner decision 2026-09-28)."""
+    tests."""
     pdk = pdk or _sky130()
     tmp = scratch_dir()
     dut = Module('sky130', tmp, 'dut.cir', pdk_details=pdk, module_name='dut')
@@ -249,12 +242,9 @@ class TestEmissionNoSimulator:
         assert "probe('r1:gm')" in str(excinfo.value)
 
     def test_unrecognized_suffix_refused_at_probe_time_not_deferred(self):
-        """Reviewer gate finding on 85cd1657 (2026-09-28), fix (A),
-        carried over into the ':' spelling (owner decision 2026-09-28):
-        a colon suffix that is neither a terminal nor a recognised
+        """A colon suffix that is neither a terminal nor a recognised
         device parameter is refused immediately in probe() itself,
-        before any deck is even built (not deferred to a read-time
-        raise), naming both closed sets with a difflib hint. Also
+        before deck generation, naming both suffix sets with a difflib hint. It also
         confirms a RECOGNISED-but-undeclared param (a real
         DEVICE_OP_PARAMS name the device model just doesn't happen to
         declare, unlike a typo) still reaches emission unhindered --
@@ -271,7 +261,7 @@ class TestEmissionNoSimulator:
 
     def test_recognized_param_reaches_emission_unaffected_by_fix_a(self):
         """'gm' -- declared in sky130's op_params, so it is trusted and
-        needs no preflight (reviewer ruling 2026-09-28, fix B): this
+        needs no preflight. This
         stays a pure no-simulator emission test. 'cgso', by contrast, is
         a recognised DEVICE_OP_PARAMS name but NOT declared for sky130,
         so reaching emission for it now genuinely launches a preflight
@@ -329,10 +319,10 @@ class TestEmissionNoSimulator:
 
 
 # ---------------------------------------------------------------------------
-# ':' dispatch itself -- owner decision 2026-09-28, no simulator needed.
+# ':' dispatch without a simulator
 # ---------------------------------------------------------------------------
 class TestColonDispatch:
-    """Covers the ':' spelling decision directly: brackets are dead (a
+    """Exercises colon dispatch. Brackets name nets (a
     bus-bit net collision cannot recur, by construction -- there is no
     bracket handling left to collide), the two colon-suffix sets are
     disjoint, 'v(...)' always bypasses the device branch, and an
@@ -342,10 +332,14 @@ class TestColonDispatch:
         from silk.circuit.module_test import _TERMINAL_PORTS
         assert not (set(_TERMINAL_PORTS) & set(DEVICE_OP_PARAMS))
 
-    def test_bracket_shaped_names_are_always_plain_nets(self):
-        """Numeric brackets remain net spelling (TASK-553 owner ruling)."""
+    @pytest.mark.parametrize('mode', ['estimate', 'pdk_default'])
+    def test_bracket_shaped_names_are_always_plain_nets(self, mode):
+        """Numeric brackets remain net spelling."""
         import re
+        from silk.pdk import load_pdk
+
         dut, t = _single_bench(
+            pdk=load_pdk('sky130', junction_geometry=mode),
             extra_ports={'data3': PortDir.INOUT, 'busen': PortDir.INOUT},
             extra_nets={'data3': 'data[3]', 'busen': 'bus[1]'})
         t.add_sim_type(analysis.Transient(step=1e-9, stop=5e-9))
@@ -362,6 +356,9 @@ class TestColonDispatch:
                                     'pre_330_8_bracket_net_names.cir')
         with open(fixture_path) as fh:
             fixture = fh.read()
+        if mode == 'estimate':
+            fixture = fixture.replace(
+                'w=1 l=0.15\n', 'w=1 l=0.15 ad=0.29 as=0.29 pd=2.58 ps=2.58\n')
         assert deck == fixture
 
     def test_bracket_named_net_colliding_with_a_real_device_name(self):
@@ -376,7 +373,7 @@ class TestColonDispatch:
         assert '@m.' not in deck.lower()
 
     def test_v_wrapper_always_bypasses_the_device_branch(self):
-        """Owner decision 2026-09-28, point (3): 'v(M1:gm)' always means
+        """'v(M1:gm)' always means
         the net -- checked BEFORE the colon dispatch, so a name that
         would otherwise parse as a device-parameter probe is never
         reinterpreted once wrapped in 'v(...)'."""
@@ -397,12 +394,8 @@ class TestColonDispatch:
         assert 'gm' in message
 
     def test_terminal_suffix_dispatch_unchanged(self):
-        """':d'/':g'/':s'/':b' still dispatch to the terminal-current
-        probe -- unchanged by the device-parameter suffix set being
-        added alongside it (owner decision 2026-09-28, point 4: the
-        terminal-current spelling itself, its emitted-path prefix, is
-        untouched; a designer-name terminal spelling is a filed
-        follow-up, not part of this change)."""
+        """`:d`, `:g`, `:s` and `:b` select terminal-current probes using an
+        emitted-path prefix. The operating-point parameter suffixes are separate."""
         dut, t = _single_bench()
         dut.save_device_currents = True
         dut.terminal_current_method = 'ammeter_wrapper'
@@ -551,8 +544,7 @@ class TestRealNgspice:
 
     def test_undeclared_suffix_refused_before_any_simulator_is_invoked(
             self, monkeypatch, ngspice_bin):
-        """Reviewer gate finding on 85cd1657 (2026-09-28), fix (A),
-        carried over into the ':' spelling: probe() itself refuses an
+        """probe() refuses an
         unrecognised suffix immediately, with a difflib hint, before any
         deck is generated or any simulator invoked. Build-time finding
         that motivated the override: an unrecognised '@' name saved
@@ -571,11 +563,10 @@ class TestRealNgspice:
         # confirmed by never having called run_test()/dut.simulate() here.
 
     def test_terminal_current_probe_still_works(self, monkeypatch, ngspice_bin):
-        """Owner decision 2026-09-28, point (4): the ':' spelling's
-        terminal branch is bit-for-bit the pre-330.8 mechanism -- a real
-        run confirms it still reads a genuine current, not just that
-        dispatch reaches the right code path (TestColonDispatch covers
-        dispatch alone, without a simulator)."""
+        """A real run checks that terminal suffix dispatch
+        reads a genuine current.
+        TestColonDispatch checks
+        dispatch alone, without a simulator."""
         dut, t = self._tb(monkeypatch, ngspice_bin)
         dut.save_device_currents = True
         dut.terminal_current_method = 'ammeter_wrapper'
@@ -590,15 +581,13 @@ class TestRealNgspice:
 @needs_pdk
 @needs_ngspice
 def test_cgso_ngspice42_raises_ngspice47_reads_a_value(monkeypatch):
-    """AC #6 + reviewer ruling 2026-09-28 on the fix (B) preflight
-    mechanism: the SAME probe on ngspice 42 and 47. cgso is a recognised
+    """ngspice 42 and 47 preflight check cgso before the main run. It is a recognised
     DEVICE_OP_PARAMS name that sky130 does NOT declare in its op_params
     (module docstring's 'undeclared -> preflight' set), so it goes
-    through the ngspice-only pre-run availability check (fix B)
+    through the ngspice-only pre-run availability check
     alongside gm, which IS declared and needs no check. On 42 the
     preflight determines cgso is unavailable BEFORE the run: the main
-    run completes cleanly -- no abort, no silent zero, exactly the
-    failure mode fix (B) exists to prevent -- gm reads normally, and
+    run completes cleanly. gm reads normally, and
     cgso raises a diagnostic SimulationError at read time citing the
     preflight log. On 47 the preflight determines cgso IS available,
     its save line goes through unmodified, and both read real values.
@@ -632,11 +621,11 @@ def test_cgso_ngspice42_raises_ngspice47_reads_a_value(monkeypatch):
 @needs_pdk
 @needs_ngspice
 class TestPreflightMechanism:
-    """Reviewer ruling 2026-09-28 on the fix (B) proposal: a guarded
-    re-run was REJECTED -- the reviewer's own reproduction found ngspice-42
-    reading a silent, unwarned all-zero vector for cgso at the 10-/11-others
-    save-list-size threshold, which a re-run cannot catch because there is
-    no abort to retry. This mandated a pre-run availability check instead,
+    """ngspice-42 can return a silent all-zero vector for cgso
+    when 10 or 11 other parameters are on the save list.
+    There is no abort to trigger a retry, so preflight checks this
+    parameter before the main run.
+    The check is
     scoped to params NOT in the device's declared op_params (the declared
     ones are trusted; see :func:`_device_op_params`) -- see
     ``PySpiceNetlister._ngspice_param_preflight`` and its cache."""
@@ -646,7 +635,7 @@ class TestPreflightMechanism:
         PySpiceNetlister._PREFLIGHT_CACHE.clear()
 
     def test_many_others_never_returns_silent_zero(self, monkeypatch):
-        """The reviewer's own reproduction: on ngspice-42, cgso alongside
+        """On ngspice-42, cgso alongside
         10 or 11 OTHER declared params used to come back [0. 0.] with NO
         checkvalid warning at all -- a save-list-size threshold, not a
         principled emission difference. The preflight decides cgso's
@@ -670,7 +659,7 @@ class TestPreflightMechanism:
         _assert_probe_message(cgso, 'M1', 'cgso', 'tran')
 
     def test_preflight_runs_once_per_combination(self, monkeypatch):
-        """Reviewer requirement: 'count the launches' -- the preflight is
+        """The preflight is
         cached in-process by (binary, model, param). Three separate
         benches probing the SAME combination cost exactly ONE extra
         ngspice launch total, never per-probe or per-run."""
@@ -696,12 +685,10 @@ class TestPreflightMechanism:
         assert launches['n'] == 1
 
     def test_declared_only_bench_launches_no_preflight(self, monkeypatch):
-        """Reviewer requirement: a bench with only declared params (the
+        """A bench with only declared params (the
         module docstring's 'trusted, no preflight needed' set, e.g. gm
         and vth) launches NO preflight at all -- the emission path is
-        exactly what it was before this mechanism existed (AC #4's
-        byte-identical-deck guarantee), now confirmed against a real
-        run rather than emission alone."""
+        verified by counting launches in a real simulator run."""
         import subprocess
         monkeypatch.delenv('SILK_NGSPICE_BIN', raising=False)
         launches = {'n': 0}
@@ -1355,3 +1342,27 @@ class TestAddressOnRealXyceRawFiles:
         _assert_selects_the_row(report.rawfile_path, before['address'])
         t.evaluate(rawfile=report.rawfile_path)
         assert t.device_probe_address(f'M1:{param}') == before
+
+
+@pytest.mark.parametrize(('internal', 'prefix'), [('m0', 'm'), ('XmDeV.N1', 'n')])
+def test_preflight_print_and_log_use_the_device_type(tmp_path, monkeypatch, internal, prefix):
+    import subprocess
+    import tempfile
+
+    from silk.circuit.spice_netlister import PySpiceNetlister
+
+    netlister = PySpiceNetlister(_sky130())
+    work_dir = tmp_path / 'preflight'
+    work_dir.mkdir()
+    monkeypatch.setattr(tempfile, 'mkdtemp', lambda **kwargs: str(work_dir))
+    address = f'@{prefix}.xm1.{internal}[cgso]'
+
+    def run(args, **kwargs):
+        assert f'print {address}\n' in Path(args[-1]).read_text()
+        Path(args[3]).write_text(f'{address.upper()} = 1e-12\n')
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    result = netlister._ngspice_param_preflight_uncached(
+        'ngspice', 'tt', 'test_model', 'cgso', 'n', internal)
+    assert result.available

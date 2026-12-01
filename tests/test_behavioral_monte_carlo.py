@@ -760,3 +760,932 @@ def test_all_retained_mc_members_read_own_files_without_caches(pdk, tmp_path, th
         assert reader._raw.native is reader.simResultsAll
         assert all(vec._data is None for plot in reader.simResultsAll.plots for vec in plot.vectors)
     assert len(set(levels)) == 20
+
+
+def test_optimizer_scores_native_behavioral_monte_carlo(pdk, tmp_path):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(nominal=0, sigma=SIGMA)}, n=1)
+    tb.add_spec('within range', 'y0', '<', 1)
+    tb.set_corners(['tt', 'ss']).set_monte_carlo(3, seed=23, output_mode='new')
+    bias = Variable('bias', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace({'bias': bias}))
+    opt.add_objective('y0', statistic='mean')
+    opt.add_objective(None, statistic='yield', maximize=True)
+    opt.add_constraint(None, min=.9, statistic='yield')
+    result = opt.evaluate({'bias': 1}, n_workers=2)
+    assert result['status'] == 'success'
+    assert result['feasible'] is True
+    assert result['coverage']['executed'] == 6
+    assert result['verification']['kind'] == 'monte_carlo'
+    assert result['metrics'] is None
+    mean_score, yield_score = result['objectives']
+    assert len(mean_score['by_condition']) == 2
+    assert mean_score['value'] == pytest.approx(
+        np.mean([expected(23, index, ('c0',)) for index in range(3)]))
+    assert yield_score['value'] == 1
+    assert opt.best is result
+    assert opt.pareto == [result]
+
+
+def test_optimizer_reserves_confidence_and_requires_fresh_streams(pdk, tmp_path):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(nominal=0, sigma=SIGMA)}, n=1)
+    tb.add_spec('within range', 'y0', '<', 1)
+    tb.set_monte_carlo(4, seed=23)
+    bias = Variable('bias', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace({'bias': bias}))
+    opt.add_objective(None, statistic='yield', maximize=True)
+    empirical = opt.evaluate({'bias': 1})
+    assert empirical['feasible'] is True
+    opt.add_constraint(None, min=.2, statistic='yield', confidence=.95)
+    assert opt.best is None
+    opt.history.clear()
+    with pytest.raises(MonteCarloError, match='requires fresh Monte Carlo samples'):
+        opt.evaluate({'bias': 1})
+    assert opt.history == []
+
+    tb.set_monte_carlo(4, seed=24)
+    used = set(opt._mc_used_streams)
+    cost = opt.preview(2, method='grid', max_runs=7, sampling='worst_first')
+    assert cost['fits'] is False and cost['required_runs'] == 8
+    with pytest.raises(ValueError, match='8 required'):
+        opt.sweep(2, method='grid', max_runs=7, sampling='worst_first')
+    assert opt._mc_used_streams == used and not opt.history
+    first, second = opt.sweep(2, method='grid', max_runs=8, sampling='worst_first')
+    for record in (first, second):
+        assert record['feasible'] is True
+        confidence = record['verification']['confidence']
+        assert (confidence['call_index'], confidence['candidate_count'], confidence['tail_count']) == (1, 2, 1)
+        assert confidence['tails'][0]['alpha'] == pytest.approx(.05 / 4)
+        assert record['verification']['monte_carlo'][0]['points'][0]['lower'] == pytest.approx((.05 / 4)**.25)
+    assert opt.best is first
+    tb.set_monte_carlo(4, seed=25)
+    latest = opt.evaluate({'bias': 2})
+    assert latest['verification']['confidence']['tails'][0]['alpha'] == pytest.approx(.05 / 6)
+    assert opt.best is first
+    opt.add_constraint(None, min=.25, statistic='yield', confidence=.95)
+    assert opt.best is None
+
+
+def test_optimizer_joint_yield_differs_from_marginal_yield(pdk, tmp_path):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(nominal=0, sigma=SIGMA)}, n=1)
+    ordered = sorted(expected(71, i, ('c0',)) for i in range(4))
+    tb.add_spec('lower', 'y0', '>', (ordered[0] + ordered[1]) / 2)
+    tb.add_spec('upper', 'y0', '<', (ordered[2] + ordered[3]) / 2)
+    tb.set_monte_carlo(4, seed=71, min_yield=.75)
+    bias = Variable('bias', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace({'bias': bias}))
+    opt.add_objective(None, statistic='yield', maximize=True)
+    first = opt.evaluate({'bias': 1})
+    assert first['feasible'] is True
+    assert first['objectives'][0]['value'] == .5
+    point, = first['verification']['monte_carlo'][0]['points']
+    assert point['marginal'] == [3, 3]
+    assert point['successes'] == 2
+
+    opt.add_constraint(None, statistic='yield', min=.75)
+    second = opt.evaluate({'bias': 2})
+    assert second['feasible'] is False
+    assert opt.best is None
+    opt.add_constraint(None, statistic='yield', min=.5)
+    assert opt.best is first
+    with pytest.raises(ValueError, match='campaign evidence'):
+        opt.feasible({'yield': 1.0})
+
+
+def test_optimizer_confidence_binding_guard_accepts_design_values_and_refuses_replacement(
+        pdk, tmp_path):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    sigma = Variable('sigma', value=SIGMA, bounds=(SIGMA, 2 * SIGMA))
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, sigma * 2)}, n=1)
+    tb.add_spec('within range', 'y0', '<', 1)
+    tb.set_monte_carlo(4, seed=51)
+    opt = Optimizer(tb, VariableSpace({'sigma': sigma}))
+    opt.add_objective(None, statistic='yield', maximize=True)
+    opt.add_constraint(None, min=.1, statistic='yield', confidence=.95)
+    first, second = opt.sweep(2, method='grid')
+    assert opt.pareto == [first, second]
+
+    child = next(entry['device'] for name, entry in tb.module.elem_dict.items() if name == 'c0')
+    child._behavioral_params['offset'] = Normal(0, sigma * 3)
+    assert opt.best is None
+    child._behavioral_params['offset'] = Normal(0, sigma * 2)
+    assert opt.best is first
+    replacement = Variable('sigma', value=sigma.value, bounds=(SIGMA, 2 * SIGMA))
+    opt.space._vars['sigma'] = replacement
+    child._behavioral_params['offset'] = Normal(0, replacement * 2)
+    assert opt.best is None
+
+
+def test_optimizer_confidence_detects_changed_sample_check(pdk, tmp_path):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, SIGMA)}, n=1)
+    tb.add_spec('within range', 'y0', '<', 1)
+    calls = []
+
+    def change_predicate(_):
+        calls.append(1)
+        tb._specs[0]['target'] = 2
+        return 0
+
+    tb.add_metric('mutator', change_predicate)
+    tb.set_monte_carlo(3, seed=51)
+    bias = Variable('bias', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace({'bias': bias}))
+    opt.add_objective(None, statistic='yield', maximize=True)
+    opt.add_constraint(None, min=.1, statistic='yield', confidence=.95)
+    with pytest.raises(MonteCarloError, match='declarations changed'):
+        opt.sweep(2, method='grid')
+    assert len(calls) == 3
+    record, = opt.history
+    assert record['verification']['confidence']['invalidated']
+    assert record['feasible'] is None
+    assert opt.best is None
+
+
+def test_optimizer_mixes_scalar_grid_and_selected_mc_members(pdk, tmp_path, monkeypatch):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    model = {'offset': Normal(0, SIGMA)}
+    _, scalar = chip(pdk, tmp_path / 'scalar', model, n=1)
+    _, grid = chip(pdk, tmp_path / 'grid', model, n=1)
+    level = Variable('level', value=0)
+    grid.netlist.sig_sources_dict['input'].dc = level
+    grid.set_variable_values(level, [1, 2])
+
+    dut, authored = chip(pdk, tmp_path / 'dut', model, n=1)
+    authored.add_spec('within range', 'y0', '<', 1)
+    authored.set_monte_carlo(3, seed=51)
+    top = Module('PDK_skywater130', str(tmp_path / 'root'), 'root.cir', pdk_details=pdk)
+    for name in ('left', 'right'):
+        top.add_module(dut, name, nets={port: name + '_' + port for port in dut.pin_list})
+    left, right = [top.get_test('offsets', instance=name) for name in ('left', 'right')]
+    bias = Variable('bias', value=1, bounds=(1, 2))
+    opt = Optimizer({'scalar': scalar, 'grid': grid, 'a/b': left, 'a.b': right},
+                    VariableSpace({'bias': bias}))
+    apply = opt.space.apply
+    calls = []
+
+    def counted(point):
+        calls.append(point.copy())
+        apply(point)
+
+    monkeypatch.setattr(opt.space, 'apply', counted)
+    opt.add_objective('y0', test='grid')
+    opt.add_objective(None, statistic='yield', test='a/b', maximize=True)
+    opt.add_constraint(None, min=.1, statistic='yield', confidence=.95, test='a/b')
+    opt.add_constraint(None, min=.1, max=1, statistic='yield', confidence=.90, test='a.b')
+    record = opt.evaluate({'bias': 2}, n_workers='all')
+    assert record['feasible'] is True
+    assert calls == [{'bias': 2}]
+    assert [row['test'] for row in record['conditions']] == [
+        'scalar', 'grid', 'grid', 'a/b', 'a/b', 'a/b', 'a.b', 'a.b', 'a.b']
+    evidence = record['verification']
+    assert [entry['kind'] for entry in evidence['target']] == [
+        'scalar', 'deterministic', 'monte_carlo', 'monte_carlo']
+    assert evidence['target'][2]['target']['owner_path'] == '$/left'
+    assert evidence['target'][3]['target']['owner_path'] == '$/right'
+    assert [tail['confidence'] for tail in evidence['confidence']['tails']] == [.95, .90, .90]
+    assert all(tail['alpha'] == pytest.approx(.05 / 6) for tail in evidence['confidence']['tails'])
+    assert opt.best is record
+    with pytest.raises(MonteCarloError, match='requires fresh Monte Carlo samples'):
+        opt.evaluate({'bias': 1})
+    assert opt.history == [record]
+
+
+@pytest.mark.parametrize(('options', 'expected_scores'), [
+    ({}, [5, 30]),
+    ({'statistic': 'mean'}, [3, 20]),
+    ({'percentile': 95}, [4.8, 29]),
+    ({'sigma': 2}, [7, 40]),
+    ({'sigma': 2, 'maximize': True}, [-1, 0]),
+])
+def test_optimizer_reduces_samples_before_conditions(pdk, tmp_path, options, expected_scores):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, SIGMA)}, n=1)
+    level = Variable('level', value=1)
+    tb.netlist.sig_sources_dict['input'].dc = level
+    tb.set_variable_values(level, [1, 2])
+    readings = iter([1, 3, 5, 10, 20, 30])
+    tb.add_metric('score', lambda _: next(readings))
+    tb.set_monte_carlo(3, seed=24)
+    bias = Variable('bias', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace({'bias': bias}))
+    opt.add_objective('score', reduction='mean', **options)
+    record = opt.evaluate({'bias': 1})
+    objective, = record['objectives']
+    assert [point['value'] for point in objective['by_condition']] == pytest.approx(expected_scores)
+    assert objective['value'] == pytest.approx(np.mean(expected_scores))
+    assert opt.best is record
+
+
+@pytest.mark.parametrize(('value', 'selector', 'score'), [
+    (float('nan'), {}, None),
+    (True, {}, None),
+    (1j, {}, None),
+    (float('inf'), {}, float('inf')),
+    (float('inf'), {'statistic': 'mean'}, None),
+    (float('inf'), {'percentile': 100}, None),
+    (1, {'sigma': 0}, None),
+])
+def test_optimizer_monte_carlo_numeric_evidence(pdk, tmp_path, value, selector, score):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, SIGMA)}, n=1)
+    tb.add_metric('reading', lambda _: value)
+    tb.set_monte_carlo(1)
+    x = Variable('x', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace([x]))
+    opt.add_objective('reading', **selector)
+    record = opt.evaluate({'x': 1})
+    assert record['objectives'][0]['value'] == score
+    assert opt.best is (record if score is not None else None)
+
+
+def test_optimizer_grouped_monte_carlo_partial_targets_and_folder_allocation(
+        pdk, tmp_path, monkeypatch):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+    from silk.simulation.run_files import RunFiles
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, SIGMA)}, n=1)
+    level = Variable('level', value=0)
+    tb.netlist.sig_sources_dict['input'].dc = level
+    tb.set_corners(['tt', 'ss']).set_variable_values(level, [1, 2])
+    tb.set_groups([['corner', level]])
+    tb.set_monte_carlo(3, seed=15, output_mode='new')
+    tb.add_spec('within range', 'y0', '<', 3)
+    bias = Variable('bias', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace({'bias': bias}))
+    opt.add_objective(None, statistic='yield', maximize=True)
+
+    prepare_new = RunFiles.prepare_new
+    allocations = []
+
+    def counted(files):
+        allocations.append(files.directory)
+        return prepare_new(files)
+
+    monkeypatch.setattr(RunFiles, 'prepare_new', counted)
+    partial = opt.evaluate({'bias': 1}, corner='ss')
+    assert partial['coverage']['executed'] == 3
+    assert partial['coverage']['skipped'] == 3
+    assert partial['feasible'] is None
+    assert len(allocations) == 1
+    assert opt.best is None
+    assert opt.pareto == []
+    assert len(allocations) == 1
+
+    full = opt.evaluate({'bias': 2}, corner=None)
+    assert full['coverage']['executed'] == 6
+    assert full['verification']['complete']
+    assert [point['key'][3] for point in full['coverage']['points']] == [
+        (('level', 1),), (('level', 2),)]
+    assert len(allocations) == 3
+    assert opt.best is full
+    assert opt.pareto == [full]
+    assert len(allocations) == 3
+    assert level.value == 0
+
+
+def test_optimizer_reserves_grid_candidates_after_aborted_campaign(
+        pdk, tmp_path, monkeypatch):
+    from silk import Variable
+    from silk.exceptions import SimulationError
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, SIGMA)}, n=1)
+    tb.add_spec('within range', 'y0', '<', 1)
+    tb.set_monte_carlo(3, seed=41)
+    x = Variable('x', value=1, bounds=(1, 2))
+    y = Variable('y', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace([x, y]))
+    opt.add_objective(None, statistic='yield', maximize=True)
+    opt.add_constraint(None, min=.1, statistic='yield', confidence=.95)
+
+    def abort(*args, **kwargs):
+        raise SimulationError('unclassified abort')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tb, '_run_plan', abort)
+        failed, = opt.sweep(2, method='grid', max_failures=1)
+    assert failed['status'] == 'simulation_failure'
+    allocation = failed['verification']['confidence']
+    assert allocation['candidate_count'] == 4
+    assert allocation['tails'][0]['alpha'] == pytest.approx(.05 / 8)
+    opt.history.clear()
+    with pytest.raises(MonteCarloError, match='requires fresh Monte Carlo samples'):
+        opt.evaluate({'x': 1, 'y': 1})
+    assert opt.history == []
+    tb.set_monte_carlo(3, seed=42)
+    second = opt.evaluate({'x': 1, 'y': 1})
+    assert second['verification']['confidence']['call_index'] == 2
+    assert second['verification']['confidence']['tails'][0]['alpha'] == pytest.approx(.05 / 6)
+
+
+def test_optimizer_confidence_inconclusive_without_statistical_rejection(pdk, tmp_path):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, SIGMA)}, n=1)
+    tb.add_spec('within range', 'y0', '<', 1)
+    tb.set_monte_carlo(10, seed=42)
+    x = Variable('x', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace([x]))
+    opt.add_objective(None, statistic='yield', maximize=True)
+    opt.add_constraint(None, min=.99, statistic='yield', confidence=.95)
+    record = opt.evaluate({'x': 1})
+    assert record['status'] == 'success'
+    assert record['verification']['complete']
+    point, = record['verification']['monte_carlo'][0]['points']
+    assert point['fraction'] == 1
+    assert point['lower'] < .99
+    assert point['upper'] is None
+    assert point['decision'] == 'inconclusive'
+    assert record['feasible'] is None
+    assert opt.best is None
+    assert opt.pareto == []
+
+
+def test_optimizer_invalidates_before_monte_carlo_launch_when_scalar_member_edits_predicate(
+        pdk, tmp_path, monkeypatch):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    model = {'offset': Normal(0, SIGMA)}
+    _, scalar = chip(pdk, tmp_path / 'scalar', model, n=1)
+    _, mc = chip(pdk, tmp_path / 'mc', model, n=1)
+    mc.set_monte_carlo(3, seed=9)
+    raw = mc.add_metric('reading', lambda _: .3)
+    mc.add_metric('derived', raw + 1)
+    mc.add_spec('limit', 'derived', '<', 2)
+
+    def mutate(_):
+        entry = next(entry for entry in mc._metrics if entry['name'] == 'reading')
+        entry['extractor'] = lambda _: 3
+        return 0
+
+    scalar.add_metric('mutation', mutate)
+    monkeypatch.setattr(mc, '_run_plan', lambda *a, **kw: pytest.fail('MC launched'))
+    x = Variable('x', value=1, bounds=(1, 2))
+    opt = Optimizer({'scalar': scalar, 'mc': mc}, VariableSpace([x]))
+    opt.add_objective(None, test='mc', statistic='yield', maximize=True)
+    opt.add_constraint(None, test='mc', min=.1, statistic='yield', confidence=.9)
+
+    with pytest.raises(MonteCarloError, match='declarations changed'):
+        opt.evaluate({'x': 1})
+    record, = opt.history
+    assert record['verification']['confidence']['invalidated']
+    keys = [('tt', index) for index in range(3)]
+    missing = [dict(key=key, reason='suite_interrupted') for key in keys]
+    coverage = record['coverage']
+    fields = ('planned', 'executed', 'failed', 'skipped')
+    assert tuple(coverage[field] for field in fields) == (4, 1, 0, 3)
+    assert coverage['missing'] == [dict(item, test='mc') for item in missing]
+    assert not coverage['complete']
+    mc_coverage = coverage['tests']['mc']
+    assert tuple(mc_coverage[field] for field in fields) == (3, 0, 0, 3)
+    assert mc_coverage['missing'] == missing
+    assert mc_coverage['points'][0]['missing'] == missing
+    assert [(row['test'], row['key'], row['status']) for row in record['conditions']] == [
+        ('scalar', None, 'success'), *[('mc', key, 'missing') for key in keys]]
+    verification = record['verification']
+    assert not verification['complete']
+    assert [(entry['test'], entry['complete']) for entry in verification['tests']] == [
+        ('scalar', True), ('mc', False)]
+    point, = verification['monte_carlo'][0]['points']
+    assert (point['missing'], point['trials'], point['decision']) == (keys, 0, 'unavailable')
+    assert opt.summary()['confidence_allocations'][0]['invalidated']
+
+
+def test_optimizer_confidence_freezes_metric_bindings_without_resolving_design_values(
+        pdk, tmp_path):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, SIGMA)}, n=1)
+    x = Variable('x', value=1, bounds=(1, 2))
+
+    def adjusted(sig, bias):
+        return sig.y[-1] + getattr(bias, 'value', bias)
+
+    tb.add_metric('adjusted', adjusted, sig=tb.probe('y0'), bias=x)
+    tb.add_spec('limit', 'adjusted', '<', 3)
+    tb.set_monte_carlo(3, seed=93)
+    opt = Optimizer(tb, VariableSpace([x]))
+    opt.add_objective(None, statistic='yield', maximize=True)
+    opt.add_constraint(None, min=.1, statistic='yield', confidence=.95)
+    first, second = opt.sweep(2, method='grid')
+    assert first['feasible'] is True
+    assert second['feasible'] is True
+    assert opt.pareto == [first, second]
+
+
+def test_optimizer_confidence_tiers_use_one_monotone_call_index(pdk, tmp_path):
+    import math
+    from fractions import Fraction
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, SIGMA)}, n=1)
+    tb.add_spec('limit', 'y0', '<', 1)
+    x = Variable('x', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace([x]))
+    opt.add_objective(None, statistic='yield', maximize=True)
+    tiers = {confidence: [] for confidence in (.95, .9, .99)}
+    certificates = {}
+    for index, confidence in enumerate(list(tiers) * 8, 1):
+        opt.add_constraint(None, min=0, statistic='yield', confidence=confidence)
+        tb.set_monte_carlo(1, seed=index)
+        record = opt.evaluate({'x': 1})
+        certificate = record['verification']['confidence']
+        assert certificate['call_index'] == index
+        alpha = certificate['tails'][0]['alpha']
+        assert Fraction(alpha) <= (1 - Fraction(confidence)) / (index * (index + 1))
+        tiers[confidence].append(alpha)
+        certificates.setdefault(confidence, record)
+        assert opt.best is certificates[confidence]
+    for confidence, allocations in tiers.items():
+        assert math.fsum(allocations) < 1 - confidence
+
+
+def test_optimizer_refuses_tail_budget_underflow_before_launch(pdk, tmp_path, monkeypatch):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, SIGMA)}, n=1)
+    tb.add_spec('limit', 'y0', '<', 1)
+    tb.set_monte_carlo(2, seed=13)
+    x = Variable('x', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace([x]))
+    opt.add_constraint(None, min=0, statistic='yield', confidence=.95)
+    opt._mc_call_count = 10**200
+    monkeypatch.setattr(tb, '_run_plan', lambda *a, **kw: pytest.fail('MC launched'))
+    with pytest.raises(MonteCarloError, match='alpha is not positive and finite'):
+        opt.evaluate({'x': 2})
+    assert opt.history == []
+    assert opt._mc_call_count == 10**200
+    assert 'confidence_allocations' not in opt.summary()
+
+
+def test_optimizer_preview_and_reordered_behavioral_points(pdk, tmp_path):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    top, tb = chip(pdk, tmp_path, {'offset': Normal(0, SIGMA)}, n=1)
+    level = Variable('level', value=0)
+    tb.netlist.sig_sources_dict['input'].dc = level
+    tb.set_variable_values(level, [1, 2])
+    tb.set_monte_carlo(4, seed=23, output_mode='new')
+    tb.add_spec('low level', 'y0', '<', 1.5)
+    bias = Variable('bias', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace([bias]))
+    opt.add_objective('y0', statistic='mean')
+    before = set(tmp_path.rglob('*'))
+    cost = opt.preview(n_workers='all', max_runs=8)
+    assert cost['fits'] is True and cost['tests'][0]['workers'] == 1
+    assert cost['runs'] == 8 and cost['retry_reserve'] == 0
+    assert set(tmp_path.rglob('*')) == before and not opt.history
+    assert level.value == 0 and bias.value == 1
+    with pytest.raises(ValueError, match='8 required'):
+        opt.evaluate({'bias': 2}, max_runs=7)
+    assert set(tmp_path.rglob('*')) == before and not opt._mc_used_streams
+
+    first = opt.evaluate({'bias': 1}, max_runs=8)
+    second = opt.evaluate({'bias': 2}, max_runs=8, sampling='worst_first')
+    order, = second['scheduling']['orders']
+    assert order['ordered'] == order['submitted'] == order['canonical'][4:] + order['canonical'][:4]
+    assert order['rerun'] == []
+    assert second['verification']['complete']
+    assert [(row['key'], row['seed'], row['metrics']) for row in first['conditions']] == [
+        (row['key'], row['seed'], row['metrics']) for row in second['conditions']]
+    assert opt.best is None and opt.pareto == []
+
+    tb.set_monte_carlo(4, seed=24, output_mode='new')
+    fresh = opt.evaluate({'bias': 2}, sampling='worst_first')
+    assert fresh['scheduling']['orders'][0]['ordered'] == order['ordered']
+    assert [row['seed'] for row in fresh['conditions']] != [
+        row['seed'] for row in second['conditions']]
+
+    top.elem_dict['c0']['device']._behavioral_params['offset'] = Normal(0, SIGMA * 2)
+    tb.set_monte_carlo(4, seed=25, output_mode='new')
+    changed_law = opt.evaluate({'bias': 2}, sampling='worst_first')
+    cold, = changed_law['scheduling']['orders']
+    assert cold['ordered'] == cold['canonical']
+
+
+@pytest.mark.parametrize('distribution', [Normal(0, SIGMA), Uniform(-SIGMA, SIGMA)])
+def test_optimizer_exploration_completes_original_behavioral_draws(pdk, tmp_path, distribution):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, tb = chip(pdk, tmp_path, {'offset': distribution}, n=1)
+    level = Variable('level', value=0)
+    tb.netlist.sig_sources_dict['input'].dc = level
+    tb.set_variable_values(level, [1, 2])
+    tb.set_monte_carlo(4, seed=33, output_mode='new', record_draws=True)
+    bias = Variable('bias', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace([bias])).add_objective('y0', statistic='mean')
+    baseline = opt.evaluate({'bias': 1})
+    cost = opt.preview(sampling='explore', n_conditions=1, seed=9, n_workers='all')
+    keys = cost['tests'][0]['condition_keys']
+    point = cost['exploration']['initial_keys'][None][0]
+
+    def partial(history, remaining, *, budget, seed):
+        return [remaining[0]['work_key']]
+
+    with pytest.raises(ValueError, match='whole condition groups'):
+        opt.evaluate({'bias': 1}, sampling=partial, n_conditions=1)
+    assert opt.history[-1]['coverage']['executed'] == 0
+    prior_history = opt.history.copy()
+
+    measured = opt.evaluate({'bias': 2}, sampling='explore', n_conditions=1, seed=9,
+                            max_runs=8, n_workers='all')
+    assert measured['verification']['complete']
+    assert [(row['key'], row['seed'], row['metrics']) for row in measured['conditions']] == [
+        (row['key'], row['seed'], row['metrics']) for row in baseline['conditions']]
+    order, = measured['scheduling']['orders']
+    assert order['submitted'] == [(key, i) for key in [point, *[k for k in keys if k != point]]
+                                  for i in range(4)]
+    assert len({row['rawfile_path'] for row in measured['conditions']}) == 8
+    assert opt.history == [*prior_history, measured]
+    assert len(list(tmp_path.rglob('draws.csv'))) == 4
+
+
+def test_optimizer_exploration_keeps_full_confidence_allocation(pdk, tmp_path):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, SIGMA)}, n=1)
+    level = Variable('level', value=0)
+    tb.netlist.sig_sources_dict['input'].dc = level
+    tb.set_variable_values(level, [1, 2])
+    tb.set_monte_carlo(4, seed=41)
+    tb.add_spec('within range', 'y0', '<', 4)
+    bias = Variable('bias', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace([bias]))
+    opt.add_constraint(None, statistic='yield', min=.1, confidence=.95)
+    opt.add_objective(None, statistic='yield', maximize=True)
+
+    options = dict(method='grid', sampling='explore', n_conditions=1, keep=1)
+    with pytest.raises(ValueError, match='12 required'):
+        opt.sweep(2, max_runs=11, **options)
+    assert not opt.history and not opt._mc_used_streams and opt._mc_call_count == 0
+    first, screened = opt.sweep(2, max_runs=12, **options)
+    assert first['feasible'] is True and first['verification']['complete']
+    assert screened['status'] == 'screened' and screened['feasible'] is None
+    for record in (first, screened):
+        certificate = record['verification']['confidence']
+        assert (certificate['call_index'], certificate['candidate_count'], certificate['tail_count']) == (1, 2, 2)
+        assert certificate['tails'][0]['alpha'] == pytest.approx(.05 / 8)
+    assert opt.best is first
+    with pytest.raises(MonteCarloError, match='requires fresh Monte Carlo samples'):
+        opt.evaluate({'bias': 2}, sampling='explore', n_conditions=1)
+    assert opt.history == [first, screened]
+
+    tb.set_monte_carlo(4, seed=42)
+
+    def changes_check(history, remaining, *, budget, seed):
+        opt.add_constraint(None, statistic='yield', min=.2, confidence=.95)
+        return None
+
+    key = opt.preview()['tests'][0]['condition_keys'][0]
+    with pytest.raises(MonteCarloError, match='confidence declarations changed'):
+        opt.evaluate({'bias': 2}, sampling=changes_check, screen=[key])
+    interrupted = opt.history[-1]
+    assert interrupted['scheduling']['selection']['role'] == 'interrupted'
+    assert interrupted['coverage']['executed'] == 4
+    assert interrupted['verification']['confidence']['invalidated']
+    assert opt.best is None
+
+
+@pytest.mark.parametrize('sample_counts', [None, (1, 2)])
+def test_optimizer_exploration_selected_suite_preserves_phase_readers(pdk, tmp_path, sample_counts):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    dut, authored = chip(pdk, tmp_path / 'dut', {'offset': Normal(0, SIGMA)}, n=1)
+    level = Variable('level', value=0)
+    authored.netlist.sig_sources_dict['input'].dc = level
+    authored.set_variable_values(level, [1, 2])
+    authored.set_monte_carlo(2, seed=73, output_mode='new')
+    root = Module('PDK_skywater130', str(tmp_path / 'root'), 'root.cir', pdk_details=pdk)
+    for name in ('left', 'right'):
+        root.add_module(dut, name, nets={pin: name + '_' + pin for pin in dut.pin_list})
+    left, right = [root.get_test('offsets', instance=name) for name in ('left', 'right')]
+    bias = Variable('bias', value=1, bounds=(1, 2))
+    opt = Optimizer({'left': left, 'right': right}, VariableSpace([bias]))
+    opt.add_objective('y0', test='left', statistic='mean')
+    options = dict(sampling='explore', n_conditions=1, n_workers=2, sample_counts=sample_counts)
+    cost = opt.preview(**options)
+    record = opt.evaluate({'bias': 2}, max_runs=cost['required_runs'], **options)
+    assert record['verification']['complete']
+    assert [entry['target']['owner_path'] for entry in record['verification']['target']] == [
+        '$/left', '$/right']
+    assert len({row['rawfile_path'] for row in record['conditions']}) == 8
+    for alias, selected in [('left', left), ('right', right)]:
+        rows = [row for row in record['conditions'] if row['test'] == alias]
+        assert len(rows) == 4
+        reports = selected.report.reports
+        assert list(reports) == [row['key'] for row in rows]
+        for row in rows:
+            report = reports[row['key']]
+            assert report.rawfile_path == row['rawfile_path']
+            assert report.sim_results.load_signal('y0', 'V').y[-1] == pytest.approx(row['metrics']['y0'])
+
+
+@pytest.mark.parametrize('looks,caps', [([6], (20,)), ([2, 4, 6], (20, 10, 3))])
+def test_optimizer_fixed_looks_continue_campaign(pdk, tmp_path, looks, caps):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, SIGMA)}, n=1)
+    tb.set_monte_carlo(6, seed=33, output_mode='new', record_draws=True)
+    bias = Variable('bias', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace([bias])).add_objective('y0', statistic='mean')
+    baseline = opt.evaluate({'bias': 1})
+    options = dict(sampling='explore', sample_counts=looks)
+    assert opt.preview(20, **options)['exploration']['active_caps'] == caps
+    record = opt.evaluate({'bias': 1}, max_runs=6, **options)
+    assert record['verification']['complete']
+    assert [(r['key'], r['seed'], r['metrics']) for r in record['conditions']] == [
+        (r['key'], r['seed'], r['metrics']) for r in baseline['conditions']]
+    assert record['scheduling']['orders'][0]['submitted'] == [
+        r['key'] for r in baseline['conditions']]
+    assert len(list(tmp_path.rglob('draws.csv'))) == 2
+
+
+@pytest.mark.parametrize('keep,subset,required,caps', [
+    (3, None, 54900, (20, 10, 3)),
+    (5, None, 67500, (20, 10, 5)),
+    (3, 9, 32580, (20, 10, 3)),
+])
+def test_optimizer_fixed_look_reservation(pdk, tmp_path, keep, subset, required, caps):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, SIGMA)}, n=1)
+    level = Variable('level', value=0)
+    tb.netlist.sig_sources_dict['input'].dc = level
+    tb.set_variable_values(level, list(range(45)))
+    tb.set_monte_carlo(200, seed=33)
+    bias = Variable('bias', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace([bias]))
+    options = dict(sampling='explore', sample_counts=(20, 60, 200), keep=keep,
+                   n_conditions=subset)
+    cost = opt.preview(20, max_runs=required, **options)
+    assert cost['required_runs'] == required
+    assert cost['fits'] is True
+    assert cost['exploration']['active_caps'] == caps
+    with pytest.raises(ValueError, match=fr'{required} required'):
+        opt.sweep(20, max_runs=required - 1, **options)
+    assert not opt.history and not list(tmp_path.rglob('draws.csv'))
+
+
+@pytest.mark.parametrize('schedule', [[], [True, 6], [2., 6], [0, 6], [4, 4, 6], [3, 2, 6], [2, 5]])
+def test_optimizer_fixed_look_refusal(pdk, tmp_path, schedule):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, SIGMA)}, n=6)
+    bias = Variable('bias', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace([bias]))
+    with pytest.raises(ValueError, match='sample_counts'):
+        opt.evaluate({'bias': 2}, sampling='explore', sample_counts=schedule)
+    assert not opt.history and bias.value == 1
+
+
+def test_optimizer_strategy_early_exit_uses_latest_complete_prefix(pdk, tmp_path):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, SIGMA)}, n=1)
+    level = Variable('level', value=0)
+    tb.netlist.sig_sources_dict['input'].dc = level
+    tb.set_variable_values(level, [1, 2])
+    tb.set_monte_carlo(6, seed=33, output_mode='new', record_draws=True)
+    bias = Variable('bias', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace([bias])).add_objective('y0', statistic='mean')
+    calls = []
+    retained_readers = []
+
+    def strategy(history, remaining, *, budget, seed):
+        calls.append(budget['look_index'])
+        if calls == [0]:
+            return [row['work_key'] for row in remaining]
+        assert budget['look_count'] == 4
+        if calls == [0, 1]:
+            for row in history[0]['conditions']:
+                if row['status'] == 'success':
+                    reader = tb.probe('y0').sample(row['key'])
+                    retained_readers.append((row['key'], reader, reader.y[-1]))
+            condition = remaining[0]['condition_key']
+            assert [row['sample_index'] for row in remaining] == [2, 3, 2, 3]
+            return [row['work_key'] for row in remaining if row['condition_key'] == condition]
+        return None
+
+    options = dict(sampling=strategy, sample_counts=(2, 4, 6))
+    record = opt.evaluate({'bias': 2}, max_runs=12, **options)
+    assert calls == [0, 1, 1]
+    assert record['verification']['complete']
+    look = record['scheduling']['escalation']['observations'][-1]
+    assert [point['look_count'] for point in look['points'][0]['points']] == [4, 2]
+    assert look['reason'] == 'strategy_stopped'
+    assert len(retained_readers) == 4
+    for key, reader, value in retained_readers:
+        assert reader.y[-1] == value
+        assert tb.probe('y0').sample(key).y[-1] == value
+    assert len(list(tmp_path.rglob('draws.csv'))) == 2
+
+
+@pytest.mark.parametrize('floor,final_feasible', [(.84, True), (.94, None)])
+def test_optimizer_fixed_look_confidence_is_allocated_across_looks(pdk, tmp_path, floor, final_feasible):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, SIGMA)}, n=1)
+    tb.set_monte_carlo(60, seed=41)
+    tb.add_spec('within range', 'y0', '<', 4)
+    bias = Variable('bias', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace([bias]))
+    opt.add_constraint(None, statistic='yield', min=floor, confidence=.95)
+    opt.add_objective(None, statistic='yield', maximize=True)
+    options = dict(sampling='explore', sample_counts=(20, 40, 60))
+    record = opt.evaluate({'bias': 1}, **options)
+    evidence = record['scheduling']['escalation']['observations']
+    assert evidence[0]['points'][0]['points'][0]['lower'] == pytest.approx(.787119982121, abs=1e-12, rel=0)
+    assert evidence[0]['points'][0]['points'][0]['decision'] == 'inconclusive'
+    assert evidence[-1]['points'][0]['points'][0]['lower'] == pytest.approx(.923308809392, abs=1e-12, rel=0)
+    assert record['verification']['confidence']['sample_counts'] == (20, 40, 60)
+    assert record['verification']['complete'] and record['feasible'] is final_feasible
+    assert opt.best is (record if final_feasible else None)
+    opt.history.clear()
+    with pytest.raises(MonteCarloError, match='requires fresh Monte Carlo samples'):
+        opt.evaluate({'bias': 2}, **options)
+
+
+def test_optimizer_fixed_look_barriers_do_not_revive_eliminated_candidates(pdk, tmp_path):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, SIGMA)}, n=1)
+    tb.set_monte_carlo(3, seed=33)
+    bias = Variable('bias', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace([bias])).add_objective('y0', statistic='mean')
+    batches = []
+
+    def take_look(history, remaining, *, budget, seed):
+        active = budget['active_candidate_ids']
+        batches.append((active, [row['sample_index'] for row in remaining]))
+        if budget['look_index']:
+            dropped = next(row for row in history if row['id'] not in active)
+            assert dropped['scheduling']['escalation']['observations'][-1]['reason'] == 'heuristic_screened'
+        return [row['work_key'] for row in remaining]
+
+    records = opt.sweep(20, sampling=take_look, sample_counts=(1, 2, 3), max_runs=33)
+    assert batches == [(tuple(range(n)), [index] * n) for index, n in enumerate((20, 10, 3))]
+    assert [record['coverage']['executed'] for record in records] == [3] * 3 + [2] * 7 + [1] * 10
+    assert [record['id'] for record in records if record['verification']['complete']] == [0, 1, 2]
+
+
+@pytest.mark.parametrize(('mode', 'suite', 'sweep', 'empirical', 'interrupt'), [
+    ('explore', False, False, False, KeyboardInterrupt),
+    ('explore', True, True, True, SystemExit),
+    ('callable', False, True, True, SystemExit),
+    ('callable', True, False, False, KeyboardInterrupt),
+    ('fixed', False, True, False, KeyboardInterrupt),
+    ('fixed', True, False, False, SystemExit),
+    ('full', False, False, True, SystemExit),
+    ('worst_first', True, True, False, KeyboardInterrupt),
+])
+def test_optimizer_reserves_interrupted_dispatch(
+        pdk, tmp_path, monkeypatch, mode, suite, sweep, empirical, interrupt):
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, left = chip(pdk, tmp_path / 'left', {'offset': Normal(0, SIGMA)}, n=1)
+    left.set_monte_carlo(4, seed=51)
+    left.add_spec('within range', 'y0', '<', 3)
+    if mode not in ('full', 'worst_first'):
+        level = Variable('level', value=1)
+        left.netlist.sig_sources_dict['input'].dc = level
+        left.set_variable_values(level, [1, 2])
+    if suite:
+        _, right = chip(pdk, tmp_path / 'right', {'offset': Normal(0, SIGMA)}, n=1)
+        right.set_monte_carlo(4, seed=61)
+    alias = {'test': 'left'} if suite else {}
+    bias = Variable('bias', value=1, bounds=(1, 2))
+    opt = Optimizer({'left': left, 'right': right} if suite else left, VariableSpace([bias]))
+    opt.add_objective('y0', **alias)
+    if not empirical:
+        opt.add_constraint(None, statistic='yield', min=.01, confidence=.95, **alias)
+
+    observed = []
+    dispatched = []
+    remember = opt._remember_mc_launch
+
+    def remember_batch(target, invocation):
+        dispatched.extend(sample['key'] for sample in target['samples'])
+        remember(target, invocation)
+
+    monkeypatch.setattr(opt, '_remember_mc_launch', remember_batch)
+
+    def read_sample(sig):
+        reading = final_value(sig)
+        observed.append((reading, set(opt._mc_used_streams)))
+        if len(observed) == 1:
+            raise interrupt()
+        return reading
+
+    left.add_metric('interrupting', read_sample, sig=left.probe('y0'))
+
+    def first_group(history, remaining, *, budget, seed):
+        first = remaining[0]['work_key']
+        condition = remaining[0]['condition_key']
+        return [row['work_key'] for row in remaining
+                if row['work_key'][:2] == first[:2] and row['condition_key'] == condition]
+
+    options = dict(sampling=mode, n_workers=2 if suite else 1)
+    if mode in ('explore', 'fixed', 'callable'):
+        options.update(sampling=first_group if mode == 'callable' else 'explore', n_conditions=1)
+    if mode == 'fixed':
+        options['sample_counts'] = (2, 4)
+    opt.preview(2 if sweep else 1, **options)
+    assert not opt._mc_used_streams
+    with pytest.raises(ValueError, match='max_runs'):
+        opt.evaluate({'bias': 1}, max_runs=1, **options)
+    if mode == 'callable':
+        malformed = dict(options, sampling=lambda history, remaining, **_: [remaining[0]['work_key']])
+        with pytest.raises(ValueError, match='whole condition groups'):
+            opt.evaluate({'bias': 1}, **malformed)
+    assert not observed and not dispatched and not opt._mc_used_streams
+    with pytest.raises(interrupt):
+        if sweep:
+            opt.sweep(2, method='grid', **options)
+        else:
+            opt.evaluate({'bias': 1}, **options)
+    assert len(observed) == 1 and np.isfinite(observed[0][0])
+
+    if empirical:
+        opt.add_constraint(None, statistic='yield', min=.01, confidence=.95, **alias)
+    with pytest.raises(MonteCarloError, match='requires fresh Monte Carlo samples'):
+        opt.evaluate({'bias': 1.5})
+    assert len(observed) == 1
+    count = 2 if mode == 'fixed' else 4
+    assert len({key for key, _ in dispatched}) == 1
+    assert [index for _, index in dispatched] == list(range(count))
+    expected = {('behavioral', 51, i) for i in range(count)}
+    assert observed[0][1] == opt._mc_used_streams == expected
+    if mode == 'fixed':
+        record = opt.history[0]
+        assert record['scheduling']['selection']['role'] == 'interrupted'
+        assert record['scheduling']['orders'][0]['submitted'] is None
+    left.set_monte_carlo(4, seed=52)
+    assert opt.evaluate({'bias': 1.5})['verification']['complete']
+    assert len(observed) > 1
+
+
+@pytest.mark.filterwarnings('error')
+@pytest.mark.parametrize('percentile', [0, 25, 50, 75, 100])
+def test_optimizer_extreme_percentile_by_condition(pdk, tmp_path, percentile):
+    from fractions import Fraction
+
+    from silk import Variable
+    from silk.optimize import Optimizer, VariableSpace
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, SIGMA)}, n=1)
+    level = Variable('level', value=1)
+    tb.netlist.sig_sources_dict['input'].dc = level
+    tb.set_variable_values(level, [1, 2]).set_monte_carlo(2, seed=24)
+    pairs = [(-1e308, 1e308), (1e308, 1.7e308)]
+    readings = iter(value for pair in pairs for value in pair)
+    tb.add_metric('score', lambda _: next(readings))
+    bias = Variable('bias', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace([bias]))
+    opt.add_objective('score', percentile=percentile, maximize=True)
+    record = opt.evaluate({'bias': 1})
+    objective, = record['objectives']
+    fraction = Fraction(percentile, 100)
+    expected = [float(Fraction(a) + fraction * (Fraction(b) - Fraction(a))) for a, b in pairs]
+    for point, score in zip(objective['by_condition'], expected, strict=True):
+        assert point['value'] == pytest.approx(score)
+        assert point['reason'] is None
+        assert point['sample_keys'] == [(point['key'], i) for i in range(2)]
+    assert objective['value'] == min(expected)
+    assert opt.best is record
+    assert opt.pareto == [record]

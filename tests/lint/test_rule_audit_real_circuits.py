@@ -167,8 +167,8 @@ def test_default_catalog_is_22_unique_rules_with_fix_guidance():
     ids = [r.rule_id for r in rules]
     assert len(ids) == 22 and len(set(ids)) == 22
     # STRUCT-009 is shipped as OPT-IN (OPTIONAL_CATALOG, TASK-49 on ledger
-    # F-06): the TASK-38 gate found legitimate shipped blocks it flags, and
-    # the TASK-93 ruling kept it opt-in rather than weakening it.
+    # F-06): it flags legitimate shipped blocks, so
+    # STRUCT-009 stays opt-in with its original criterion (TASK-38, TASK-93).
     # STRUCT-013 HIDDEN_SUPPLY_NET carries the defect STRUCT-009 was written
     # for into the default catalog. STRUCT-010 was promoted in TASK-94 with
     # a regulated-output exemption. Pin all three so a silent change to the

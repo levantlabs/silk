@@ -326,8 +326,8 @@ def test_categorical_apply_rejection_is_atomic_and_units_round_trip():
     (float('nan'), (1, 10)), (float('inf'), (1, 10)),
     (2, (float('nan'), 10)), (2, (float('inf'), 10)),
 ])
-def test_integer_grid_ruling_rejects_invalid_construction(scale, enforce_resolution,
-                                                        resolution, bounds):
+def test_integer_grid_rejects_invalid_construction(scale, enforce_resolution,
+                                                                                                           resolution, bounds):
     with pytest.raises(ValueError) as exc:
         Variable('count', var_type='integer', scale=scale, resolution=resolution,
                  bounds=bounds, enforce_resolution=enforce_resolution)
@@ -338,7 +338,7 @@ def test_integer_grid_ruling_rejects_invalid_construction(scale, enforce_resolut
 
 @pytest.mark.parametrize('scale', ['linear', 'log'])
 @pytest.mark.parametrize('field,value', [('resolution', 1.5), ('bounds', (1.5, 10))])
-def test_integer_grid_ruling_assignment_is_atomic(scale, field, value):
+def test_integer_grid_assignment_is_atomic(scale, field, value):
     var = Variable('count', value=3, bounds=(1, 10), resolution=2,
                    var_type='integer', scale=scale)
     old = getattr(var, field)
@@ -349,7 +349,7 @@ def test_integer_grid_ruling_assignment_is_atomic(scale, field, value):
 
 @pytest.mark.parametrize('kwargs', [dict(resolution=1.5, bounds=(1, 10)),
                                   dict(resolution=2, bounds=(1.5, 10))])
-def test_integer_grid_ruling_changing_type_validates_existing_grid(kwargs):
+def test_integer_grid_changing_type_validates_existing_grid(kwargs):
     var = Variable('count', **kwargs)
     with pytest.raises(ValueError, match='count'):
         var.var_type = 'integer'

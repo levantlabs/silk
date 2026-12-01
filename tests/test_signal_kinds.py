@@ -6,9 +6,8 @@ Three things are pinned here.
 each kind accepts, what it rules out, and — for the frequency family —
 what it *cannot* decide. The honesty pins matter as much as the
 acceptances: ``noise_density`` may never return ``MATCHES`` from a real
-sample on the frequency axis, because nothing observable on a Signal
-separates a density from a real-valued frequency response (design §11,
-owner ruling D6: a Signal carries no stamped kind).
+sample on the frequency axis. A Signal carries no stamped kind, so the
+samples cannot distinguish a noise density from a real frequency response.
 
 **2. produced_by is true.** The one AUTHORED field in schema v2 claims
 that a given silk analysis yields a given kind. That claim is checked
@@ -139,9 +138,8 @@ class TestVocabulary:
         assert set(SIGNAL_KINDS) == {
             'any', 'transient', 'frequency_response', 'noise_density',
             'code_transitions', 'power_sweep',
-            # Added by TASK-196 (T-D) on the reviewer's finding (2): the
-            # ``goal`` slot of ``error_norm`` is a waveform the USER writes
-            # down, not one a probe yields, and annotating it 'transient' or
+            # The ``goal`` slot of ``error_norm`` is a user-written reference
+            # waveform (TASK-196). Annotating it 'transient' or
             # 'any' would let a consumer wire two probes into it. The
             # deliberate one-line edit the module docstring describes.
             'reference_waveform',
@@ -149,9 +147,8 @@ class TestVocabulary:
 
     def test_produced_by_is_the_design_table(self):
         # Producer mapping exported in the catalog; see docs/schema-export.md.
-        # REVIEWER BINDING (2026-09-27, TASK-330.2, commit 178250ed): 'op'
-        # must NOT join ANY's producers, even though an Op() run's node
-        # voltages/source currents are single-point Signals like any other
+        # 'op' stays out of ANY's producers (TASK-330.2), even though an
+        # Op() run's node voltages/source currents are single-point Signals
         # -- widening produced_by widens the digest-pinned exported schema.
         assert {n: k.produced_by for n, k in SIGNAL_KINDS.items()} == {
             'any': ('tran', 'ac', 'dc', 'noise'),
@@ -164,8 +161,7 @@ class TestVocabulary:
         }
 
     def test_analysis_vocabulary_is_silks_own(self):
-        # OWNER RULING: the @metric(domain=...) values. REVIEWER BINDING
-        # (2026-09-27, TASK-330.2, commit 178250ed, amended same day):
+        # The published analysis vocabulary is used by @metric(domain=...) (TASK-330.2).
         # 'op' (analysis.Op) is deliberately NOT a member -- it is a
         # real, selectable silk analysis, but is kept out of the
         # published metric-schema vocabulary so it can never become a
@@ -236,7 +232,7 @@ class TestEveryKindInTheTable:
         assert SIGNAL_KINDS[kind_name].expectation.strip()
 
     @pytest.mark.parametrize('kind_name', sorted(SIGNAL_KINDS))
-    def test_at_least_one_sample_is_ruled_out_unless_the_kind_is_any(
+    def test_at_least_one_sample_is_excluded_unless_the_kind_is_any(
             self, kind_name):
         # A kind that accepts everything is not a kind. 'any' is the one
         # deliberate exception, and it is exempted BY ITS OWN predicate
@@ -354,7 +350,7 @@ class TestCodeTransitionsKind:
 
 
 class TestReferenceWaveformKind:
-    """``error_norm``'s ``goal`` slot (TASK-196, reviewer finding 2)."""
+    """``error_norm``'s ``goal`` slot uses a reference waveform."""
 
     @pytest.mark.parametrize('sig', [transient_sig(), dc_sweep_sig(),
                                      real_frequency_sig(), code_sig(),
@@ -440,7 +436,7 @@ class TestProducedByIsReachable:
         result = SIGNAL_KINDS[kind_name].check(sig)
         assert result is not KindMatch.CONFLICTS, (
             f'{kind_name}.produced_by claims {analysis!r}, but a real '
-            f'{backend} {analysis} Signal is ruled OUT of the kind')
+            f'{backend} {analysis} Signal is excluded from the kind')
 
     @pytest.mark.parametrize('backend', BACKENDS)
     def test_the_decidable_claims_are_confirmed_outright(self, backend):
@@ -464,7 +460,7 @@ class TestProducedByIsReachable:
     @pytest.mark.parametrize('backend', BACKENDS)
     def test_a_real_signal_is_refused_by_the_kinds_that_do_not_claim_it(
             self, backend):
-        # The other half of the claim: a tran Signal is ruled out of every
+        # A transient Signal is excluded from every
         # kind that does not claim 'tran'. The exemption is DERIVED from the
         # table, so a kind added later — a transient sub-kind, say — exempts
         # itself instead of failing a hard-coded pair.
@@ -520,7 +516,7 @@ class TestCheckKind:
 
     def test_the_noise_density_guard_still_catches_the_one_it_can(self):
         # design §3.4: a transient handed to a noise-domain metric is
-        # ruled out on the axis alone. A complex AC sweep is the other
+        # rejected on the axis alone. A complex AC sweep is the other
         # decidable row (test_it_raises_only_on_a_conflict_and_names_the_metric
         # above); a real frequency-domain Signal is the undecidable one.
         with pytest.raises(ValueError):

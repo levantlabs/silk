@@ -370,12 +370,17 @@ def _declared_params(device):
             value = params.get(p)
             if p not in params and rules.get(p, {}).get('emit_if_supplied'):
                 value = defaults.get(p)
+                if value is None:
+                    continue
             values.append((p, _param_value(value)))
         return values
 
     param_list = getattr(device, 'param_list', None)
     if isinstance(param_list, dict):
-        return [(p, _param_value(entry)) for p, entry in param_list.items()]
+        return [(p, _param_value(entry)) for p, entry in param_list.items()
+                if not (getattr(entry, 'emit_if_supplied', False)
+                        and entry.value is None and entry.default is None
+                        and not entry.emission_set)]
 
     return []
 
@@ -647,7 +652,7 @@ class PortDirectionSanity(Rule):
             if direction in ('output', 'out'):
                 if role in received_roles:
                     # Regulated / derived output: the block receives a rail
-                    # of this role and emits one (TASK-94 ruling).
+                    # of this role and emits one (TASK-94).
                     continue
                 message = (
                     f"Port '{port_name}' (role={role.upper()}) has direction "

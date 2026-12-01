@@ -917,3 +917,19 @@ def test_resistor_only_recording_admission_retains_process_advisory(tmp_path, si
         planned = tb._plan_runs()
     assert len(caught) == 1 and len(planned) == 2
     assert all(run.sample.record_draws for run in planned)
+
+
+def test_legacy_draws_use_ngspice_internal_name_from_mapping(tmp_path):
+    from silk.circuit.modules_results import _iter_mos_device_paths
+    from silk.circuit.monte_carlo import showmod_requests
+
+    top = build_two_pairs(tmp_path, off_pair=False)
+    device = next(_iter_mos_device_paths(top.elem_dict))[-1]
+    device._op_internal_name = {'ngspice': 'm_ng', 'xyce': 'm_xy'}
+    devices, _ = draw_devices(top.elem_dict, top.pdk_details.statistical)
+    lines, _ = showmod_requests(devices)
+    assert lines[0].startswith("showmod 'm.xxoff.XMm1.m_ng' : ")
+    device._op_internal_name['ngspice'] = 'n1'
+    devices, _ = draw_devices(top.elem_dict, top.pdk_details.statistical)
+    with pytest.raises(MonteCarloError, match="must start with 'm'"):
+        showmod_requests(devices)

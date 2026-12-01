@@ -545,7 +545,7 @@ class TestAmmeterModeIdealPassiveCurrentRow:
     branch of _annotate_level, even when method='ammeter_wrapper' — it always
     dispatches through _current_row/device_current_vectors, exactly as under
     the default 'savecurrents' method (current annotation for an ideal
-    passive is method-independent, per the TASK-308 ruling)."""
+    passive is independent of the current measurement method)."""
 
     def test_ideal_passive_annotated_same_under_ammeter_wrapper_method(self):
         from silk.circuit.modules_results import _annotate_level, CurrentAnnotationReport
@@ -909,3 +909,57 @@ class TestDefinitionReduction:
         assert defn.net_dict['p']._current_source is None
         # per-pin worst-case still written on the port net's pin
         assert _pin(defn.net_dict['p'], 'r1', 'p').avg_current == pytest.approx(-3e-3)
+
+
+def test_qualified_sizing_uses_annotation_but_requires_caller_temperature(tmp_path):
+    from silk import Module, RoutingModel, estimate_layout, load_pdk
+    from silk.circuit.modules_results import _refresh_net_aggregates
+    from silk.elements import elements
+
+    pdk = load_pdk('sky130')
+    dut = Module('sky130', str(tmp_path), 'qualified', pdk)
+    dut.add(elements.resistor('r', p='out', n='vss', value=1000))
+    from types import SimpleNamespace
+    _refresh_net_aggregates(dut.net_dict['out'], [
+        SimpleNamespace(avg_current=0.0028, rms_current=0.0061, peak_current=0.008),
+        SimpleNamespace(avg_current=-0.0028, rms_current=0.0061, peak_current=0.008),
+    ])
+    model = RoutingModel.from_pdk(pdk)
+    with pytest.raises(ValueError, match='no qualified current-sizing check'):
+        estimate_layout(dut, model, return_net='vss', current_statistic='rms')
+    estimate = estimate_layout(dut, model, return_net='vss', current_statistic='rms',
+                               current_temperature=90)
+    assert estimate.nets['out'].width == pytest.approx(1)
+
+
+def test_restored_currents_use_caller_assertions(pdk, tmp_dir, tmp_path):
+    from silk import RoutingModel, estimate_layout
+    from tests.test_net_current_store import (
+        _annotate_definition, _build_dut, _build_tb, _fake_report,
+    )
+
+    db_path = str(tmp_path / 'currents.db')
+    tb = _build_tb(pdk, tmp_dir, db_path=db_path)
+    _annotate_definition(tb)
+    tb.store_net_currents(_fake_report(), corner='tt', temperature=27)
+    dut = _build_dut(pdk, tmp_dir)
+    assert dut.load_net_currents('tt', db_path=db_path) > 0
+    tb.close()
+    assert dut.net_dict['mid']._current_source == 'db'
+
+    dut.create_test('temperature-control')
+    dut.set_temperature(90)
+    model = RoutingModel.from_pdk('sky130')
+    kwargs = dict(return_net='B', current_statistic='average')
+    with pytest.raises(ValueError, match='no qualified current-sizing check'):
+        estimate_layout(dut, model, current_direction='unidirectional', **kwargs)
+    dut.set_temperature(125)
+    for direction in (None, 'bidirectional'):
+        with pytest.raises(ValueError, match='no qualified current-sizing check'):
+            estimate_layout(dut, model, current_temperature=90,
+                            current_direction=direction, **kwargs)
+    result = estimate_layout(dut, model, current_temperature=90,
+                             current_direction='unidirectional', **kwargs)
+    assert result.nets['mid'].width == pytest.approx(0.001 / 0.0028)
+    assert result.nets['A'].width == model.min_width
+    assert result.nets['A'].current_unavailable_checks == ('average',)

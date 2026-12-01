@@ -6,14 +6,20 @@ worker copies. It is never reconstructed from a reader's live circuit.
 from collections import defaultdict
 
 
-def snapshot_requests(elem_dict, op_lines, probe_lines, analyses):
+def snapshot_requests(elem_dict, op_lines, probe_lines, analyses, *, probe_requests=()):
     """Freeze post-preflight ngspice requests as (plot, designer, address, param)."""
     from silk.circuit.emitted_names import emitted_instance_name
     from silk.circuit.modules_results import (
-        _iter_mos_device_paths, _device_op_internal_name, ngspice_device_op_line,
+        DUT_ELEMENT_NAME, _device_op_aliases, _device_op_internal_name, _device_op_params,
+        _iter_mos_device_paths, ngspice_device_op_line,
     )
     from silk.circuit.spice_netlister import NGSPICE_PLOT_NAMES
     from silk.simulation import Noise
+    by_device = defaultdict(list)
+    for designer, param in probe_requests:
+        # Probe names are relative to the DUT. The inventory is bench-rooted.
+        by_device[f'{DUT_ELEMENT_NAME}.{designer}'].append(param)
+
     owners = {}
     for path, designer_path, name, device in _iter_mos_device_paths(elem_dict):
         internal = _device_op_internal_name(device)
@@ -21,13 +27,22 @@ def snapshot_requests(elem_dict, op_lines, probe_lines, analyses):
             continue
         leaf = emitted_instance_name(device, name)
         stem = ngspice_device_op_line(path, leaf, internal, '').removesuffix('[]')
-        owners[stem.lower()] = '.'.join(filter(None, (designer_path, name)))
+        designer = '.'.join(filter(None, (designer_path, name)))
+        aliases = _device_op_aliases(device)
+        probes = defaultdict(list)
+        for param in by_device[designer]:
+            probes[aliases.get(param, param)].append(param)
+        bulk = {aliases.get(param, param): [param] for param in _device_op_params(device) or ()}
+        owners[stem.lower()] = (designer, probes, bulk)
 
     requests = []
-    def add(lines, plot):
+    def add(lines, plot, bulk_capture=False):
         for address in lines or ():
             stem, _, suffix = address.rpartition('[')
-            requests.append((plot, owners.get(stem.lower(), stem), address, suffix.rstrip(']')))
+            designer, probes, bulk = owners.get(stem.lower(), (stem, {}, {}))
+            physical = suffix.removesuffix(']')
+            labels = (bulk if bulk_capture else probes).get(physical, [physical])
+            requests.extend((plot, designer, address, param) for param in labels)
     for analysis in (analyses or {}).values():
         # Noise emits spectral vectors, not pre-run device parameter saves.
         if isinstance(analysis, Noise):
@@ -35,7 +50,7 @@ def snapshot_requests(elem_dict, op_lines, probe_lines, analyses):
         plot = NGSPICE_PLOT_NAMES.get(type(analysis))
         if plot is not None:
             add(probe_lines, plot)
-    add(op_lines, 'op1')
+    add(op_lines, 'op1', bulk_capture=True)
     return tuple(dict.fromkeys(requests))
 
 

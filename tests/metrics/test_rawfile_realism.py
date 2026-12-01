@@ -1184,9 +1184,8 @@ class TestXyceAxisNameContract:
 # catalog with the numbers ngspice actually produced. No silk/metrics code
 # was changed to make any of this pass.
 #
-# Resolution stated per metric, before claiming agreement (reviewer
-# constraint): rise/fall time and delay are read on the SAME finite-edge
-# waveform silk parses (resolution = the interpolated-crossing precision
+# Resolution is defined per metric. Rise/fall time and delay use the
+# same finite-edge waveform Silk parses (resolution = the interpolated-crossing precision
 # both engines share, not a sample-rate floor — the edges are linear PWL
 # ramps); FIND AT and the windowed AVG/RMS/MIN/MAX/PP/INTEG forms use a
 # FROM/TO window read off `e_ng_tran.raw`'s own adaptive grid
@@ -1351,18 +1350,21 @@ class TestNgspiceMeasDifferentialAc:
 @pytest.mark.slow
 @needs_ngspice
 def test_meas_sidecar_regenerates_from_a_real_ngspice_run():
-    """AC#1: the slow profile regenerates the sidecar reference values.
-    ngspice's `.measure` is deterministic for a fixed deck, so re-running
-    `gen_e_meas.py`'s builders (without writing anything — they only run
-    ngspice and parse stdout) must reproduce the committed numbers; a real
-    disagreement here means the committed sidecar is stale (a different
-    ngspice version, or the deck drifted from `gen_e.tran_core()`/
-    `gen_e.ac_core()`), which is exactly the staleness this test exists to
-    catch."""
+    """Check reproducibility against the committed ngspice 42 sidecars.
+
+    The builders run ngspice and parse stdout without rewriting the fixtures.
+    """
+    from silk.simulation._ngspice_version import ngspice_version
+    from silk.simulation.runner import ngspice_executable
+
+    if ngspice_version() != '42':
+        pytest.skip('committed .measure sidecars were generated on ngspice 42')
+
     spec = importlib.util.spec_from_file_location(
         'gen_e_meas', FIXTURES / 'gen_e_meas.py')
     gen_e_meas = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gen_e_meas)
+    gen_e_meas.NGSPICE = ngspice_executable()
 
     fresh_tran = gen_e_meas.build_tran_sidecar()
     fresh_ac = gen_e_meas.build_ac_sidecar()

@@ -549,6 +549,68 @@ def _fingerprint_structure(
     )
 
 
+def validate_structure_payload(scheme, digest, payload):
+    """Validate stored definition and root digests and return the definition hashes."""
+    _require_fingerprint_scheme(Fingerprint(scheme, digest), STRUCTURE_FINGERPRINT_SCHEME)
+    try:
+        for path, definition in payload.get('modules', {}).items():
+            if not isinstance(definition, dict):
+                raise EvidenceMismatchError(f'Module payload at {path!r} is not a mapping')
+            if definition.get('hash') != _fingerprint_module_structure(definition).digest:
+                raise EvidenceMismatchError(
+                    f'Stored module hash for {path!r} does not match its structure payload'
+                )
+        computed, modules = _fingerprint_structure(payload)
+    except EvidenceMismatchError:
+        raise
+    except (CircuitError, AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise EvidenceMismatchError('Invalid circuit structure payload') from exc
+    if computed.digest != digest:
+        raise EvidenceMismatchError('The supplied structure hash does not match the structure payload')
+    return {path: fingerprint.digest for path, fingerprint in modules.items()}
+
+
+def describe_structure_difference(expected, actual):
+    """Name up to three changed v4 identity fields, with values redacted."""
+    from itertools import islice
+
+    def canonical(value):
+        return json.dumps(encode_json(value), allow_nan=False, sort_keys=True, default=str)
+
+    def changes(left, right, kind, path):
+        for field in sorted(left.keys() | right.keys()):
+            if field not in left or field not in right or canonical(left[field]) != canonical(right[field]):
+                label = kind or {'value': 'parameter', 'pos': 'connection', 'neg': 'connection'}.get(
+                    field, 'field')
+                yield f'changed {label} {path}.{field}'
+
+    def differences():
+        collections = (('transistors', 'name', 'device'), ('passives', 'name', 'passive'),
+                       ('sources', 'name', 'source'), ('hierarchy', 'instance_name', 'placement'),
+                       ('nets', 'name', 'net'))
+        for collection, key, kind in collections:
+            old = {item[key]: item for item in expected.get(collection, ())}
+            new = {item[key]: item for item in actual.get(collection, ())}
+            for name in sorted(old.keys() | new.keys()):
+                if name not in new:
+                    yield f'missing {kind} {name}'
+                    continue
+                if name not in old:
+                    yield f'added {kind} {name}'
+                    continue
+                left, right = dict(old[name]), dict(new[name])
+                for group, label in (('parameters', 'parameter'), ('nets', 'connection'),
+                                     ('ports', 'connection')):
+                    yield from changes(left.pop(group, {}), right.pop(group, {}), label, name)
+                yield from changes(left, right, None, name)
+        old, new = expected.get('modules', {}), actual.get('modules', {})
+        for name in sorted(old.keys() | new.keys()):
+            if old.get(name, {}).get('hash') != new.get(name, {}).get('hash'):
+                yield f'changed module definition {name}'
+
+    return '; '.join(islice(differences(), 3)) or 'changed circuit structure'
+
+
 def _escape_owner_path_segment(segment: str) -> str:
     if not isinstance(segment, str):
         raise TypeError(

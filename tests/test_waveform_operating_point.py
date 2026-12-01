@@ -265,10 +265,15 @@ def test_ngspice_only_waveform_defaults(tmp_path, slot, wave, want, dc, analysis
     import numpy as np
     source = VoltageSource('stim', 'out', '0', dc=dc, ac=1, **{slot: wave})
     if slot == 'am':
-        # These fixtures author a nonzero phase, ignored by 42 and now refused.
-        with pytest.raises(NotSupportedError, match='ngspice.*stim'):
-            emit(source, PySpiceNetlister)
-        return
+        from silk.simulation._ngspice_compat import NgspiceCompatibility
+        policy = NgspiceCompatibility()
+        if (policy.release is None or policy.below_minimum
+                or not policy.has('am_new_order')):
+            # These fixtures use a nonzero phase, which legacy AM ignores, so
+            # silk refuses it there; newer releases run it and are checked below.
+            with pytest.raises(NotSupportedError, match='ngspice.*stim'):
+                emit(source, PySpiceNetlister)
+            return
     data = run_analysis(tmp_path, 'ngspice', emit(source, PySpiceNetlister), analysis)
     np.testing.assert_allclose(data[:, 1], (dc + want) * (2 if analysis == 'ac' else 1),
                                rtol=1e-7, atol=1e-10)

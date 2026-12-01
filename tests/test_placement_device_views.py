@@ -157,7 +157,9 @@ def test_inspection_geometry_and_area(tmp_path, si, legacy):
     assert emitted_instance_name(view, 'bank[5]') == 'XMbank<5>'
     assert device_geometry_um(view, leaf.pdk_details) == pytest.approx((4., .5, 2.))
     assert leaf.pdk_details.device_geometry_um(view) == pytest.approx((4., .5, 2.))
-    assert compute_device_area(view, pdk=leaf.pdk_details) == pytest.approx(10.)
+    # Catalog footprint: (0.5 + 2 * (0.055 + 0.17 + 0.06)) * (4 + 0.13 + 0.19 + 0.17 + 0.08) * 2.
+    assert compute_device_area(view, packing_factor=None, pdk=leaf.pdk_details) == pytest.approx(9.7798)
+    assert compute_device_area(view, packing_factor=2.5, pdk=leaf.pdk_details) == pytest.approx(10.)
     if legacy:
         # element_names never supported PDKDevice; preserve that refusal.
         with pytest.raises(TypeError):

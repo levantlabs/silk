@@ -2,7 +2,7 @@
 Note: No compatibility mode selected!
 
 
-Circuit: * task-330.4 ruling (d): verify gf180mcu pfet_03v3 '@' sign convention at
+Circuit: * task-330.4: verify gf180mcu pfet_03v3 '@' sign convention at
 
 Doing analysis at TEMP = 27.000000 and TNOM = 27.000000
 

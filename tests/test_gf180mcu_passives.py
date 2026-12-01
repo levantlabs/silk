@@ -10,6 +10,7 @@ that silently disagrees with the model.
 import math
 import os
 import re
+from pathlib import Path
 
 import pytest
 
@@ -255,9 +256,9 @@ def test_every_corner_pulls_in_every_device_family(pdk, tmp_path):
         with tb:
             pdk.nmos3p3('M1', d='d', g='d', s='0', b='0', w=10e-6, l=0.28e-6)
         tb.add_source(sources.vdc('d', positive='d', negative='0', dc=1.0))
-        tb.generate_netlist(corner=corner)
+        deck_path = tb.generate_netlist(corner=corner)
         sections = [l.rsplit(None, 1)[-1] for l in
-                    (tmp_path / f'{corner}.cir').read_text().splitlines()
+                    Path(deck_path).read_text().splitlines()
                     if l.lower().startswith('.lib ')]
         assert len(sections) == 7, (corner, sections)
         for family in _FAMILIES:
@@ -290,8 +291,8 @@ def test_the_mos_corner_still_moves_with_the_corner_name(pdk, tmp_path):
         with tb:
             pdk.nmos3p3('M1', d='d', g='d', s='0', b='0', w=10e-6, l=0.28e-6)
         tb.add_source(sources.vdc('d', positive='d', negative='0', dc=1.0))
-        tb.generate_netlist(corner=corner)
-        first = [l for l in (tmp_path / 'c.cir').read_text().splitlines()
+        deck_path = tb.generate_netlist(corner=corner)
+        first = [l for l in Path(deck_path).read_text().splitlines()
                  if l.lower().startswith('.lib ')][0]
         assert first.endswith(' ' + mos), first
 

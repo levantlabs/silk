@@ -470,7 +470,7 @@ def test_selected_handle_capture_reaches_recursive_runs(tmp_path, workers):
         dut.close()
 
 
-# --- non-vacuous run-record controls (ruling 499d) ------------------------------
+# --- Run-record controls ------------------------------------------------------
 
 def _out_voltage(log_path):
     """The solved ``out`` node voltage printed in an ngspice log."""

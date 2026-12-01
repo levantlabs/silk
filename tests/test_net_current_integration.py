@@ -13,7 +13,7 @@ def test_fresh_build_has_currents_without_simulation(pdk, tmp_dir, tmp_path):
 
     routing = RoutingModel(
         sheet_resistance=0.1,
-        cap_per_um2=0.04,
+        cap_area_per_um2=0.04, cap_fringe_per_um=0,
         j_max=0.5e-3,
         min_width=0.14,
         max_width=10.0,
@@ -22,7 +22,7 @@ def test_fresh_build_has_currents_without_simulation(pdk, tmp_dir, tmp_path):
     tb = _build_tb(pdk, tmp_dir, db_path=db_path)
     measured_dut = _annotate_definition(tb)
     tb.store_net_currents(_fake_report(), corner='tt')
-    measured_layout = estimate_layout(measured_dut, routing)
+    measured_layout = estimate_layout(measured_dut, routing, return_net='B')
     del tb                                              # "session 2"
     fresh = _build_dut(pdk, tmp_dir)
     assert fresh.net_dict['mid'].peak_current is None   # nothing yet
@@ -30,7 +30,7 @@ def test_fresh_build_has_currents_without_simulation(pdk, tmp_dir, tmp_path):
     assert fresh.net_dict['mid'].peak_current == pytest.approx(1e-3)
     assert fresh.net_dict['mid']._current_source == 'db'
 
-    loaded_layout = estimate_layout(fresh, routing)
+    loaded_layout = estimate_layout(fresh, routing, return_net='B')
     assert loaded_layout.nets['mid'].width == pytest.approx(
         measured_layout.nets['mid'].width
     )
@@ -83,11 +83,14 @@ def test_simulate_default_corner_records_resolved_value(pdk, tmp_dir, mock_ngspi
 @pytest.mark.slow
 @needs_ngspice
 @needs_pdk
-def test_end_to_end_em_driver_round_trip(tmp_path, monkeypatch):
-    """Real currents survive storage, including rail pin sizing inputs."""
+def test_end_to_end_current_and_routing_round_trip(tmp_path, monkeypatch):
+    """Real currents survive storage and sourced routing uses minimum widths."""
     from silk import sources, load_pdk
     from silk.circuit.modules import Module
-    from silk.examples.net_current_persistence_example import build_current_sink
+    from silk.examples.net_current_persistence_example import (
+        build_current_sink, estimate_widths,
+    )
+    from silk.layout import RoutingModel
     from silk.simulation import Transient
 
     monkeypatch.setenv('SILK_EXAMPLES_OUT', str(tmp_path))
@@ -116,6 +119,11 @@ def test_end_to_end_em_driver_round_trip(tmp_path, monkeypatch):
         for field in ('avg_current', 'peak_current', 'rms_current'):
             assert getattr(restored, field) == pytest.approx(getattr(measured, field))
     assert fresh.net_dict['out'].avg_current > 1e-3
+    annotated, unannotated = estimate_widths(fresh)
+    minimum_width = RoutingModel.from_pdk(fresh.pdk_details).min_width
+    assert annotated == {'out': minimum_width, 'vbias': minimum_width}
+    assert unannotated == {'VDD': minimum_width, 'VSS': minimum_width}
+    assert fresh.results_file is None
 
     for name in ('VDD', 'VSS'):
         measured, restored = dut.net_dict[name], fresh.net_dict[name]

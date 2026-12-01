@@ -29,18 +29,15 @@ def _device_facts(module):
     if not pending or backend not in ('ngspice', 'xyce'):
         return ()
     from silk.circuit.modules_results import (
-        DUT_ELEMENT_NAME, dut_module_from_elem_dict, ngspice_device_op_line,
-        resolve_device_probe_address, xyce_device_op_term)
+        DUT_ELEMENT_NAME, dut_module_from_elem_dict, resolve_device_probe_address)
     dut = dut_module_from_elem_dict(module.elem_dict)
     facts = []
     for designer, param in dict.fromkeys(pending):
         try:
-            address = resolve_device_probe_address(dut, designer, param)
+            address = resolve_device_probe_address(dut, designer, param, simulator=backend)
         except ValueError:
             continue
-        args = (address.instance_path, address.leaf, address.internal, param)
-        physical = (xyce_device_op_term(*args) if backend == 'xyce'
-                    else ngspice_device_op_line(*args))
+        physical = address.vector_name(backend, param)
         facts.append((f'{DUT_ELEMENT_NAME}.{designer}:{param}', f'{designer}:{param}',
                       param, backend, physical, address.polarity))
     return tuple(facts)

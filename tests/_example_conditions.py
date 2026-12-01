@@ -21,16 +21,17 @@ def assert_simulator_temperature(deck_path, temperature):
     return float(points[-1][0]), float(points[-1][1])
 
 
-def assert_walkthrough_temperatures(summary):
-    """Check all four executed decks, including the post-layout AC run."""
+def assert_walkthrough_temperatures(summary, *, include_post_layout=True):
+    """Check the operating temperature of each executed walkthrough deck."""
     from silk.examples import design_loop_walkthrough as dl
 
     expected = {
         dl.T_STEP_LIGHT: summary['intent']['nominal_temperature_c'],
         dl.T_STEP_HEAVY: summary['intent']['hot_temperature_c'],
         dl.T_AC_PRE: summary['intent']['nominal_temperature_c'],
-        dl.T_AC_POST: summary['intent']['nominal_temperature_c'],
     }
+    if include_post_layout:
+        expected[dl.T_AC_POST] = summary['intent']['nominal_temperature_c']
     for name, temperature in expected.items():
         decks = [p for p in Path(summary['out_dir']).rglob('*.cir')
                  if unquote(p.stem) == f'test_sampling_buffer~{name}']

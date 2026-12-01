@@ -16,13 +16,13 @@ def _make_amp(pdk, tmp_path, name='amp'):
 
 def _routing_model():
     from silk.layout.routing_model import RoutingModel
-    return RoutingModel(sheet_resistance=0.1, cap_per_um2=0.04,
+    return RoutingModel(sheet_resistance=0.1, cap_area_per_um2=0.04, cap_fringe_per_um=0,
                         j_max=1e-3, min_width=0.14, max_width=10.0)
 
 
 def _run_estimate(module):
     from silk.layout.estimator import estimate_layout
-    return estimate_layout(module, _routing_model())
+    return estimate_layout(module, _routing_model(), return_net='vss')
 
 
 def _make_report(pdk, tmp_path, name='amp', layout=True):
@@ -169,3 +169,96 @@ class TestDiffReportsLayout:
         diff = diff_reports(r_a, r_b)
         md = diff._to_markdown()
         assert 'Layout' in md
+
+
+def test_layout_diff_detects_evidence_changes_at_equal_total(pdk, tmp_path):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from silk.circuit.report_diff import _diff_layout
+    from silk.layout import RoutingModel, estimate_layout
+
+    amp = _make_amp(pdk, tmp_path)
+    metal = RoutingModel.from_pdk('sky130')
+    before = estimate_layout(amp, metal, return_net='vss')
+    net = before.nets['vout']
+    after = replace(before, nets=dict(before.nets, vout=replace(net, c_area=net.c, c_fringe=0)))
+    diff = _diff_layout(SimpleNamespace(layout_estimate=before),
+                        SimpleNamespace(layout_estimate=after))
+    assert [entry.name for entry in diff.changed] == ['vout']
+    assert diff.changed[0].delta_c == 0
+    assert diff.changed[0].c_fringe_b == 0
+
+    after = replace(before, return_net='0', routing_model_id='another')
+    diff = _diff_layout(SimpleNamespace(layout_estimate=before),
+                        SimpleNamespace(layout_estimate=after))
+    assert not diff.unchanged
+    assert diff.evidence_changes == {
+        'return_net': ('vss', '0'),
+        'routing_model_id': (before.routing_model_id, 'another'),
+    }
+
+
+def test_layout_diff_compares_qualified_checks_at_equal_widths(pdk, tmp_path):
+    from silk.circuit.report import generate_report
+    from silk.circuit.report_diff import diff_reports
+    from silk.layout import RoutingModel, estimate_layout
+
+    amp = _make_amp(pdk, tmp_path)
+    amp.net_dict['vout'].rms_current = 0.00001
+    model = RoutingModel.from_pdk('sky130')
+    kwargs = dict(return_net='vss', current_statistic='worst', current_temperature=90)
+    before = estimate_layout(amp, model, **kwargs)
+    amp.net_dict['vout'].avg_current = 0.000001
+    after = estimate_layout(amp, model, current_direction='unidirectional', **kwargs)
+    reports = [generate_report(amp, layout_estimate=estimate, auto_discover_config=False)
+               for estimate in (before, after)]
+    diff = diff_reports(*reports).layout_diff
+    assert diff.evidence_changes['caller_asserted_current_direction'] == (None, 'unidirectional')
+    change, = diff.changed
+    assert change.name == 'vout'
+    assert change.delta_width == 0
+    assert change.current_checks_run_a == ('rms',)
+    assert change.current_checks_run_b == ('average', 'rms')
+
+
+def test_layout_diff_detects_routing_file_revision_with_equal_numerics(
+        pdk_yaml_path, stub_lib_path, tmp_path):
+    from dataclasses import replace
+    from pathlib import Path
+
+    from silk.circuit.report import generate_report
+    from silk.circuit.report_diff import diff_reports
+    from silk.layout import RoutingModel, estimate_layout
+    from silk.pdk.basepdk import BasePDK
+
+    original = Path(pdk_yaml_path).with_name('sky130_routing.yaml').read_bytes()
+    routing_file = tmp_path / 'routing.yaml'
+    reports = []
+    for suffix in (b'', b'\n# Source revision\n'):
+        routing_file.write_bytes(original + suffix)
+        pdk = BasePDK(pdk_yaml_path, library_location=stub_lib_path, routing_details=routing_file)
+        dut = _make_amp(pdk, tmp_path)
+        model = RoutingModel.from_pdk(pdk, layer='met2', reference_layer='met1')
+        estimate = estimate_layout(dut, model, return_net='vss')
+        reports.append(generate_report(dut, layout_estimate=estimate, auto_discover_config=False))
+
+    before, after = (report.layout_estimate for report in reports)
+    assert before.routing_model_id == after.routing_model_id
+    assert before.structure_hash == after.structure_hash
+    diff = diff_reports(*reports).layout_diff
+    assert diff.changed == []
+    assert diff.unchanged == sorted(before.nets)
+    assert diff.evidence_changes == {'routing_files': (before.routing_files, after.routing_files)}
+    assert before.routing_files[0]['file_sha256'] != after.routing_files[0]['file_sha256']
+
+    old_report = replace(reports[0], layout_estimate=replace(
+        before, structure_scheme=None, structure_hash=None, routing_files=None,
+    ))
+    old_diff = diff_reports(old_report, reports[1]).layout_diff
+    assert old_diff.changed == []
+    assert old_diff.evidence_changes == {
+        'structure_scheme': (None, after.structure_scheme),
+        'structure_hash': (None, after.structure_hash),
+        'routing_files': (None, after.routing_files),
+    }

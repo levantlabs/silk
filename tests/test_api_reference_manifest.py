@@ -1,9 +1,8 @@
 """The API-reference surface manifest covers what docs/api-reference.md documents.
 
-TASK-305.1 (A1). The generated reference is driven by
-``scripts/api_surface.yaml``; until the owner has reviewed it, the hand-written
-``docs/api-reference.md`` stays the reference of record, so every symbol it
-documents has to be a manifest row or the generated one would silently drop it.
+The generated reference uses ``scripts/api_surface.yaml``. Every symbol
+documented in ``docs/api-reference.md`` needs a manifest row to appear in the
+generated reference.
 
 Fast suite: no PDK models, no simulator.
 """

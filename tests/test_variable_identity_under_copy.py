@@ -15,9 +15,14 @@ import copy
 import pickle
 from pathlib import Path
 
+import numpy as np
+import pytest
+
 from silk import Module, load_pdk
 from silk.circuit.variable import Variable, _VarExpr
+from silk.db.structure_tracker import CircuitStructureTracker
 from silk.elements import elements
+from silk.elements.passives import Resistor
 
 
 def _block(tmp_path, value, name='blk'):
@@ -143,3 +148,49 @@ def test_pickle_round_trip_of_a_module_freezes_its_values(tmp_path):
     w.value = 5e3
     assert _resistor_value(back).value == 2e3
     assert _resistor_value(mod).value == 1e4
+
+
+@pytest.mark.parametrize('legacy', [False, True], ids=['factory', 'legacy'])
+@pytest.mark.parametrize(('numpy_type', 'value', 'updated'), [
+    (np.float16, 0.3, 0.4),
+    (np.float32, 0.3, 0.4),
+    (np.float64, 0.3, 0.4),
+    (np.int64, 1, 2),
+    (np.uint64, 2**63 + 1, 2**63 + 2),
+    (np.bool_, True, False),
+])
+def test_placed_passive_expression_hash_tracks_variable(tmp_path, legacy, numpy_type,
+                                                       value, updated):
+    knob = Variable('r', value=numpy_type(value))
+    expr = knob * numpy_type(1)
+    if legacy:
+        child = Module('sky130', str(tmp_path), 'blk.cir', load_pdk('sky130'),
+                       module_name='blk')
+        child.define_module_ports({'a': 'inout', 'b': 'inout'})
+        device = Resistor('r1', pos='a', neg='b', resistance=1)
+        device.value = expr
+        child.add_passive(device)
+    else:
+        child = _block(tmp_path, expr)
+
+    placed = _top(tmp_path)
+    placed.add_module(child, 'x1', a='n1', b='0')
+    tracker = CircuitStructureTracker(None, None)
+
+    def structure_hash(mod):
+        return tracker.compute_structure_hash(tracker.extract_structure(mod))[0]
+
+    def literal_hash(value):
+        top = _top(tmp_path)
+        top.add_module(_block(tmp_path, value), 'x1', a='n1', b='0')
+        return structure_hash(top)
+
+    before = structure_hash(placed)
+    assert before == literal_hash(value)
+    assert type(knob.value) is type(expr.value) is numpy_type
+
+    knob.value = numpy_type(updated)
+    after = structure_hash(placed)
+    assert after == literal_hash(updated)
+    assert after != before
+    assert type(knob.value) is type(expr.value) is numpy_type

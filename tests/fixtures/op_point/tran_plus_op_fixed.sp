@@ -1,4 +1,4 @@
-* TASK-330.3 probe Q5, THE FIX (reviewer stop-point ruling 2, condition 1):
+* TASK-330.3: capture the transient and operating-point plots separately:
 * Op() declared alongside Transient(), but with NO netlist-level '.op' card
 * at all -- confirming generate_analysis_commands' suppression rule
 * (save_device_params skips an Op() instance's own '.op' card unconditionally).

@@ -384,7 +384,7 @@ def test_no_driver_still_fires_on_an_undriven_signal_net_with_node_zero_present(
 
 @pytest.mark.parametrize('name', ['gnd', 'GND', 'vss', 'VSS', 'ground', '00', ' 0'])
 def test_only_the_literal_zero_is_the_ground_node(tmp_path, name):
-    """Reviewer ruling: '0' is a SPICE language constant; 'gnd' / 'vss' /
+    """'0' is a SPICE language constant. 'gnd', 'vss' and
     'ground' are naming conventions that belong in a user RoleRuleset
     (ngspice folds 'gnd' to node 0, Xyce does not — TASK-36). None of them
     is recognised by spelling: a POWER port on such a net with a role-less

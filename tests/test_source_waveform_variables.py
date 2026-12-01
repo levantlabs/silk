@@ -7,8 +7,8 @@ parameter accepted it silently and wrote its **repr** into the deck ::
 
     Vvin vin 0 DC 0.75 SIN(0.75 Variable(name='vampl', value=0.02) 27340000.0 0 0)
 
-which ngspice rejects with "Undefined parameter [vampl]". The ruling recorded
-on TASK-209 is *resolve*, everywhere: a variable on any waveform parameter of
+which ngspice rejects with "Undefined parameter [vampl]".
+A Variable on any waveform parameter of
 any waveform class behaves exactly as one on ``dc=`` does, because both now go
 through the one resolver ``silk.utils._utils._resolve_value``. Passives are
 unchanged — they still refuse.
@@ -545,3 +545,10 @@ class TestAgainstRealNgspice:
         assert large > small
         assert large / small == pytest.approx(
             swept[1]['applied'] / swept[0]['applied'], rel=0.05)
+
+
+@pytest.mark.parametrize('boolean', [False, True, np.bool_(False), np.bool_(True)])
+def test_pulse_count_rejects_numpy_and_python_booleans(boolean):
+    pulse = Pulse(v1=0, v2=1, tr='1n', tf='1n', pw='5n', per='10n', np=boolean)
+    with pytest.raises(ValueError, match='Pulse np must be a finite nonnegative integer'):
+        pulse.to_spice()

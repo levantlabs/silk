@@ -1,8 +1,7 @@
 """``add_metric(name, fn, **probes_and_params)`` with a PLAIN function (TASK-323).
 
 A designer's one-off metric takes probes without ``@metric`` and without
-registration; registration stays for catalog metrics. Reviewer ruling
-2026-09-28 on the proposal in the task notes:
+registration. Catalog metrics still require registration.
 
 * slot names come from ``fn``'s signature, checked at ``add_metric``;
 * a keyword whose VALUE is a ``Signal`` is a slot, every other value a scalar

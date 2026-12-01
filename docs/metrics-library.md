@@ -614,6 +614,8 @@ signal kinds and supported annotations; it accepts `float | complex` scalar
 returns. Schema eligibility does not make complex spec limits meaningful:
 project a metric to a real value before comparing it with a limit.
 
+Each signal input’s `accepts_complex` flag is true when the metric uses complex samples as complex values through testbench binding with its default options, and false when the caller must supply a real-valued projection.
+
 Catalog entries describe signal slots, parameter defaults, returned units
 and parameter units. `''` is dimensionless, `[y]` means the input y unit,
 `[x]` the input x unit, and `[y]*sqrt([x])` gives integrated density units

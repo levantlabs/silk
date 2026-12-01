@@ -1,0 +1,203 @@
+version: 1
+stack: gf180mcuD
+units: {length: um, capacitance: fF, resistance: ohm, current: A}
+order: [metal1, metal2, metal3, metal4, metal5]
+default_layer: metal1
+sources:
+  nominal_extract:
+    reference: libs.tech/magic/gf180mcuD.tech (5LM_1TM_11K DRC widths and nominal extraction)
+    revision: open_pdks c6d73a35f524070e85faff4a6a9eef49553ebc2b sha256:9340f8c2f97407281edc089363eda2ad369cdf5d2db8df6afcbf862162e4eafa
+  manual_current:
+    # The rules "aim to meet or exceed electro-migration life time of
+    # T0.1 > 100K Hours at 85 deg C junction temperature". T0.1 is the time
+    # to 0.1 % cumulative failures under a log-normal distribution.
+    reference: >-
+      GF180MCU Design Manual section 14.2, Electro-migration, Table 14.3
+      (Maximum Line Current Density per Drawn Width),
+      docs/physical_verification/design_manual/tables_clear/54_Electro-migration1_150.csv
+    revision: gf180mcu-pdk de3240d7 sha256:de1989602a90b1f56b250ebe536c3e32062793ad97c602ca0e3092f1622dffb8
+layers:
+  metal1:
+    # Width source: nominal_extract, DRC M1.1.
+    min_width: 0.23
+    sheet_resistance: {value: 0.09, source: nominal_extract}
+    substrate: {area: 0.029304, fringe: 0.039431, source: nominal_extract}
+    # Table 14.3 row: "Metal 1-Top Metal - 1".
+    current_limits:
+      - statistic: average
+        measure: annotated
+        value: 0.00209
+        unit: A/um
+        temperature: {relation: exact, celsius: 85}
+        direction: unidirectional
+        width: {min: 0.23, max: null}
+        source: manual_current
+      - statistic: average
+        measure: annotated
+        value: 0.001
+        unit: A/um
+        temperature: {relation: exact, celsius: 110}
+        direction: unidirectional
+        width: {min: 0.23, max: null}
+        source: manual_current
+      - statistic: average
+        measure: annotated
+        value: 0.00067
+        unit: A/um
+        temperature: {relation: exact, celsius: 125}
+        direction: unidirectional
+        width: {min: 0.23, max: null}
+        source: manual_current
+  metal2:
+    # Width source: nominal_extract, DRC M2.1.
+    min_width: 0.28
+    sheet_resistance: {value: 0.09, source: nominal_extract}
+    substrate: {area: 0.015016, fringe: 0.033298, source: nominal_extract}
+    # Table 14.3 row: "Metal 1-Top Metal - 1".
+    current_limits:
+      - statistic: average
+        measure: annotated
+        value: 0.00209
+        unit: A/um
+        temperature: {relation: exact, celsius: 85}
+        direction: unidirectional
+        width: {min: 0.28, max: null}
+        source: manual_current
+      - statistic: average
+        measure: annotated
+        value: 0.001
+        unit: A/um
+        temperature: {relation: exact, celsius: 110}
+        direction: unidirectional
+        width: {min: 0.28, max: null}
+        source: manual_current
+      - statistic: average
+        measure: annotated
+        value: 0.00067
+        unit: A/um
+        temperature: {relation: exact, celsius: 125}
+        direction: unidirectional
+        width: {min: 0.28, max: null}
+        source: manual_current
+  metal3:
+    # Width source: nominal_extract, DRC M3.1.
+    min_width: 0.28
+    sheet_resistance: {value: 0.09, source: nominal_extract}
+    substrate: {area: 0.010094, fringe: 0.030021, source: nominal_extract}
+    # Table 14.3 row: "Metal 1-Top Metal - 1".
+    current_limits:
+      - statistic: average
+        measure: annotated
+        value: 0.00209
+        unit: A/um
+        temperature: {relation: exact, celsius: 85}
+        direction: unidirectional
+        width: {min: 0.28, max: null}
+        source: manual_current
+      - statistic: average
+        measure: annotated
+        value: 0.001
+        unit: A/um
+        temperature: {relation: exact, celsius: 110}
+        direction: unidirectional
+        width: {min: 0.28, max: null}
+        source: manual_current
+      - statistic: average
+        measure: annotated
+        value: 0.00067
+        unit: A/um
+        temperature: {relation: exact, celsius: 125}
+        direction: unidirectional
+        width: {min: 0.28, max: null}
+        source: manual_current
+  metal4:
+    # Width source: nominal_extract, DRC M4.1.
+    min_width: 0.23
+    sheet_resistance: {value: 0.09, source: nominal_extract}
+    substrate: {area: 0.007602, fringe: 0.028153, source: nominal_extract}
+    # Table 14.3 row: "Metal 1-Top Metal - 1".
+    current_limits:
+      - statistic: average
+        measure: annotated
+        value: 0.00209
+        unit: A/um
+        temperature: {relation: exact, celsius: 85}
+        direction: unidirectional
+        width: {min: 0.23, max: null}
+        source: manual_current
+      - statistic: average
+        measure: annotated
+        value: 0.001
+        unit: A/um
+        temperature: {relation: exact, celsius: 110}
+        direction: unidirectional
+        width: {min: 0.23, max: null}
+        source: manual_current
+      - statistic: average
+        measure: annotated
+        value: 0.00067
+        unit: A/um
+        temperature: {relation: exact, celsius: 125}
+        direction: unidirectional
+        width: {min: 0.23, max: null}
+        source: manual_current
+  metal5:
+    # Width source: nominal_extract, DRC MT.1.
+    min_width: 0.36
+    sheet_resistance: {value: 0.06, source: nominal_extract}
+    substrate: {area: 0.005798, fringe: 0.030386, source: nominal_extract}
+    # Table 14.3 row: "MetalTop (11kÅ thick)".
+    current_limits:
+      - statistic: average
+        measure: annotated
+        value: 0.0045
+        unit: A/um
+        temperature: {relation: exact, celsius: 85}
+        direction: unidirectional
+        width: {min: 0.36, max: null}
+        source: manual_current
+      - statistic: average
+        measure: annotated
+        value: 0.0022
+        unit: A/um
+        temperature: {relation: exact, celsius: 110}
+        direction: unidirectional
+        width: {min: 0.36, max: null}
+        source: manual_current
+      - statistic: average
+        measure: annotated
+        value: 0.0015
+        unit: A/um
+        temperature: {relation: exact, celsius: 125}
+        direction: unidirectional
+        width: {min: 0.36, max: null}
+        source: manual_current
+interlayer:
+  - lower: metal1
+    upper: metal2
+    area: 0.059027
+    fringe_lower_wire: 0.032048
+    fringe_upper_wire: 0.047566
+    source: nominal_extract
+    geometry: narrow_wire_facing_broad_conductor
+  - lower: metal2
+    upper: metal3
+    area: 0.059027
+    fringe_lower_wire: 0.036626
+    fringe_upper_wire: 0.049011
+    source: nominal_extract
+    geometry: narrow_wire_facing_broad_conductor
+  - lower: metal3
+    upper: metal4
+    area: 0.059027
+    fringe_lower_wire: 0.039964
+    fringe_upper_wire: 0.047871
+    source: nominal_extract
+    geometry: narrow_wire_facing_broad_conductor
+  - lower: metal4
+    upper: metal5
+    area: 0.039351
+    fringe_lower_wire: 0.034954
+    fringe_upper_wire: 0.052692
+    source: nominal_extract
+    geometry: narrow_wire_facing_broad_conductor

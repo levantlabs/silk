@@ -1,7 +1,7 @@
 """TASK-301.7 AC#5: probe-based metrics must keep working in parallel.
 
 Designers use ``tb.probe()``/unbound Signals (TASK-215), not lambdas, for
-metrics (owner ruling, 2026-09-27). Probes already survive the pickle round
+metrics. Probes survive the pickle round
 trip (``Signal.__getstate__``/``ModuleTestbench.__getstate__``, TASK-215.2/
 215.8) independently of the lambda-metric fix in this task -- this is a
 regression guard, not a repro of the reported bug.
@@ -13,7 +13,7 @@ both probe-based): ``zout``'s netlist embeds a DUT copy carrying a replica of
 fix did not regress the probe path while cutting ``Spec._owning_testbench``
 for pickling.
 
-Reviewer measurement on main 3df075f4 (recorded in the task notes): run_all_tests
+Measured results: run_all_tests
 serial vs n_workers=2 identical (gain_vv 0.83949, bw_hz 1.2589e8,
 rout_ohm 2418.0), run_corners tt/ss/ff serial vs n_workers=3 identical.
 """

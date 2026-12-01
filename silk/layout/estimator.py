@@ -8,13 +8,22 @@ Public API (consumed by silk/layout/__init__.py):
 """
 from __future__ import annotations
 
+import json
 import time
-from dataclasses import dataclass, field
+from copy import copy
+from math import inf, isfinite, nextafter
+from numbers import Real
+from dataclasses import asdict, dataclass, field
+from hashlib import sha256
 from types import SimpleNamespace
 from typing import Dict, Optional, Tuple, TYPE_CHECKING
 
+from silk._json_codec import encode_json
 from silk.layout._types import LayoutWarning  # re-export
 from silk.layout.area_model import DEFAULT_PACKING_FACTOR, DEFAULT_ROUTING_OVERHEAD
+from silk.layout.parasitics import (
+    _authored_structure_identity, _injection_only_nets, _is_owned_pin, _owned_names,
+)
 from silk.layout.routing_model import RoutingModel
 
 if TYPE_CHECKING:
@@ -27,7 +36,7 @@ if TYPE_CHECKING:
 # Sub-dataclasses
 # ---------------------------------------------------------------------------
 
-# ``NetLayout.c`` (and ``RoutingModel.cap_per_um2``) are femtofarads;
+# ``NetLayout.c`` is in femtofarads;
 # ``silk.elements.passives.Capacitor`` takes farads. The one fF->F conversion
 # site in silk (AUDIT-02 row 27) — exposed as ``NetLayout.c_farads`` so
 # ``silk/layout/parasitics.py`` no longer converts fF itself (TASK-25).
@@ -43,13 +52,13 @@ class NetLayout:
     length : float
         Statistical wire length in μm.
     width : float
-        Single-wire width in μm from ``peak_current / j_max``, clamped to
-        ``[min_width, max_width]`` of the selected layer. When the
+        Estimated single-wire width in μm on the selected layer. It may be
+        sized from qualified current limits or from an explicit peak rule. When the
         current-based requirement exceeds ``max_width`` this is the capped
         value, not a width guaranteed sufficient for the current — see the
         run's ``'required_width_exceeds_max'`` warning.
     r : float
-        Estimated total wire resistance in Ω (max pin-to-pin, directionless).
+        Estimated strip resistance in Ω.
     c : float
         Estimated total wire capacitance in fF.
     equivalence_class : str or None
@@ -61,6 +70,13 @@ class NetLayout:
     r:      float
     c:      float
     equivalence_class: Optional[str]
+    c_area: Optional[float] = None
+    c_fringe: Optional[float] = None
+    layer: Optional[str] = None
+    reference_layer: Optional[str] = None
+    current_checks_run: Tuple[str, ...] = ()
+    current_governing_check: Optional[str] = None
+    current_unavailable_checks: Tuple[str, ...] = ()
 
     @property
     def c_farads(self) -> float:
@@ -104,17 +120,23 @@ class LayoutEstimate:
     warnings : tuple of LayoutWarning
         Run-scoped warnings. Empty tuple when there are no issues.
     packing_factor : float or None
-        The local device packing heuristic this run used (default 2.5):
-        devices with channel geometry use ``W·L·M × packing_factor``.
-        Existing child footprints and geometry-less placeholders are not
-        scaled. Provenance for reports; ``None`` for a captured estimate.
+        Explicit manual multiplier for ``W·L·M``. None for PDK-based estimates
+        and snapshots without an estimate record.
+    area_basis : str or None
+        'pdk' for automatic sizing, 'manual' for a packing override, or
+        None when the estimate's origin is unavailable.
     child_footprints : dict
         Direct child instance names mapped to ``(area_um2, source)``; source
-        is ``estimated``, ``fixed``, ``reused`` or ``placeholder``. In-memory
-        provenance only; captured estimates default to an empty dictionary.
+        is ``estimated``, ``fixed``, ``reused`` or ``placeholder``. Captured
+        estimates default to an empty dictionary.
     routing_overhead : float or None
         The module-level routing multiplier this run used (default 2.0);
         ``None`` for a captured estimate.
+    structure_scheme, structure_hash : str or None
+        Scheme and fingerprint of the authored design at estimation time.
+    routing_files : list of dict or None
+        Distinct routing origins with model IDs, file digests and layer
+        selectors. Historical and captured estimates can have unknown origins.
     """
     computation_mode: str
     routing_model_id: str
@@ -127,6 +149,101 @@ class LayoutEstimate:
     packing_factor: Optional[float] = None
     routing_overhead: Optional[float] = None
     child_footprints: Dict[str, Tuple[float, str]] = field(default_factory=dict)
+    return_net: Optional[str] = None
+    capacitance_basis: Optional[str] = None
+    current_statistic: Optional[str] = None
+    current_temperature: Optional[float] = None
+    current_direction: Optional[str] = None
+    structure_scheme: Optional[str] = None
+    structure_hash: Optional[str] = None
+    routing_files: Optional[list[dict[str, Optional[str]]]] = None
+    area_basis: Optional[str] = None
+
+    def digest(self) -> str:
+        """Content digest of the estimate and its evidence, excluding collection time."""
+        from silk.circuit._spec_report_json import plain_data
+
+        payload = asdict(self)
+        del payload['timestamp']
+        if self.area_basis is None:
+            del payload['area_basis']
+        record = plain_data({'scheme': 'silk.layout-estimate/v1', 'estimate': payload})
+        encoded = json.dumps(
+            encode_json(record),
+            sort_keys=True, separators=(',', ':'), allow_nan=False,
+        )
+        return sha256(encoded.encode('utf-8')).hexdigest()
+
+
+_AREA_PLUS_FRINGE = 'area_plus_fringe'
+
+
+def _design_nets(module):
+    """Read schematic connectivity without the pins and nets owned by injection."""
+    recorded_passives, recorded_nets = getattr(module, '_parasitic_ownership', ({}, {}))
+    passives = _owned_names(module.passives_dict, recorded_passives)
+    synthetic = _injection_only_nets(module, recorded_nets, passives)
+    if not passives and not synthetic:
+        return module.net_dict
+
+    nets = {}
+    for name, net in module.net_dict.items():
+        if name in synthetic:
+            continue
+        pins = [pin for pin in net.pins if not _is_owned_pin(pin, passives)]
+        if len(pins) != len(net.pins):
+            net = copy(net)
+            net.pins = pins
+        nets[name] = net
+    return nets
+
+
+def _resolve_reference(module, name, *, operation, declared=None):
+    from silk.exceptions import UndeclaredNetError
+
+    if isinstance(name, str) and name == '0':
+        return name
+    if declared is None:
+        declared = {net.casefold(): net for net in module.net_dict}
+        for port in module.pin_list or ():
+            declared.setdefault(port.casefold(), port)
+    if isinstance(name, str) and name.casefold() in declared:
+        return declared[name.casefold()]
+    raise UndeclaredNetError(
+        f'{operation}: net {name!r} is not declared in the module; '
+        "pass a declared local net or port, or explicit global '0'."
+    )
+
+
+def _missing_reference(module):
+    from silk.circuit.modules_results import _device_polarity
+    from silk.layout.matching import _dev_pin_names, _dev_pin_net
+
+    candidates = set()
+    for entry in module.elem_dict.values():
+        device = entry['device']
+        if _device_polarity(device) != 'n':
+            continue
+        pins = getattr(device, 'pin_list', {})
+        for key in _dev_pin_names(device):
+            role = getattr(pins.get(key), 'net_name', None) or ''
+            if key.casefold() not in ('b', 'bulk', 'body') and role.casefold() not in ('bulk', 'body'):
+                continue
+            name = _dev_pin_net(device, key)
+            if name is not None:
+                candidates.add(_resolve_reference(module, name, operation='estimate_layout'))
+    prefix = 'estimate_layout: return_net is required for wire capacitance.'
+    if len(candidates) == 1:
+        name, = candidates
+        raise ValueError(
+            f'{prefix} Net {name!r} connects the n-channel device body pins in this module; '
+            f'pass return_net={name!r} if it is the intended reference.'
+        )
+    raise ValueError(
+        f'{prefix} No unique body-connected reference net was found; '
+        'pass a declared local net or port explicitly.'
+    )
+
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +284,15 @@ def _routing_model_id(routing_model: 'RoutingModelOrStack') -> str:
     return ';'.join(layer.id for layer in _stack_layers(routing_model))
 
 
+def _routing_file_records(models):
+    """Collect distinct model origins while leaving model sequence to the composite ID."""
+    keys = ('routing_model_id', 'file_sha256', 'layer', 'reference_layer')
+    origins = {(model.id, model.routing_file_sha256, model.layer, model.reference_layer)
+               for model in models}
+    return [dict(zip(keys, origin))
+            for origin in sorted(origins, key=lambda row: tuple(value or '' for value in row))]
+
+
 def default_escalation_rule(
     peak_current: Optional[float],
     stack: Tuple[RoutingModel, ...],
@@ -189,7 +315,7 @@ def default_escalation_rule(
         return stack[0]
     current = abs(peak_current)
     for layer in stack[:-1]:
-        if current <= layer.min_width * layer.j_max:
+        if layer.j_max is None or current <= layer.min_width * layer.j_max:
             return layer
     return stack[-1]
 
@@ -207,6 +333,8 @@ class _SizingResult:
     width: float
     r: float
     c: float
+    c_area: float
+    c_fringe: float
     layer: RoutingModel
     required_width: Optional[float]   # pre-clamp W=I/j_max; None if no current data
 
@@ -223,18 +351,178 @@ def _size_class(
     else:
         stack = _stack_layers(routing_model)
         layer = escalation_rule(canon.peak_current, stack)
+        if not isinstance(layer, RoutingModel):
+            raise TypeError('escalation_rule must return a RoutingModel')
 
-    if canon.peak_current is not None:
+    required_width = None
+    width = layer.min_width
+    if canon.peak_current is not None and layer.j_max is not None:
         required_width = canon.peak_current / layer.j_max
-        width = max(layer.min_width, min(layer.max_width, required_width))
-    else:
-        required_width = None
-        width = layer.min_width
+        if not isfinite(required_width):
+            raise ValueError('estimate_layout: peak current must produce a finite required width')
+        limited_width = required_width
+        if layer.max_width is not None:
+            limited_width = min(layer.max_width, required_width)
+        width = max(layer.min_width, limited_width)
 
-    r = canon.length * layer.sheet_resistance / width
-    c = canon.length * width * layer.cap_per_um2
+    return _price_wire(canon.length, width, layer, required_width)
 
-    return _SizingResult(width=width, r=r, c=c, layer=layer, required_width=required_width)
+
+def _price_wire(length, width, layer, required_width):
+    r = length * layer.sheet_resistance / width
+    c_area = layer.cap_area_per_um2 * (length * width)
+    c_fringe = layer.cap_fringe_per_um * (2 * (length + width))
+    c = c_area + c_fringe
+    if not all(isfinite(x) and x >= 0 for x in (length, width, r, c_area, c_fringe, c)):
+        raise ValueError('estimate_layout: wire geometry and parasitics must be finite and nonnegative')
+
+    return _SizingResult(width, r, c, c_area, c_fringe, layer, required_width)
+
+
+_CURRENT_ATTRIBUTES = {'average': 'avg_current', 'rms': 'rms_current',
+                       'peak': 'peak_current'}
+
+
+def _active_requirement(rules, width):
+    """The tightest applicable requirement at this width, if there is one."""
+    return max((required for required, low, high in rules
+                if low <= width and (high is None or width <= high)), default=None)
+
+
+def _width_candidates(rules, floor):
+    # A solution can first appear at a domain start, at a requirement, or
+    # immediately above an inclusive domain end where a stricter rule expires.
+    candidates = {floor}
+    for required, low, high in rules:
+        candidates.update((low, required))
+        if high is not None:
+            candidates.add(nextafter(high, inf))
+    return sorted(width for width in candidates if isfinite(width) and width >= floor)
+
+
+_QUALIFICATION_REASONS = {
+    'measure': 'the applicable current measure is unsupported by net annotations',
+    'temperature_missing': 'current_temperature is missing',
+    'temperature_mismatch': 'current_temperature does not match an applicable annotated rule',
+    'direction_missing': 'current_direction is missing',
+    'direction_mismatch': 'current_direction does not match an applicable annotated rule',
+    'current': 'annotated current evidence is absent or nonfinite',
+    'width': 'no applicable width domain qualifies',
+}
+
+_AMMETER_GUIDANCE = (
+    ' For incomplete MOS terminal capture, rerun the transient with '
+    'terminal_current_method="ammeter_wrapper", then annotate_currents().'
+)
+
+
+def _current_rule_rejection(measure, temperature, direction, deg, flow, current):
+    if measure != 'annotated':
+        return 'measure'
+    if deg != temperature:
+        return 'temperature_missing' if temperature is None else 'temperature_mismatch'
+    if flow is not None and flow != direction:
+        return 'direction_missing' if direction is None else 'direction_mismatch'
+    if current is None or not isfinite(current):
+        return 'current'
+    return None
+
+
+def _unavailable_current_detail(layer, statistic, temperature, direction, net, is_port):
+    current = getattr(net, _CURRENT_ATTRIBUTES[statistic])
+    rejections = {
+        _current_rule_rejection(measure, temperature, direction, deg, flow, current)
+        for stat, measure, _, _, deg, flow, *_ in layer._current_limits
+        if stat == statistic
+    }
+    if not rejections:
+        return f'{statistic} current check unavailable: no {statistic} current limit on the selected layer.'
+    prefix = f'{statistic} current check unavailable on the selected layer because '
+    # A rule passed the evidence and condition checks, so coverage can only
+    # have failed at width qualification.
+    if None in rejections:
+        return prefix + _QUALIFICATION_REASONS['width'] + '.'
+    if 'current' in rejections:
+        detail = prefix + _QUALIFICATION_REASONS['current'] + '.'
+        if is_port:
+            return detail + ' Port nets are not annotated with net current aggregates.'
+        return detail + _AMMETER_GUIDANCE
+    causes = ', '.join(message for key, message in _QUALIFICATION_REASONS.items()
+                       if key in rejections)
+    return f'{prefix}{causes}.'
+
+
+def _qualified_layer(layer, statistics, temperature, direction, members, reasons):
+    """Collect applicable rules and find the first width satisfying the class."""
+    per_net = {}
+    independent_widths = []
+    domain_shortfall = False
+    for net in members:
+        checks = {}
+        for statistic, measure, limit, unit, deg, flow, low, high, _ in layer._current_limits:
+            if statistic not in statistics:
+                continue
+            current = getattr(net, _CURRENT_ATTRIBUTES[statistic])
+            rejection = _current_rule_rejection(measure, temperature, direction, deg, flow, current)
+            if rejection is not None:
+                reasons.add(rejection)
+                continue
+            required = abs(current) / limit if unit == 'A/um' else (
+                0.0 if abs(current) <= limit else inf)
+            checks.setdefault(statistic, []).append((required, low, high))
+        feasible = {}
+        for statistic, rules in checks.items():
+            for width in _width_candidates(rules, layer.min_width):
+                required = _active_requirement(rules, width)
+                if required is not None and required <= width:
+                    feasible[statistic] = (width, rules)
+                    independent_widths.append(width)
+                    break
+            else:
+                domain_shortfall = True
+                reasons.add('width')
+        per_net[net.name] = feasible
+
+    groups = [rules for checks in per_net.values() for _, rules in checks.values()]
+    floor = max(independent_widths, default=layer.min_width)
+    for width in _width_candidates((row for rules in groups for row in rules), floor):
+        if all(required is not None and required <= width
+               for required in (_active_requirement(rules, width) for rules in groups)):
+            return width, per_net, domain_shortfall
+    reasons.add('width')
+    return floor, per_net, True
+
+
+def _size_qualified(canon, layers, statistics, temperature, direction, members, reasons):
+    """Choose the first layer with qualified checks that fit its width cap."""
+    fallback = None
+    for layer in layers:
+        required, checks, domain_shortfall = _qualified_layer(
+            layer, statistics, temperature, direction, members, reasons)
+        has_checks = any(checks.values())
+        capped = layer.max_width is not None and required > layer.max_width
+        if has_checks:
+            fallback = layer, required, checks, capped
+            if not capped and not domain_shortfall:
+                break
+    if fallback is None:
+        layer = layers[0]
+        return _price_wire(canon.length, layer.min_width, layer, None), {}, False
+    layer, required, checks, capped = fallback
+    width = layer.max_width if capped else required
+    coverage = {}
+    for net in members:
+        performed = {}
+        for statistic, (qualified_width, rules) in checks[net.name].items():
+            at_requirement = _active_requirement(rules, required)
+            at_width = _active_requirement(rules, width)
+            if (at_requirement is not None and at_requirement <= required
+                    and at_width is not None):
+                performed[statistic] = max(qualified_width, at_requirement, at_width)
+            else:
+                reasons.add('width')
+        coverage[net.name] = performed
+    return _price_wire(canon.length, width, layer, required), coverage, capped
 
 
 def compute_scalars(
@@ -250,15 +538,13 @@ def compute_scalars(
     canon : _CanonicalInputs
         Aggregated inputs for one equivalence class (from matching.py).
     routing_model : RoutingModel or sequence of RoutingModel
-        Metal-stack constants for one layer (Phase-1 shape, unchanged), or
-        an ordered stack (dict[name, RoutingModel] or a plain sequence,
-        lowest layer first) to escalate across — see ``escalation_rule``.
+        A single layer or an ordered stack of layers for escalation.
+        Supply a stack as a dict keyed by layer name or a sequence, lowest
+        layer first.
     escalation_rule : callable, optional
-        ``(peak_current, stack_of_RoutingModel) -> RoutingModel``. Only
-        called when *routing_model* is a multi-layer stack; a single
-        ``RoutingModel`` always uses that layer directly (identical
-        arithmetic to Previously, — no behaviour change for existing
-        callers). Default: ``default_escalation_rule``.
+        ``(peak_current, stack_of_RoutingModel) -> RoutingModel``. Called
+        for a stack to select its layer. A single ``RoutingModel`` supplies
+        the layer directly. Defaults to ``default_escalation_rule``.
 
     Returns
     -------
@@ -281,6 +567,7 @@ def _stage_footprints(module, packing_factor, routing_overhead, pdk, children,
                       warnings):
     """Plan footprints by object identity without modifying the circuit graph."""
     from silk.circuit.ports import ElementType
+    from silk.elements._pdk_emission import emission_spec
     from silk.exceptions import CircuitError
     from silk.layout.area_model import (
         _bounding_box_from_areas, _validate_bounding_box, _get_wlm_um,
@@ -334,9 +621,12 @@ def _stage_footprints(module, packing_factor, routing_overhead, pdk, children,
                                 severity='warn', detail=f"Child '{child_path}' has no footprint; using 1 µm² placeholder."))
                     provenance[name] = (area, source)
                 else:
-                    area = compute_entry_area(entry, packing_factor, pdk=local_pdk)
+                    area = compute_entry_area(entry, packing_factor, pdk=local_pdk, instance=name)
                     if children == 'estimate':
-                        has_geometry |= _get_wlm_um(dev, local_pdk)[0] is not None
+                        # A MOS area only succeeds with usable channel geometry,
+                        # including numeric SPICE tokens and MOS capacitor aliases.
+                        has_geometry |= (emission_spec(dev).get('mos_derived', False)
+                                         or _get_wlm_um(dev, local_pdk)[0] is not None)
                 areas[name] = _check_positive_finite(f'Entry {path}.{name} area', area)
             box = (mod.bounding_box if fixed else
                    _bounding_box_from_areas(areas.values(), routing_overhead))
@@ -356,26 +646,31 @@ def estimate_layout(
     routing_model: 'RoutingModelOrStack',
     pdk=None,
     *,
-    packing_factor: float = DEFAULT_PACKING_FACTOR,
+    packing_factor: Optional[float] = DEFAULT_PACKING_FACTOR,
     routing_overhead: float = DEFAULT_ROUTING_OVERHEAD,
     escalation_rule=default_escalation_rule,
     children: str = 'reuse',
+    return_net: Optional[str] = None,
+    current_statistic: Optional[str] = None,
+    current_temperature: Optional[float] = None,
+    current_direction: Optional[str] = None,
 ) -> LayoutEstimate:
     """Populate per-net / per-device / per-module layout estimates.
 
     Mutates ``module`` (writes to Net, AnalogElement, and Module fields) and
     returns an immutable ``LayoutEstimate`` describing the run.
 
-    Phase 1 runs in 'statistical' mode: no placement input, statistical
-    wirelength heuristics, lumped-π parasitic model.
+    Statistical wire lengths determine strip resistance and wire capacitance.
+    Area-plus-fringe models require a declared return net or explicit '0'.
 
     Child modules reuse stored boxes by default (``children='reuse'``), with
     a warning for each missing 1 µm² placeholder. ``children='estimate'``
     computes descendant footprints bottom-up, once per module object, using
     each child's PDK and this call's heuristics. Child nets are untouched.
-    Insertion copies children; traversal operates on the actual entries in
-    ``module.elem_dict``, not on the original templates. Fixed footprints
-    set by ``set_footprint`` are preserved; fixed children are opaque leaves.
+    Placements reference the live child module. Estimating or setting the
+    original child's footprint changes the footprint read through those
+    placements. Fixed footprints set by ``set_footprint`` are preserved.
+    Fixed children are opaque leaves.
     Cycles raise CircuitError with the instance path. All computation and
     validation finish before any estimates are written.
 
@@ -394,16 +689,10 @@ def estimate_layout(
         ``module.pdk_details``. Device W/L are read in canonical micrometres
         through :func:`silk.pdk.basepdk.device_geometry_um <silk.pdk.device_geometry_um>` — the PDK layer
         is the only place units are interpreted.
-    packing_factor : float, optional
-        Per-device footprint heuristic: ``area = W·L·M × packing_factor``.
-        Default 2.5 (``silk.layout.area_model.DEFAULT_PACKING_FACTOR`` — also
-        the value ``inspect.signature`` reports for this parameter). An
-        adjustable Phase-1 heuristic, NOT a PDK design rule. Must be finite
-        and positive. Passing ``None`` explicitly is equivalent to omitting
-        the argument (both resolve to the default) — kept for callers that
-        forward an optional override without a branch. The same value feeds
-        local device areas and the module bounding box, and is recorded on
-        the returned estimate. Existing child footprints are not rescaled.
+    packing_factor : float or None, optional
+        Default None uses each MOS device's contacted-core catalog rule.
+        A finite positive number requests the manual W·L·M × factor
+        calculation. Existing child footprints keep their recorded area.
     routing_overhead : float, optional
         Module-level multiplier over summed local device and child-block
         footprints for routing channels and isolation, additional to overhead
@@ -413,6 +702,9 @@ def estimate_layout(
     children : {'reuse', 'estimate'}
         Reuse stored child footprints (default), or estimate descendant
         footprints without touching child nets. See the hierarchy rules above.
+    return_net : str
+        Required. Pass a declared net or port,
+        or explicit global ground ('0').
     escalation_rule : callable, optional
         ``(peak_current, stack_of_RoutingModel) -> RoutingModel``. Only
         consulted when *routing_model* is a multi-layer stack; a
@@ -422,10 +714,18 @@ def estimate_layout(
         ``peak_current`` would violate EM even at that layer's own
         ``min_width``.
 
+    current_statistic : str or None
+        Enable qualified sizing with 'worst', 'average', 'rms', or 'peak'.
+        'worst' takes the widest requirement supported by available evidence.
+    current_temperature : float or None
+        Caller-asserted junction temperature in degrees Celsius.
+    current_direction : str or None
+        Caller-asserted 'unidirectional' or 'bidirectional' current flow.
+
     Returns
     -------
     LayoutEstimate
-        Immutable snapshot of the run. Warnings live here, not on Net.
+        Immutable snapshot of the run, including warnings and check coverage.
 
     Examples
     --------
@@ -437,8 +737,9 @@ def estimate_layout(
     >>> from silk import RoutingModel, estimate_layout
     >>> from silk.elements import elements
     >>> dut.add(elements.resistor('r1', p='out', n='gnd', value=1000))
-    >>> metal = RoutingModel(sheet_resistance=0.1, cap_per_um2=0.2, j_max=0.01, min_width=0.2, max_width=10)
-    >>> estimate = estimate_layout(dut, metal)
+    >>> metal = RoutingModel(sheet_resistance=0.1, cap_area_per_um2=0.2,
+    ...                      cap_fringe_per_um=0.1, min_width=0.2)
+    >>> estimate = estimate_layout(dut, metal, return_net='gnd')
     >>> estimate is not None
     True
     """
@@ -448,14 +749,41 @@ def estimate_layout(
 
     if children not in ('reuse', 'estimate'):
         raise ValueError("children must be 'reuse' or 'estimate'")
-    packing_factor = _check_positive_finite(
-        'packing_factor',
-        DEFAULT_PACKING_FACTOR if packing_factor is None else packing_factor)
+    if packing_factor is not None:
+        packing_factor = _check_positive_finite('packing_factor', packing_factor)
     routing_overhead = _check_positive_finite(
         'routing_overhead',
         DEFAULT_ROUTING_OVERHEAD if routing_overhead is None else routing_overhead)
     if pdk is None:
         pdk = getattr(module, 'pdk_details', None)
+
+    layers = _stack_layers(routing_model)
+    if current_statistic not in (None, 'worst', *_CURRENT_ATTRIBUTES):
+        raise ValueError("estimate_layout: current_statistic must be None, worst, average, rms or peak")
+    if current_temperature is not None:
+        try:
+            valid_temperature = (isinstance(current_temperature, Real)
+                                 and not isinstance(current_temperature, bool)
+                                 and isfinite(current_temperature))
+        except OverflowError:
+            valid_temperature = False
+        if not valid_temperature:
+            raise ValueError('estimate_layout: current_temperature must be finite degrees Celsius')
+        current_temperature = float(current_temperature)
+    if current_direction not in (None, 'unidirectional', 'bidirectional'):
+        raise ValueError("estimate_layout: current_direction must be unidirectional or bidirectional")
+    statistics = ()
+    if current_statistic is not None:
+        if escalation_rule is not default_escalation_rule:
+            raise ValueError('estimate_layout: current_statistic cannot be combined with a custom escalation_rule')
+        statistics = tuple(_CURRENT_ATTRIBUTES) if current_statistic == 'worst' else (current_statistic,)
+        if current_statistic != 'worst' and not any(
+            row[0] == current_statistic for layer in layers for row in layer._current_limits
+        ):
+            raise ValueError(f'estimate_layout: no {current_statistic} current limit in the selected routing data')
+    if return_net is None:
+        _missing_reference(module)
+    return_net = _resolve_reference(module, return_net, operation='estimate_layout')
 
     warnings_list: list = []
 
@@ -466,20 +794,52 @@ def estimate_layout(
     sizing_module = SimpleNamespace(bounding_box=bbox)
 
     # 2. Net-equivalence classes (total over net_dict)
-    classes = build_equivalence_classes(module, warnings_list)
+    design_nets = _design_nets(module)
+    port_names = getattr(module, 'pin_list', None) or {}
+    design = SimpleNamespace(net_dict=design_nets, elem_dict=module.elem_dict,
+                             half_circuits=module.half_circuits)
+    classes = build_equivalence_classes(design, warnings_list)
 
     # 3. Per-class computation and write-back
     nets: Dict[str, NetLayout] = {}
+    selected_model_ids = set()
+    selected_models = {}
+    any_qualified_check = False
+    qualification_reasons = set()
     for class_id, members in classes.items():
-        net_objects = [module.net_dict[n] for n in members if n in module.net_dict]
+        net_objects = [design_nets[n] for n in members]
         if not net_objects:
             continue
 
-        canon = compute_canonical_inputs(net_objects, sizing_module, warnings_list)
-        sizing = _size_class(canon, routing_model, escalation_rule)
+        current_warnings = []
+        canon = compute_canonical_inputs(net_objects, sizing_module, current_warnings)
+        coverage = {}
+        capped = False
+        if statistics:
+            sizing, coverage, capped = _size_qualified(
+                canon, layers, statistics, current_temperature, current_direction, net_objects,
+                qualification_reasons)
+            any_qualified_check |= any(coverage.values())
+        else:
+            sizing = _size_class(canon, routing_model, escalation_rule)
+            if sizing.layer.j_max is not None:
+                warnings_list.extend(current_warnings)
+        selected = sizing.layer
+        model_id = selected.id
+        selected_models[model_id, selected.routing_file_sha256] = selected
+        if selected not in layers:
+            selected_model_ids.add(model_id)
         width, r, c = sizing.width, sizing.r, sizing.c
 
-        if sizing.required_width is not None and sizing.required_width > sizing.layer.max_width:
+        if capped:
+            for net in net_objects:
+                warnings_list.append(LayoutWarning(
+                    net_name=net.name, reason='required_width_exceeds_max', severity='warn',
+                    detail='The qualified class width exceeds the selected layer cap; '
+                           'the capped estimate does not satisfy the governing requirement.',
+                ))
+        elif (sizing.required_width is not None and sizing.layer.max_width is not None
+              and sizing.required_width > sizing.layer.max_width):
             class_note = (
                 f' Class-derived maximum current across the '
                 f'{len(net_objects)} matched members of this equivalence '
@@ -493,8 +853,7 @@ def estimate_layout(
                     severity='warn',
                     detail=(
                         f"Net '{net.name}': at {canon.peak_current:.4g} A, the "
-                        f"selected layer's current rule (j_max="
-                        f"{sizing.layer.j_max:.4g} A/um) requires "
+                        "selected layer's current rule requires "
                         f"{sizing.required_width:.4g} um width; the single-wire "
                         f"estimate is capped at {width:.4g} um (max_width). "
                         f"The width/R/C on this estimate still describe only "
@@ -506,13 +865,40 @@ def estimate_layout(
                 ))
 
         for net in net_objects:
+            performed = coverage.get(net.name, {})
+            unavailable = tuple(stat for stat in statistics if stat not in performed)
+            for stat in unavailable:
+                warnings_list.append(LayoutWarning(
+                    net_name=net.name, reason='current_check_unavailable', severity='warn',
+                    detail=_unavailable_current_detail(
+                        selected, stat, current_temperature, current_direction,
+                        net, net.name in port_names),
+                ))
             nets[net.name] = NetLayout(
                 length=canon.length,
                 width=width,
                 r=r,
                 c=c,
                 equivalence_class=class_id if len(members) > 1 else None,
+                c_area=sizing.c_area,
+                c_fringe=sizing.c_fringe,
+                layer=sizing.layer.layer,
+                reference_layer=sizing.layer.reference_layer,
+                current_checks_run=tuple(stat for stat in statistics if stat in performed),
+                current_governing_check=max(performed, key=performed.get, default=None),
+                current_unavailable_checks=unavailable,
             )
+
+    if statistics and not any_qualified_check:
+        reasons = ', '.join(message for key, message in _QUALIFICATION_REASONS.items()
+                            if key in qualification_reasons)
+        detail = f'. Qualification failed because {reasons}' if reasons else ''
+        remedy = _AMMETER_GUIDANCE if 'current' in qualification_reasons else ''
+        raise ValueError(
+            f'estimate_layout: no qualified current-sizing check can be performed{detail}. '
+            'Provide matching current evidence and conditions, or omit current_statistic.'
+            f'{remedy}'
+        )
 
     # Build equivalence_classes dict: only size->=2 classes, sorted member tuples
     eq_classes: Dict[str, Tuple[str, ...]] = {
@@ -521,9 +907,10 @@ def estimate_layout(
         if len(members) >= 2
     }
 
+    structure_scheme, structure_hash = _authored_structure_identity(module)
     estimate = LayoutEstimate(
         computation_mode='statistical',
-        routing_model_id=_routing_model_id(routing_model),
+        routing_model_id=';'.join((_routing_model_id(routing_model), *sorted(selected_model_ids))),
         timestamp=time.time(),
         nets=nets,
         devices=devices,
@@ -531,8 +918,17 @@ def estimate_layout(
         equivalence_classes=eq_classes,
         warnings=tuple(warnings_list),
         packing_factor=packing_factor,
+        area_basis='pdk' if packing_factor is None else 'manual',
         routing_overhead=routing_overhead,
         child_footprints=child_footprints,
+        return_net=return_net,
+        capacitance_basis=_AREA_PLUS_FRINGE,
+        current_statistic=current_statistic,
+        current_temperature=current_temperature,
+        current_direction=current_direction,
+        structure_scheme=structure_scheme,
+        structure_hash=structure_hash,
+        routing_files=_routing_file_records((*layers, *selected_models.values())),
     )
 
     # Commit only after footprint, matching, sizing and metadata validation.
@@ -578,9 +974,7 @@ def capture_layout(module: 'Module') -> LayoutEstimate:
         Immutable snapshot of what is currently on the Net / device / Module objects.
     """
     nets: Dict[str, NetLayout] = {}
-    for net_name, net in module.net_dict.items():
-        if net_name.startswith('__par_'):
-            continue   # skip internal parasitic midpoint nets
+    for net_name, net in _design_nets(module).items():
         if net.estimated_length is not None:
             nets[net_name] = NetLayout(
                 length=net.estimated_length,

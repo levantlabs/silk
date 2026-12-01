@@ -1,4 +1,4 @@
-* TASK-330.4 ruling (D): verify gf180mcu pfet_03v3 '@' sign convention at
+* TASK-330.4: verify gf180mcu pfet_03v3 '@' sign convention at
 * the SAME bias 330.1 used for sky130 pfet_01v8 (Vg=0.3, Vd=0, Vs=Vb=1.8),
 * to confirm ngspice reports vgs/vds/id as positive source-referenced
 * magnitudes here too (330.1's sky130 finding), or with raw physical signs.

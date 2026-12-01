@@ -4,6 +4,8 @@
 import math
 import operator
 
+import numpy as np
+
 from silk.utils._utils import _fmt, _parse_si
 from silk.utils.deck_text import refuse_line_breaks
 
@@ -11,9 +13,9 @@ from silk.utils.deck_text import refuse_line_breaks
 def _finite_number(owner, field, value):
     """Parse an analysis field without changing the value stored for emission."""
     label = f'{owner}.{field}'
-    if isinstance(value, bool):
+    if isinstance(value, (bool, np.bool_)):
         raise ValueError(
-            f'{label} must be a finite SPICE number; got {value!r}')
+            f'{label} must be a finite SPICE number; got {bool(value)!r}')
     # The raw string, before _parse_si strips it (TASK-593).
     refuse_line_breaks(value, who=label)
     try:
@@ -38,6 +40,8 @@ def _positive_number(owner, field, value):
 def _positive_integer(owner, field, value):
     """Normalize a positive whole-number count without a resource-policy cap."""
     label = f'{owner}.{field}'
+    if isinstance(value, np.bool_):
+        value = bool(value)
     message = (
         f'{label} must resolve to a positive whole number; got {value!r}')
     # The raw string, before _parse_si/int normalise a break away (TASK-593).

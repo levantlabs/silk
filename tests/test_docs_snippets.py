@@ -369,3 +369,17 @@ def test_calibration_guide_comparator_snippet_runs_with_ports_params(tmp_path):
     comp.calibrate_behavioral('offset_voltage', 0.2)
     after, _ = BehavioralEngine().run(top, 1, 2)
     np.testing.assert_array_equal(after['out'], [1.8, 1.8, 1.8])
+
+
+def test_private_routing_guide_example(tmp_path, monkeypatch, capsys):
+    doc = 'docs/adding-a-pdk.md'
+    text = Path(_REPO, doc).read_text(encoding='utf-8')
+    section = text.split('### Optional routing data', 1)[1].split('\n### ', 1)[0]
+    yaml_block, = re.findall(r'```yaml\n(.*?)```', section, re.S)
+    (tmp_path / 'routing.yaml').write_text(yaml_block, encoding='utf-8')
+    monkeypatch.chdir(tmp_path)
+    code, = (code for _, code in _fences(doc) if 'RoutingModel.stack_from_pdk' in code)
+    scope = {}
+    exec(code, scope)
+    assert capsys.readouterr().out.splitlines() == ["['M1']", '0.5']
+    assert scope['estimate'].nets['out'].current_checks_run == ('average',)

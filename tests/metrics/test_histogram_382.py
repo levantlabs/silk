@@ -132,5 +132,5 @@ def test_not_registered_and_schema_unchanged():
     # histogram adds nothing to it.
     assert hashlib.sha256(canonical.encode()).hexdigest() == (
         # TASK-226.22: required scalar eye threshold; centering default True.
-        'f47ca45cb4a0666deb6a955dfe495e17888bfa63308be96cb15e27966e65c040')
+        '5e12c982e83e8d65216a7fb8fbcede6db2b681c2a10346afe55341ae9631e7df')  # Adds accepts_complex.
     assert M.histogram is histogram

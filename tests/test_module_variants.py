@@ -1,6 +1,6 @@
 """TASK-292.1 — Module(..., variants=True) and the module_name validator.
 
-Motivating case (owner, 2026-09-27): a designer builds two bias blocks from
+A designer builds two bias blocks from
 the same builder with different currents and places both with add_module.
 Today that raises CircuitError('module_name ... is claimed by two
 structurally different circuits') unless the builder bakes the value into
@@ -275,7 +275,7 @@ def _bias_with_test(pdk, tmp_dir, r_value, *, variants=True):
 class TestRunAllTestsDistinctKeys:
 
     def test_two_bias_instances_get_distinct_result_keys(self, pdk, tmp_dir):
-        """The must-have test (reviewer, 2026-09-27): two variant instances
+        """Two variant instances
         must NOT collide under one run_all_tests() key."""
         a = _bias_with_test(pdk, tmp_dir, 1000)   # '10u' stand-in
         b = _bias_with_test(pdk, tmp_dir, 2000)   # '20u' stand-in
@@ -292,8 +292,8 @@ class TestRunAllTestsDistinctKeys:
 
     def test_three_instances_two_variants_one_dedup_get_full_coverage(
             self, pdk, tmp_dir):
-        """10u, 20u, and a third instance rebuilding 10u: the reviewer's
-        exact AC#4 shape, checked through run_all_tests()."""
+        """10u, 20u, and a third instance rebuilding 10u:
+        the three results are checked through run_all_tests()."""
         a = _bias_with_test(pdk, tmp_dir, 1000)
         b = _bias_with_test(pdk, tmp_dir, 2000)
         c = _bias_with_test(pdk, tmp_dir, 1000)  # rebuild of a's body
@@ -315,9 +315,9 @@ class TestRunAllTestsDistinctKeys:
 
     @needs_ngspice
     def test_two_bias_shape_with_a_real_simulated_op(self, pdk, tmp_dir):
-        """The reviewer's exact AC#4 shape, evidenced rather than merely
-        exercised on ideal-resistor netlist text: a real ngspice DC
-        operating-point run through run_all_tests(), on 10u/20u/10u-again,
+        """Check the variant shape with a real ngspice DC
+        operating-point run.
+        The test calls run_all_tests() on 10u/20u/10u-again,
         checked together with the netlist shape in one test — two .subckt
         definitions, three X lines, and three distinct result keys (x1/x3
         further split by the pre-existing owner_path qualification since
@@ -367,17 +367,14 @@ class TestRunAllTestsDistinctKeys:
 # ---------------------------------------------------------------------------
 
 @needs_ngspice
-def test_real_example_deck_and_result_keys_unchanged_without_variants():
+def test_real_example_deck_and_result_keys_unchanged_without_variants(monkeypatch):
     """current_mirror_example.py never sets variants=True. Its emitted
     .subckt text and its run_all_tests() result-key set are pinned here
-    literally, captured from this same branch and cross-checked by hand
-    against a detached pre-TASK-292.1 checkout of main (byte-identical) —
-    see the TASK-292.1 task notes. A regression in the variants=False path
-    changes either pin."""
+    literally against the byte-identical baseline without variant support."""
     import silk.examples.current_mirror_example as ex
 
     mod = ex.build_current_mirror()
-    assert mod.generate_netlist() == (
+    legacy_deck = (
         ".subckt current_mirror VDD VSS REF OUT \n"
         "*** M1.  Connections = ['d', 'g', 's', 'b'].\n"
         "XMM1 REF REF VSS VSS sky130_fd_pr__nfet_01v8 m=1 w=4 l=1\n"
@@ -385,6 +382,12 @@ def test_real_example_deck_and_result_keys_unchanged_without_variants():
         "XMM2 OUT REF VSS VSS sky130_fd_pr__nfet_01v8 m=1 w=4 l=1\n"
         ".ends\n"
     )
+
+    assert mod.generate_netlist() == legacy_deck.replace(
+        'w=4 l=1\n', 'w=4 l=1 ad=1.16 as=1.16 pd=8.58 ps=8.58\n')
+    with monkeypatch.context() as patch:
+        patch.setattr(ex, 'pdk', load_pdk('sky130', junction_geometry='pdk_default'))
+        assert ex.build_current_mirror().generate_netlist() == legacy_deck
 
     results, _recon = ex.run_characterization(mod)
     errors = {k: v for k, v in results.items()

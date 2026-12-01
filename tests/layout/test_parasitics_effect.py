@@ -4,7 +4,7 @@
 unchanged original terminal connections without a simulator. This module
 checks the resulting added loading in SPICE. The bandwidth change does not
 verify inter-terminal resistance, DC wire drop, branch-aware routing, or
-extracted post-layout delay: only the added capacitor sits behind R.
+extracted post-layout delay.
 
 It builds the 5T OTA (``silk.examples.
 ota_5t_guide.build_5t_ota``), whose VOUT is a high-impedance node (simple
@@ -20,50 +20,17 @@ Run with:
     PDK_ROOT=$HOME/pdk .venv/bin/python -m pytest \
         tests/layout/test_parasitics_effect.py -m "slow or not slow"
 """
-import os
-import shutil
-
 import pytest
 
-from silk.simulation.runner import ngspice_executable
-from tests._env import HAVE_XYCE, needs_ngspice
-
-_needs = pytest.mark.skipif(
-    shutil.which(ngspice_executable()) is None or not os.environ.get('PDK_ROOT'),
-    reason="needs ngspice on PATH and a real PDK at $PDK_ROOT",
-)
-
+from tests._env import HAVE_XYCE, needs_ngspice, needs_pdk
 
 # ---------------------------------------------------------------------------
-# RoutingModel — tuned for a genuinely observable effect, not an absurd one.
-#
-# Phase 1's ``cap_per_um2`` models bottom-plate area capacitance only (the
-# RoutingModel docstring says fringe capacitance is "reserved for future
-# fringe-capacitance work; unused in Phase 1"). For a WIDE, well-spaced wire
-# that approximation is fine — ``test_parasitics.py`` and
-# ``layout_intelligence_example.py`` both use ~0.038-0.04 fF/um2.
-#
-# But VOUT here has no ``peak_current`` annotation, so it routes at
-# ``min_width`` (0.14 um). For a *minimum-width* wire, fringe/sidewall
-# capacitance is not a small correction — it is routinely comparable to, or
-# larger than, the bottom-plate term. Real minimum-width interconnect in this
-# process class totals on the order of 0.1-0.2 fF/um of length (bottom-plate
-# + fringe combined), not the ~0.005 fF/um implied by bottom-plate-only at
-# 0.04 fF/um2. Folding that fringe-inclusive total into an *effective* area
-# density at min_width (0.14 fF/um / 0.14 um ~= 1.0 fF/um2) is a physically
-# grounded way to compensate for the Phase-1 model's known blind spot — not
-# an arbitrary inflation to force a passing assertion. See the module
-# docstring measurement below: this value was picked by first measuring how
-# much shunt C the OTA's output node actually needs to move its bandwidth by
-# a clearly-non-noise amount (~4 fF intrinsic node C, from injecting bare
-# test capacitors of known value and re-deriving C_node from the bandwidth
-# shift), then checking that the resulting cap_per_um2 corresponds to a
-# believable minimum-width total wire capacitance.
+# Synthetic zero-fringe fixture for a deliberately large bandwidth effect.
 def _routing_model():
     from silk.layout import RoutingModel
     return RoutingModel(
-        sheet_resistance=0.08,   # ohm/sq -- same M1 convention as other examples
-        cap_per_um2=1.0,         # fF/um2 -- fringe-inclusive effective density (see above)
+        sheet_resistance=0.08,   # ohm/sq
+        cap_area_per_um2=1.0, cap_fringe_per_um=0,         # fF/um2 -- test stimulus
         j_max=1e-3,              # A/um
         min_width=0.14,          # um
         max_width=10.0,          # um
@@ -73,16 +40,8 @@ def _routing_model():
 def _build_ac_testbench(mod, name):
     """Wire a fresh AC testbench onto *mod* and return it.
 
-    Mirrors ``ota_5t_guide._attach_ac_test`` but is re-created from scratch
-    on every call. This matters: ``ModuleTestbench.add_module_under_test``
-    deep-copies the DUT module *at the moment it's called* (see
-    ``module_test.py`` — the DUT copy is frozen into the testbench's own
-    netlist so the testbench's test registry doesn't get deep-copied too).
-    Reusing ``mod._tests['ac']`` (frozen at ``build_5t_ota()`` time, before
-    any parasitics exist) for the "after" measurement would silently keep
-    simulating the pre-injection circuit. Building a brand-new test each
-    time we want a measurement guarantees the deep copy captures whatever is
-    currently in ``mod.passives_dict`` / ``mod.net_dict``.
+    Separate benches isolate result files for each measurement. Each bench
+    places the live DUT and sees its current capacitor connections.
     """
     from silk import sources
     from silk.simulation import AC
@@ -115,7 +74,8 @@ _MIN_RELATIVE_DROP = 0.10
 
 
 @pytest.mark.slow
-@_needs
+@needs_pdk
+@needs_ngspice
 def test_shunt_routing_capacitance_lowers_ota_bandwidth():
     """The core claim: estimate -> inject -> simulate changes a real result.
 
@@ -137,16 +97,14 @@ def test_shunt_routing_capacitance_lowers_ota_bandwidth():
     assert bw_before > 0.0, "baseline AC sweep produced no measurable bandwidth"
 
     routing_model = _routing_model()
-    estimate = estimate_layout(mod, routing_model)
-    inject_parasitics(mod, estimate, mode='rc')
+    estimate = estimate_layout(mod, routing_model, return_net='VSS')
+    inject_parasitics(mod, estimate, mode='c_only', routing_model=routing_model)
 
     # Sanity: the loop actually put something on VOUT before we trust the
     # simulated consequence of it.
     assert 'VOUT' in estimate.nets
     assert estimate.nets['VOUT'].c > 0.0
-    assert '__par_R_VOUT' in mod.passives_dict
-    assert '__par_C1_VOUT' in mod.passives_dict
-    assert '__par_C2_VOUT' in mod.passives_dict
+    assert mod.passives_dict['__par_C_VOUT'].value == estimate.nets['VOUT'].c_farads
 
     bw_after = _measure_bw(mod, "ac_after_parasitics")
 
@@ -165,7 +123,8 @@ def test_shunt_routing_capacitance_lowers_ota_bandwidth():
 
 
 @pytest.mark.slow
-@_needs
+@needs_pdk
+@needs_ngspice
 def test_reinjecting_parasitics_is_idempotent_end_to_end():
     """Calling inject_parasitics twice on the same estimate must not double
     up elements — cheap to check inline since we already have a live module
@@ -175,13 +134,13 @@ def test_reinjecting_parasitics_is_idempotent_end_to_end():
 
     mod = build_5t_ota()
     routing_model = _routing_model()
-    estimate = estimate_layout(mod, routing_model)
+    estimate = estimate_layout(mod, routing_model, return_net='VSS')
 
-    inject_parasitics(mod, estimate, mode='rc')
+    inject_parasitics(mod, estimate, mode='c_only', routing_model=routing_model)
     count_after_first = len(mod.passives_dict)
     par_nets_after_first = sorted(k for k in mod.net_dict if k.startswith('__par_'))
 
-    inject_parasitics(mod, estimate, mode='rc')
+    inject_parasitics(mod, estimate, mode='c_only', routing_model=routing_model)
     count_after_second = len(mod.passives_dict)
     par_nets_after_second = sorted(k for k in mod.net_dict if k.startswith('__par_'))
 
@@ -191,7 +150,7 @@ def test_reinjecting_parasitics_is_idempotent_end_to_end():
     # And the re-injected circuit still simulates to the same bandwidth —
     # idempotent means the *simulated result* doesn't drift either.
     bw_first = _measure_bw(mod, "ac_after_first_inject")
-    inject_parasitics(mod, estimate, mode='rc')
+    inject_parasitics(mod, estimate, mode='c_only', routing_model=routing_model)
     bw_second = _measure_bw(mod, "ac_after_second_inject")
     assert bw_first == pytest.approx(bw_second, rel=1e-9)
 
@@ -203,9 +162,8 @@ def test_reinjecting_parasitics_is_idempotent_end_to_end():
         not HAVE_XYCE,
         reason='needs configured Xyce')]),
 ])
-@pytest.mark.parametrize('mode', ['rc', 'c_only'])
 @pytest.mark.parametrize('return_net', ['0', 'vss'])
-def test_injected_rc_step_is_grounded(pdk, tmp_path, simulator, mode, return_net):
+def test_injected_capacitor_step_follows_return(pdk, tmp_path, simulator, return_net):
     """A 1 kohm / 1 nF step charges by 1-exp(-1) after one microsecond.
 
     With a vss port, a 2 V parent return checks that loading follows the
@@ -215,6 +173,7 @@ def test_injected_rc_step_is_grounded(pdk, tmp_path, simulator, mode, return_net
     from silk.circuit.modules import Module
     from silk.elements import elements
     from silk.layout import LayoutEstimate, NetLayout, inject_parasitics
+    from tests.layout.test_parasitics import _with_test_identity
     from silk.simulation import Transient
     from silk import sources
 
@@ -225,10 +184,13 @@ def test_injected_rc_step_is_grounded(pdk, tmp_path, simulator, mode, return_net
     estimate = LayoutEstimate(
         computation_mode='statistical', routing_model_id='test', timestamp=0,
         nets={'out': NetLayout(length=1, width=1, r=1, c=1e6,
-                               equivalence_class=None)},
+                               equivalence_class=None, c_area=1e6, c_fringe=0)},
         devices={}, bounding_box=(1, 1), equivalence_classes={}, warnings=(),
+        return_net=return_net, capacitance_basis='area_plus_fringe',
     )
-    inject_parasitics(child, estimate, mode, return_net=return_net)
+    model = _routing_model()
+    estimate = _with_test_identity(child, estimate, model)
+    inject_parasitics(child, estimate, return_net=return_net, routing_model=model)
     mod = Module('sky130', str(tmp_path), 'step.cir', pdk_details=pdk)
     mod.simulator = simulator
     mod.add_element(child, 'dut', inp='vin', out='vout', vss='vneg')
@@ -246,3 +208,17 @@ def test_injected_rc_step_is_grounded(pdk, tmp_path, simulator, mode, return_net
     voltage = np.interp(1.1005e-6, signal.x, signal.y)
     expected = (2 + (1 - np.exp(-1))) if return_net == 'vss' else 3 * (1 - np.exp(-1))
     assert voltage == pytest.approx(expected, abs=0.006)
+
+
+def test_default_injects_full_capacitance_into_ota(tmp_path, monkeypatch):
+    from silk.examples.ota_5t_guide import build_5t_ota
+    from silk.layout import RoutingModel, estimate_layout, inject_parasitics
+
+    monkeypatch.setenv('SILK_EXAMPLES_OUT', str(tmp_path))
+    ota = build_5t_ota()
+    estimate = estimate_layout(ota, RoutingModel.from_pdk(ota.pdk_details),
+                               return_net='VSS')
+    inject_parasitics(ota, estimate)
+    cap = ota.passives_dict['__par_C_VOUT']
+    assert cap.nets == {'p': 'VOUT', 'n': 'VSS'}
+    assert cap.value == estimate.nets['VOUT'].c_farads

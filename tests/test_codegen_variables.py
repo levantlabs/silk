@@ -403,3 +403,36 @@ class TestContractDocExample:
         parent = Module("PDK_skywater130", "/tmp", "p.cir", pdk_details=pdk)
         parent.add_module(child, "x1", nets={"G": "a", "D": "b", "S": "0"})
         assert parent.variables() == [w]
+
+
+@pytest.mark.parametrize('direct', [False, True])
+def test_numpy_declaration_and_variable_reference_scale(tmp_path, direct):
+    import numpy as np
+
+    raw = _spec(tmp_path)
+    raw['variables'][0]['value'] = np.float32(.8)
+    raw['variables'][1]['value'] = np.uint64(2**63 + 1)
+    scale = raw['devices'][1]['params']['w']
+    scale['scale'] = np.float32(.3)
+    spec = CircuitSpec.from_dict(raw) if direct else raw
+    code = Generator().generate(spec)
+    assert '0.3 * w_in' in code
+    namespace = _run(code)
+    assert type(namespace['w_in'].value) is float
+    assert namespace['w_in'].value == .8
+    assert type(namespace['r_load'].value) is int
+    assert namespace['r_load'].value == 2**63 + 1
+    assert isinstance(scale['scale'], np.float32)
+    if direct:
+        assert isinstance(spec.variables[0].value, np.float32)
+
+
+def test_variable_reference_scale_does_not_resolve_variable_objects():
+    import numpy as np
+
+    scale = Variable('scale', np.float32(.3))
+    raw = _spec()
+    raw['devices'][1]['params']['w']['scale'] = scale
+    with pytest.raises(ValueError, match='scale must be a finite int or float'):
+        Generator().generate(raw)
+    assert isinstance(scale.value, np.float32)

@@ -3,7 +3,7 @@ Using SPARSE 1.3 as Direct Linear Solver
 Note: No compatibility mode selected!
 
 
-Circuit: * task-330.3 probe q5, the fix (reviewer stop-point ruling 2, condition 1):
+Circuit: * task-330.3: capture the transient and operating-point plots separately:
 
 Doing analysis at TEMP = 27.000000 and TNOM = 27.000000
 
@@ -29,7 +29,7 @@ binary raw file "tran_plus_op_fixed.raw"
 binary raw file "tran_plus_op_fixed.raw"
 Here are the vectors currently active:
 
-Title: * task-330.3 probe q5, the fix (reviewer stop-point ruling 2, condition 1):
+Title: * task-330.3: capture the transient and operating-point plots separately:
 Name: op1 (Operating Point)
 Date: Sun Sep 27 17:12:16  2026
 
@@ -45,7 +45,7 @@ Date: Sun Sep 27 17:12:16  2026
     vgn#branch          : current, real, 1 long
 List of plots available:
 
-Current op1	* task-330.3 probe q5, the fix (reviewer stop-point ruling 2, condition 1): (Operating Point)
-	tran1	* task-330.3 probe q5, the fix (reviewer stop-point ruling 2, condition 1): (Transient Analysis)
+Current op1	* task-330.3: capture the transient and operating-point plots separately: (Operating Point)
+	tran1	* task-330.3: capture the transient and operating-point plots separately: (Transient Analysis)
 	const	Constant values (constants)
 ngspice-42 done

@@ -21,6 +21,7 @@ components and data come from. Start with the quickstart if you are new to silk.
 | Your question | Read |
 | --- | --- |
 | How do I sweep a parameter, or explore a design space? | [optimizer.md](optimizer.md) — define parameters with `Variable`, sample and apply values with `VariableSpace`, and automate evaluations with `Optimizer` |
+| How do I keep Optimizer results after the session ends? | [Store run measurements](optimizer.md#store-run-measurements) |
 | How do I measure gain, noise, jitter, ENOB…? | [metrics-library.md](metrics-library.md) |
 | How do I declare probes, bind metrics, and read or plot runs and corners? | [probes.md](probes.md) — runnable ideal-RC example, current probes, analysis selection and result lifetime |
 | Which ngspice `.measure` form should agree with which silk metric, and where do the conventions differ? | [metrics-ngspice-measure-catalog.md](metrics-ngspice-measure-catalog.md) |

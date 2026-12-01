@@ -323,8 +323,8 @@ class TestInterpolate:
         assert np.allclose(result.y, [0.5, 2.5])
 
     def test_complex_y_raises(self):
-        """TASK-114 ruling: there is no single right answer for what "interpolate a complex trace"
-        should mean, so a complex Signal handed to ``interpolate`` is a
+        """Interpolating a complex trace has no unique interpretation.
+        A complex Signal handed to ``interpolate`` is a
         caller-error request (decision-1 category 2) — raise, naming the
         limitation and the workaround, rather than silently splitting into
         real/imag or dropping Im(y) as the pre-fix ``dtype=float`` cast

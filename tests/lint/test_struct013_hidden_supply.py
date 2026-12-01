@@ -1,6 +1,6 @@
 """TASK-93 — STRUCT-013 HIDDEN_SUPPLY_NET through the default registry.
 
-The owner ruling of 2026-09-07 split the STRUCT-009 promotion in two. The
+STRUCT-013 covers the
 *defect* STRUCT-009 was written for — a device-bearing subcircuit wiring
 transistors to a supply net it never declares as a port, which simulates
 dead with no diagnostic (ngspice-42 on the S9 inverter: ``v(vout) = 0.0``,
@@ -29,10 +29,9 @@ constraints external_demo    ports declared, devices on a local rail
 
 The last one is the exception, and it is deliberate: ``external_demo``'s two
 NMOS put source AND bulk on an internal ``vdd_int`` that is exported
-nowhere, so it is a true positive, not a supply-less-by-design block. The
-owner ruled it (and ``constraints_current_mirror``) gets filed as an example
-fix rather than excused by the rule; :func:`test_fires_on_the_external_demo
-_shape_ports_declared_but_devices_on_a_local_rail` pins that reading.
+nowhere. It and ``constraints_current_mirror`` both have hidden supply wiring.
+:func:`test_fires_on_the_external_demo
+_shape_ports_declared_but_devices_on_a_local_rail` exercises that case.
 """
 import pytest
 
@@ -137,7 +136,7 @@ def test_fires_when_the_rail_is_shared_by_several_devices(pdk, tmp_path):
 
 def test_fires_on_the_external_demo_shape_ports_declared_but_devices_on_a_local_rail(
         pdk, tmp_path):
-    """The ninth TASK-38 offender, and the one the ruling did NOT excuse.
+    """A block with supply ports can still hide supply wiring on a local rail.
 
     ``constraints_external_load/external_demo`` declares VDD/VSS ports and
     then wires both NMOS source AND bulk to an internal ``vdd_int`` — the

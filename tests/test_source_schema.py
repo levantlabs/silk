@@ -129,8 +129,8 @@ class TestCurrentSource:
 
 
 class TestUnitCoverage:
-    """Every amplitude/time/frequency waveform param must carry a unit; only
-    genuinely dimensionless/structural params may be null (review finding)."""
+    """Amplitude, time and frequency waveform parameters require units.
+    Dimensionless and structural parameters may have a null unit."""
     ALLOWED_NULL = {'bits', 'np', 'points', 'nalpha', 'type', 'param1', 'param2'}
 
     def test_no_known_unit_falls_through_to_null(self, schema):
@@ -311,6 +311,8 @@ def test_six_pre_existing_entries_byte_identical(schema):
     for name in ('VoltageSource', 'CurrentSource'):
         for kind in ('bitpattern', 'prbs'):
             six[name]['waveforms'].pop(kind)
+        for waveform in six[name]['waveforms'].values():
+            waveform.pop('simulator_support', None)
     assert json.dumps(six, sort_keys=True) == json.dumps(baseline, sort_keys=True)
 
 
@@ -494,18 +496,22 @@ def test_finite_bit_schema_composes_source(source_class, unit, kind, structural)
     assert 'PWL(' in src.to_spice()
     assert src.to_numpy([0])[0] == wave.to_numpy([0])[0]
 
+@pytest.mark.parametrize('has_inherited_models', [False, True])
 @pytest.mark.parametrize('class_name, catalog_name', [
     ('VoltageSource', 'vsource'), ('CurrentSource', 'isource'),
 ])
 def test_generic_schema_composition_and_authored_kinds(tmp_path, monkeypatch,
-                                                       class_name, catalog_name):
+                                                       class_name, catalog_name,
+                                                       has_inherited_models):
     """New kinds must compose via the real slot and carry authored input kinds."""
     import yaml
     from silk import export_schema
     from silk.elements import elements
     from silk.sources import schema as schema_mod, waveforms
 
-    class TestPattern(waveforms._Waveform):
+    base = waveforms.PWL if has_inherited_models else waveforms._Waveform
+
+    class TestPattern(base):
         def __init__(self, bits, level=1.25):
             self.bits, self.level = bits, level
 
@@ -524,6 +530,15 @@ def test_generic_schema_composition_and_authored_kinds(tmp_path, monkeypatch,
     spec = export_source_schema()[class_name]
     wave = spec['waveforms']['testpattern']
     assert wave['kwarg'] == 'waveform'
+    behavioral = wave['simulator_support']['behavioral']
+    if has_inherited_models:
+        assert behavioral['status'] == 'conditional'
+        assert behavioral['conditions'] == [
+            {'kind': 'analysis', 'analyses': ['dc', 'tran'], 'reason': None},
+        ]
+    else:
+        assert behavioral['status'] == 'unsupported'
+        assert behavioral['conditions'] == []
     assert wave['parameters'] == [
         {'name': 'bits', 'unit': None, 'default': None, 'required': True, 'kind': 'bits'},
         {'name': 'level', 'unit': None, 'default': 1.25, 'required': False},
@@ -538,3 +553,132 @@ def test_generic_schema_composition_and_authored_kinds(tmp_path, monkeypatch,
     assert catalog['waveforms']['testpattern']['kwarg'] == 'waveform'
     del spec['waveforms']['testpattern']
     assert spec == baseline
+
+
+def _expected_support_examples():
+    def entry(status='supported', *, versions=None, conditions=(), reason=None):
+        return dict(status=status, versions=versions, conditions=list(conditions), reason=reason)
+
+    dc = entry('conditional', conditions=[
+        dict(kind='analysis', analyses=['dc'],
+             reason='This waveform has no NumPy transient model; use DC, SPICE or explicit PWL points.'),
+    ])
+    dc_tran = entry('conditional', conditions=[
+        dict(kind='analysis', analyses=['dc', 'tran'], reason=None),
+    ])
+    return {
+        'sine': dict(ngspice=entry(), xyce=entry(), behavioral=dc_tran),
+        'pulse': dict(ngspice=entry(), xyce=entry('conditional', conditions=[
+            dict(kind='absent', parameters=['np'],
+                 reason='Xyce does not support the Pulse np token; leave np unset or use explicit finite PWL points.'),
+        ]), behavioral=dc_tran),
+        'sffm': dict(ngspice=entry('conditional', versions={'exact': ['42']},
+                                  reason='SFFM is verified only on the exact ngspice releases listed; '
+                                         'use explicit PWL points on other releases.'),
+                     xyce=entry('conditional', conditions=[
+                         dict(kind='resolved_zero', parameters=['phasec', 'phases'],
+                              reason='Both SFFM phases must resolve to zero.'),
+                     ]), behavioral=dc),
+        'am': dict(ngspice=entry('conditional', versions={'min': '42'}, conditions=[
+            dict(kind='resolved_zero', parameters=['phases'], when={'versions': {'below': '43'}},
+                 reason='This ngspice release ignores AM phase; phases must resolve to zero.'),
+        ], reason='AM requires an identifiable ngspice release at or above the minimum.'),
+            xyce=entry('unsupported', reason='Xyce does not support AM; '
+                       'a DC clause can silently hide the waveform. Use ngspice.'), behavioral=dc),
+        'pwl': dict(ngspice=entry('conditional', conditions=[
+            dict(kind='version_if_present', parameters=['r', 'td'], versions={'min': '47'},
+                 reason='Current-source PWL r/td requires an identifiable ngspice release at or above the minimum.'),
+        ]), xyce=entry('conditional', conditions=[
+            dict(kind='absent', parameters=['td'],
+                 reason='Xyce does not support the PWL td suffix; use explicit delayed points.'),
+            dict(kind='continuous_repeat_join', parameters=['r'],
+                 reason='A repeated Xyce PWL requires equal repeat-start and final values.'),
+        ]), behavioral=dc_tran),
+    }
+
+
+def test_waveform_simulator_support(schema):
+    from silk import export_schema
+    from silk.elements import elements
+
+    catalog = export_schema(elements, include_metadata=False)
+    plain = export_source_schema(include_metadata=False)
+    for name, device in [('VoltageSource', 'vsource'), ('CurrentSource', 'isource')]:
+        waveforms = schema[name]['waveforms']
+        assert len(waveforms) == 10
+        for kind, wave in waveforms.items():
+            support = wave['simulator_support']
+            for other in (source_schema(name), plain[name], catalog[device]):
+                assert other['waveforms'][kind]['simulator_support'] == support
+            assert set(support) == {'ngspice', 'xyce', 'behavioral'}
+            for entry in support.values():
+                assert set(entry) == {'status', 'versions', 'conditions', 'reason'}
+                assert entry['status'] in {'supported', 'unsupported', 'conditional'}
+                assert entry['reason'] is None or isinstance(entry['reason'], str) and entry['reason']
+                versions = [entry['versions']]
+                for condition in entry['conditions']:
+                    assert condition['reason'] is None or isinstance(condition['reason'], str) and condition['reason']
+                    versions += [condition.get('versions'), condition.get('when', {}).get('versions')]
+                    if condition['kind'] != 'analysis':
+                        assert isinstance(condition['parameters'], list) and condition['parameters']
+                        assert 'parameter' not in condition
+                for version in versions:
+                    if version is not None:
+                        (key, value), = version.items()
+                        if key == 'exact':
+                            assert value and all(isinstance(v, str) for v in value)
+                        else:
+                            assert key in {'min', 'below'} and isinstance(value, str)
+            assert [c['kind'] for c in support['behavioral']['conditions']] == ['analysis']
+        expected = _expected_support_examples()
+        if name == 'VoltageSource':
+            expected['pwl']['ngspice'] = expected['sine']['ngspice']
+        assert {kind: waveforms[kind]['simulator_support'] for kind in expected} == expected
+
+
+def test_waveform_support_is_install_independent(monkeypatch):
+    from silk.simulation import _ngspice_version
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('Schema export tried to run a simulator')
+
+    monkeypatch.setattr(_ngspice_version, 'ngspice_version', unexpected)
+    monkeypatch.setattr(subprocess, 'Popen', unexpected)
+    monkeypatch.setenv('SILK_NGSPICE_BIN', '/missing/first')
+    original = export_source_schema_json()
+    monkeypatch.setenv('SILK_NGSPICE_BIN', '/missing/second')
+    wave = source_schema('VoltageSource')['waveforms']['sffm']
+    wave['simulator_support']['ngspice']['versions']['exact'].clear()
+    assert export_source_schema_json() == original
+
+
+def test_waveform_support_uses_runtime_facts(monkeypatch):
+    from copy import deepcopy
+    from silk.circuit.spice_netlister import PySpiceNetlister
+    from silk.exceptions import NotSupportedError
+    from silk.simulation import _ngspice_version
+    from silk.simulators import _loader
+
+    config = deepcopy(_loader.load_simulator_config('ngspice'))
+    policy = config.version_policy
+    policy['waveforms_verified'] = ['46']
+    policy['behaviours']['am_new_order']['since'] = '46'
+    policy['behaviours']['current_pwl_timing']['since'] = '46'
+    monkeypatch.setitem(_loader._CACHE, 'ngspice', config)
+    waveforms = source_schema('CurrentSource')['waveforms']
+    sffm = waveforms['sffm']['simulator_support']['ngspice']
+    assert sffm['versions'] == {'exact': ['46']}
+    am = waveforms['am']['simulator_support']['ngspice']
+    assert am['conditions'][0]['when'] == {'versions': {'below': '46'}}
+    pwl = waveforms['pwl']['simulator_support']['ngspice']
+    assert pwl['conditions'][0]['versions'] == {'min': '46'}
+    for wave in (sources.SFFM(0, 1, 100, 1, 10),
+                 sources.AM(1, 0, 10, 100, phases=30),
+                 sources.PWL([(0, 0), (1, 1)], td=0)):
+        src = sources.CurrentSource('stim', 'out', '0', waveform=wave)
+        emit = PySpiceNetlister(None).generate_sources
+        monkeypatch.setattr(_ngspice_version, 'ngspice_version', lambda: '45')
+        with pytest.raises(NotSupportedError):
+            emit({'stim': src})
+        monkeypatch.setattr(_ngspice_version, 'ngspice_version', lambda: '46')
+        assert emit({'stim': src})

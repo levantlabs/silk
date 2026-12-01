@@ -2,18 +2,17 @@
 
 Use 1.2 V devices. Transient tests measure settling at nominal and hot
 conditions; AC tests measure open-loop gain and bandwidth. Store metrics and
-spec measurements, rebuild the circuit, restore spec measurements, then estimate
-parasitics and measure bandwidth again. Print geometry checks, measurements,
-spec checks and artifact paths.
+spec measurements, rebuild the circuit and restore spec measurements. Print
+geometry checks, measurements, spec checks and artifact paths. SG13G2 routing
+data is unavailable, so the walkthrough ends with the pre-layout circuit.
 
 The author writes dimensions in microns; the models use metres. Step 0 checks
-netlist dimensions, the geometry accessor and the layout estimate.
+netlist dimensions, the geometry accessor and the device footprint.
 
 OSDI loading requires a ``.control`` block, which device-current batch mode
 omits. silk refuses ``save_device_currents`` for this PDK. The example checks
 that refusal and the missing-current restore error, then restores spec
-measurements with ``restore_spec_measurements``. Routing uses minimum widths
-because no net currents were stored. See ``docs/known_issues.md``.
+measurements with ``restore_spec_measurements``. See ``docs/known_issues.md``.
 
 Needs OSDI-capable ngspice and SG13G2 models with compiled plugins under
 ``PDK_ROOT``; see ``docs/installing-the-pdk.md``. Run::
@@ -33,14 +32,17 @@ from silk.circuit.report import generate_report
 from silk.db import Database, EvidenceNotFoundError
 from silk.examples import design_loop_walkthrough as dl
 from silk.exceptions import SimulationError
-from silk.layout import estimate_layout
+from silk.layout.area_model import (
+    compute_device_area, compute_module_bounding_box,
+)
 from silk.utils import parse_spice_value
 from silk.examples import example_output_dir
 
 
 #: Device names and corner spelling from the catalog; assume a 5 nm width grid.
 SG13G2 = dl.Technology(pdk='sg13g2', label='PDK_sg13g2', nmos='nmos_lv',
-                       pmos='pmos_lv', corner='typical', width_grid_um=0.005)
+                       pmos='pmos_lv', corner='typical', width_grid_um=0.005,
+                       routing_available=False)
 
 #: Supply, gain and bandwidth targets for the sampling buffer.
 INTENT = dict(
@@ -94,15 +96,14 @@ def build_add_element_twin(knobs, *, work_dir):
 
 
 def prove_geometry_units(knobs, work_dir):
-    """Compare netlist dimensions, geometry accessors and layout areas for both construction styles."""
+    """Compare netlist dimensions, geometry accessors and device areas for both construction styles."""
     pdk = dl.get_pdk(SG13G2)
     factory, _tests = dl.build_sampling_buffer(
         knobs, tech=SG13G2, intent=INTENT,
         work_dir=os.path.join(work_dir, 'factory'))
     twin = build_add_element_twin(knobs, work_dir=os.path.join(work_dir, 'twin'))
-    est_f = estimate_layout(factory, dl.MET1)
-    est_t = estimate_layout(twin, dl.MET1)
-    packing = est_f.packing_factor
+    print('SG13G2 routing data is unavailable; checking device footprints only.')
+    packing = 2.5
 
     lines = {line.split()[0]: line for line in factory.generate_netlist().splitlines()
              if line.startswith('XMM')}
@@ -125,7 +126,8 @@ def prove_geometry_units(knobs, work_dir):
         geom_t = pdk.device_geometry_um(dev_t)
         W_um, L_um, M = geom_f
         hand = knobs[expected_w[name]] * expected_l[name] * 1 * packing
-        area_f, area_t = est_f.devices[name].area, est_t.devices[name].area
+        area_f = compute_device_area(dev_f, packing, pdk=pdk)
+        area_t = compute_device_area(dev_t, packing, pdk=pdk)
         agree = (abs(area_f - area_t) < 1e-9 and geom_f == geom_t)
         out[name] = dict(netlist_w_m=w_m, accessor_um=geom_f, twin_um=geom_t,
                          area_um2=area_f, twin_area_um2=area_t, hand_um2=hand)
@@ -137,10 +139,10 @@ def prove_geometry_units(knobs, work_dir):
         assert abs(L_um - expected_l[name]) < 1e-9, (name, geom_f)
         assert abs(area_f - hand) < 1e-9 * max(1.0, hand), (name, area_f, hand)
         assert agree, (name, geom_f, geom_t, area_f, area_t)
-    assert est_f.bounding_box == est_t.bounding_box, (est_f.bounding_box,
-                                                      est_t.bounding_box)
-    print(f'module bounding box {est_f.bounding_box[0]:.2f} x '
-          f'{est_f.bounding_box[1]:.2f} um, both styles')
+    box_f = compute_module_bounding_box(factory, packing_factor=packing)
+    box_t = compute_module_bounding_box(twin, packing_factor=packing)
+    assert box_f == box_t, (box_f, box_t)
+    print(f'module bounding box {box_f[0]:.2f} x {box_f[1]:.2f} um, both styles')
     return out
 
 
@@ -317,14 +319,12 @@ def main(out_dir=None):
     bw_pre = reopen_and_query(db_path, version_id)
 
     dl._h('6. Rebuild and restore spec measurements')
-    fresh, fresh_tests, restored_count = rebuild_and_restore(
+    fresh, _, restored_count = rebuild_and_restore(
         knobs, db_path, version_id, contexts, os.path.join(work_dir, 'rebuild'))
 
-    dl._h('7. Layout feedback: min-width routing (no restored currents) -> parasitics -> re-measure')
-    print('Routing uses MET1.min_width because no net carries a restored current.')
-    est, em, post_version_id, bw_post, report_post = dl.layout_feedback(
-        fresh, fresh_tests, knobs, version_id, report_pre, bw_pre, out_dir,
-        tech=SG13G2, intent=INTENT)
+    dl._h('7. Layout feedback unavailable')
+    layout_unavailable = 'SG13G2 routing data is unavailable.'
+    print(layout_unavailable)
 
     dl._h('8. A mismatch fails loudly, with nothing half-applied')
     print('Checking the rebuilt circuit against an incompatible context.')
@@ -333,16 +333,14 @@ def main(out_dir=None):
 
     dl._h('9. The netlist comes from the same design object')
     netlist = fresh.generate_netlist()
-    netlist_path = os.path.join(out_dir, 'sampling_buffer_post_layout.cir')
+    netlist_path = os.path.join(out_dir, 'sampling_buffer_pre_layout.cir')
     with open(netlist_path, 'w') as f:
         f.write(netlist)
     lines = netlist.splitlines()
     print('\n'.join(lines[:3] + ['  ...']
                     + [l for l in lines if l.startswith(('XMM2', 'XMM4'))]
-                    + [l for l in lines if '__par_' in l and 'VOUT' in l]
                     + ['  ...'] + lines[-1:]))
     print(f'({len(lines)} lines) -> {netlist_path}')
-    fresh_tests[dl.T_AC_POST].netlist.close()
     fresh.close()
 
     print('\nDone. Per-net current evidence is unavailable with OSDI models. '
@@ -350,12 +348,12 @@ def main(out_dir=None):
           'contract), docs/installing-the-pdk.md (SG13G2 section).')
     return dict(
         tech=SG13G2, intent=INTENT,
-        knobs=knobs, version_id=version_id, post_version_id=post_version_id,
+        knobs=knobs, version_id=version_id,
         contexts=contexts, metrics=metrics,
         restored_count=restored_count,
-        layout=est, em=em, bw_pre_hz=bw_pre, bw_post_hz=bw_post,
+        layout_unavailable=layout_unavailable, bw_pre_hz=bw_pre,
         mismatch=mismatch, netlist_path=netlist_path, out_dir=out_dir,
-        report_post=report_post, geometry=geometry,
+        report_pre=report_pre, geometry=geometry,
         boundary_message=boundary_message,
     )
 

@@ -161,19 +161,29 @@ import math
 import re
 import textwrap
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 from typing import Any
+
+import numpy as np
 
 from silk import sources
 from silk.circuit.circuit_elements import Port, PortDir, PortRole
 from silk.circuit.voltage_domain import VoltageDomain
 from silk.simulation import analysis
-from silk.utils._utils import _parse_si
+from silk.utils._utils import _actual_values, _parse_si
 
 
 # ---------------------------------------------------------------------------
 # Data classes — typed representation of the circuit description
 # ---------------------------------------------------------------------------
+
+def _check_fields(where, entry, known, *, label="field", error_type=ValueError):
+    """Reject keys outside the fields consumed by a JSON reader."""
+    unknown = sorted(entry.keys() - set(known), key=repr)
+    if unknown:
+        raise error_type(
+            f"{where}: unknown {label}(s) {unknown}; known fields: {sorted(known)}")
+
 
 @dataclass
 class DeviceSpec:
@@ -218,6 +228,20 @@ class DeviceSpec:
     params: dict[str, Any]             # {param_name: value}
     array: 'int | tuple[int, int] | None' = None
     naming: str = 'bracketed'
+
+    @classmethod
+    def _from_entry(cls, entry, collection):
+        where = f"{collection} entry {entry.get('instance', '?')!r}"
+        _check_fields(where, entry, {item.name for item in fields(cls)})
+        array, naming = _parse_array_and_naming(entry, where)
+        return cls(
+            type=entry['type'],
+            instance=entry['instance'],
+            nets=entry.get('nets', {}),
+            params=entry.get('params', {}),
+            array=array,
+            naming=naming,
+        )
 
 
 @dataclass
@@ -453,6 +477,8 @@ class BusNetSpec:
         ValueError
             ``'bits'`` is neither an int nor a two-element list.
         """
+        _check_fields(f"bus_nets entry {d.get('name', '?')!r}", d,
+                      {item.name for item in fields(cls)})
         if 'name' not in d:
             raise KeyError(f"bus_nets entry missing required 'name': {d!r}")
         if 'bits' not in d:
@@ -460,6 +486,8 @@ class BusNetSpec:
                 f"bus_nets entry {d['name']!r} missing required 'bits'"
             )
         raw_bits = d['bits']
+        if isinstance(raw_bits, np.generic):
+            raw_bits = _actual_values(raw_bits, python_scalars=True)
         if isinstance(raw_bits, int):
             bits = raw_bits
         elif isinstance(raw_bits, list) and len(raw_bits) == 2:
@@ -530,6 +558,13 @@ class SubmoduleSpec:
     array: 'int | tuple[int, int] | None' = None
     naming: str = 'bracketed'
 
+    _MODULE_REF_FIELDS = ('import_path', 'module_var')
+
+    @classmethod
+    def _entry_fields(cls):
+        return ({item.name for item in fields(cls)} - set(cls._MODULE_REF_FIELDS)
+                | {'module_ref'})
+
     @classmethod
     def from_dict(cls, d: dict) -> 'SubmoduleSpec':
         """Build a submodule declaration from its ``submodules[]`` JSON entry.
@@ -558,6 +593,8 @@ class SubmoduleSpec:
             ``'array'`` or ``'naming'`` is invalid, or per-copy nets have the
             wrong count, mismatched pins, or invalid plain net names.
         """
+        where = f"submodules entry {d.get('instance_name', '?')!r}"
+        _check_fields(where, d, cls._entry_fields())
         if 'instance_name' not in d:
             raise KeyError(
                 f"submodules entry missing required 'instance_name': {d!r}"
@@ -568,16 +605,15 @@ class SubmoduleSpec:
                 f"'module_ref'"
             )
         ref = d['module_ref']
-        if 'import_path' not in ref:
-            raise KeyError(
-                f"submodules entry {d['instance_name']!r}: module_ref "
-                f"missing required 'import_path'"
-            )
-        if 'module_var' not in ref:
-            raise KeyError(
-                f"submodules entry {d['instance_name']!r}: module_ref "
-                f"missing required 'module_var'"
-            )
+        if not isinstance(ref, dict):
+            raise TypeError(f"{where} module_ref: expected an object")
+        _check_fields(f"{where} module_ref", ref, cls._MODULE_REF_FIELDS)
+        for name in cls._MODULE_REF_FIELDS:
+            if name not in ref:
+                raise KeyError(
+                    f"submodules entry {d['instance_name']!r}: module_ref "
+                    f"missing required {name!r}"
+                )
         if 'nets' not in d:
             raise KeyError(
                 f"submodules entry {d['instance_name']!r} missing required "
@@ -611,7 +647,9 @@ class SubmoduleSpec:
                 )
             allowed = (str, int, float, bool, type(None))
             for k, v in params_raw.items():
-                if not isinstance(v, allowed):
+                value = (_actual_values(v, python_scalars=True)
+                         if isinstance(v, np.generic) else v)
+                if not isinstance(value, allowed):
                     raise TypeError(
                         f"submodules entry {d['instance_name']!r}: "
                         f"parameters[{k!r}] must be str/int/float/bool/"
@@ -687,6 +725,8 @@ def _parse_array_and_naming(d: dict, label: str) -> 'tuple[int | tuple[int, int]
     error messages (e.g. ``f"devices entry {dev['instance']!r}"``).
     """
     array_raw = d.get('array')
+    if isinstance(array_raw, np.generic):
+        array_raw = _actual_values(array_raw, python_scalars=True)
     if array_raw is None:
         array = None
     elif isinstance(array_raw, int) and not isinstance(array_raw, bool):
@@ -694,7 +734,9 @@ def _parse_array_and_naming(d: dict, label: str) -> 'tuple[int | tuple[int, int]
             raise ValueError(f"{label}: 'array' must be > 0, got {array_raw}")
         array = array_raw
     elif isinstance(array_raw, (list, tuple)) and len(array_raw) == 2:
-        a, b = array_raw
+        a, b = (_actual_values(value, python_scalars=True)
+                if isinstance(value, np.generic) else value
+                for value in array_raw)
         if not (isinstance(a, int) and isinstance(b, int)) or b <= a:
             raise ValueError(
                 f"{label}: 'array' list must be [a, b] with int a < b, "
@@ -901,6 +943,18 @@ def _validate_entry_type(entry: dict, collection: str) -> None:
         )
 
 
+def _source_entry_fields(source_type):
+    """Return the JSON fields for a source type from its live schema."""
+    canonical = _canonical_controlled_source_type(source_type) or source_type
+    schema = sources.source_schema(canonical, _source_meta())
+    known = {'type', 'instance', 'array', 'naming'}
+    for category in ('pins', 'parameters', 'references', 'expressions'):
+        known.update(item['name'] for item in schema.get(category, ()))
+    if schema['waveforms']:
+        known.update(('waveform', 'pwl'))
+    return known
+
+
 def _source_entry_to_spec(src: dict, label: str) -> 'SourceSpec':
     """Build one ``SourceSpec`` from a ``sources[]``-shaped dict."""
     _validate_entry_type(src, 'sources')
@@ -952,7 +1006,7 @@ class VariableSpec:
     value: Any
 
 
-_VARIABLE_KEYS = ('name', 'value')
+_VARIABLE_KEYS = tuple(item.name for item in fields(VariableSpec))
 _VAR_REF_KEYS = ('variable', 'scale')
 
 
@@ -975,14 +1029,12 @@ def _variables_from_list(raw: Any) -> 'list[VariableSpec]':
                 f"variables[{n}] must be an object with 'name' and 'value', "
                 f"got {entry!r}"
             )
-        unknown = sorted(k for k in entry if k not in _VARIABLE_KEYS)
-        missing = [k for k in _VARIABLE_KEYS if k not in entry]
-        if unknown or missing:
+        where = f"variables[{n}] ({entry.get('name', '?')!r})"
+        _check_fields(where, entry, _VARIABLE_KEYS, label='key')
+        missing = [key for key in _VARIABLE_KEYS if key not in entry]
+        if missing:
             raise ValueError(
-                f"variables[{n}] ({entry.get('name', '?')!r}) must have "
-                f"exactly the keys 'name' and 'value'"
-                + (f"; unknown key(s) {unknown}" if unknown else '')
-                + (f"; missing {missing}" if missing else '')
+                f"{where} must have exactly the keys 'name' and 'value'; missing {missing}"
             )
         out.append(VariableSpec(name=entry['name'], value=entry['value']))
     return out
@@ -1056,6 +1108,7 @@ class CircuitSpec:
     submodules: list[SubmoduleSpec] = field(default_factory=list)
     # Module variables, in declaration order (TASK-376).
     variables: list[VariableSpec] = field(default_factory=list)
+    junction_geometry: str = 'estimate'
 
     @classmethod
     def from_dict(cls, d: dict) -> 'CircuitSpec':
@@ -1087,39 +1140,23 @@ class CircuitSpec:
             dict.
 
         """
-        devices = []
-        for dev in d.get('devices', []):
-            array, naming = _parse_array_and_naming(
-                dev, f"devices entry {dev.get('instance', '?')!r}"
-            )
-            devices.append(DeviceSpec(
-                type=dev['type'],
-                instance=dev['instance'],
-                nets=dev.get('nets', {}),
-                params=dev.get('params', {}),
-                array=array,
-                naming=naming,
-            ))
+        _check_fields('CircuitSpec', d, {item.name for item in fields(cls)})
+        devices = [DeviceSpec._from_entry(dev, 'devices') for dev in d.get('devices', [])]
         ideal = []
-        srcs = []
         for elem in d.get('ideal_elements', []):
             _validate_entry_type(elem, 'ideal_elements')
-            array, naming = _parse_array_and_naming(
-                elem, f"ideal_elements entry {elem.get('instance', '?')!r}"
-            )
-            ideal.append(DeviceSpec(
-                type=elem['type'],
-                instance=elem['instance'],
-                nets=elem.get('nets', {}),
-                params=elem.get('params', {}),
-                array=array,
-                naming=naming,
-            ))
+            ideal.append(DeviceSpec._from_entry(elem, 'ideal_elements'))
+        srcs = []
         for src in d.get('sources', []):
-            srcs.append(_source_entry_to_spec(
-                src, f"sources entry {src.get('instance', '?')!r}"))
+            instance = src.get('instance', '?')
+            _validate_entry_type(src, 'sources')
+            _check_fields(f"Source {instance!r}", src, _source_entry_fields(src['type']))
+            parsed = _source_entry_to_spec(src, f"sources entry {instance!r}")
+            _validate_source_waveforms(parsed, _check_fields)
+            srcs.append(parsed)
         _validate_ctrl_vname_references(srcs)
         voltage_domains = {}
+        domain_fields = {item.name for item in fields(VoltageDomain)} - {'name'}
         for dom_name, dom_entry in d.get('voltage_domains', {}).items():
             if not dom_name.isidentifier() or keyword.iskeyword(dom_name):
                 raise ValueError(
@@ -1131,16 +1168,8 @@ class CircuitSpec:
                     f"voltage_domains entry {dom_name!r} missing required "
                     f"'nominal'"
                 )
-            opt_kwargs = {
-                k: dom_entry[k]
-                for k in ('min', 'max', 'tolerance', 'switchable')
-                if k in dom_entry
-            }
-            voltage_domains[dom_name] = VoltageDomain(
-                name=dom_name,
-                nominal=dom_entry['nominal'],
-                **opt_kwargs,
-            )
+            _check_fields(f"voltage_domains entry {dom_name!r}", dom_entry, domain_fields)
+            voltage_domains[dom_name] = VoltageDomain(name=dom_name, **dom_entry)
 
         ports_raw = d.get('ports')
         ports = None if ports_raw is None else {}
@@ -1153,6 +1182,7 @@ class CircuitSpec:
                     f"{type(entry).__name__} ({entry!r}). String form is no "
                     f"longer accepted — use {{'dir': '<input|output|...>'}}."
                 )
+            _check_fields(f"port {name!r}", entry, {item.name for item in fields(Port)})
             if 'dir' not in entry:
                 raise KeyError(
                     f"port {name!r}: required key 'dir' missing"
@@ -1174,6 +1204,8 @@ class CircuitSpec:
                 domain = voltage_domains[domain_name]
 
             raw_bits = entry.get('bits')
+            if isinstance(raw_bits, np.generic):
+                raw_bits = _actual_values(raw_bits, python_scalars=True)
             if raw_bits is None:
                 bits = None
             elif isinstance(raw_bits, int):
@@ -1223,6 +1255,14 @@ class CircuitSpec:
                     f"import_path must be non-empty"
                 )
 
+        simulation = d.get('simulation', {})
+        if isinstance(simulation, dict):
+            sim_type = _simulation_kind(simulation)
+            defaults = _SIM_DEFAULTS.get(sim_type.lower(), {}) if isinstance(sim_type, str) else {}
+            _check_fields('simulation', simulation, {'type', 'kind', *defaults})
+
+        from silk.elements._pdk_emission import validate_junction_policy
+
         return cls(
             circuit_name=d.get('circuit_name', 'my_circuit'),
             pdk=d.get('pdk', 'sky130'),
@@ -1234,9 +1274,10 @@ class CircuitSpec:
             devices=devices,
             ideal_elements=ideal,
             sources=srcs,
-            simulation=d.get('simulation', {}),
+            simulation=simulation,
             submodules=submodules,
             variables=_variables_from_list(d.get('variables', [])),
+            junction_geometry=validate_junction_policy(d.get('junction_geometry', 'estimate')),
         )
 
     @classmethod
@@ -1328,7 +1369,11 @@ def _emit_pdk_setup(spec: 'CircuitSpec', lines: list) -> None:
     _pdk_conf(spec.pdk)  # raises PDKRegistryError for an unknown pdk name
     lines.append('# --- PDK setup ---')
     lines.append('from silk import load_pdk')
-    lines.append(f'pdk = load_pdk({spec.pdk!r})')
+    from silk.elements._pdk_emission import validate_junction_policy
+
+    policy = validate_junction_policy(spec.junction_geometry)
+    arg = f', junction_geometry={policy!r}' if policy != 'estimate' else ''
+    lines.append(f'pdk = load_pdk({spec.pdk!r}{arg})')
     lines.append('')
 
 
@@ -1344,6 +1389,8 @@ def _fmt_value(v: Any) -> str:
     """
     if isinstance(v, dict) and 'variable' in v:
         return _var_ref_expr(v)
+    if isinstance(v, np.generic):
+        v = _actual_values(v, python_scalars=True)
     if isinstance(v, float):
         # Preserve exact existing literals; otherwise use 15-digit rounding.
         if v != 0 and (abs(v) < 1e-3 or abs(v) >= 1e6):
@@ -1412,6 +1459,9 @@ def _require_points(value: Any, context: str = 'points') -> str:
     refused. Silk owns the emitted call, so this is the only path 'points'
     takes into generated code; nothing from *value* is interpolated bare.
     """
+    original = value
+    if isinstance(value, np.generic):
+        value = _actual_values(value, python_scalars=True)
     if isinstance(value, int) and not isinstance(value, bool):
         parsed = value
     elif isinstance(value, str):
@@ -1419,12 +1469,12 @@ def _require_points(value: Any, context: str = 'points') -> str:
             parsed = _parse_si(value)
         except ValueError:
             raise ValueError(
-                f"{context} {value!r} must be an int or an SI string "
+                f"{context} {original!r} must be an int or an SI string "
                 f"parsing to a positive integer"
             ) from None
     else:
         raise ValueError(
-            f"{context} {value!r} must be an int or an SI string "
+            f"{context} {original!r} must be an int or an SI string "
             f"parsing to a positive integer"
         )
 
@@ -1439,7 +1489,7 @@ def _require_points(value: Any, context: str = 'points') -> str:
 
     if not finite or parsed <= 0 or int(parsed) != parsed:
         raise ValueError(
-            f"{context} {value!r} must be an int or an SI string "
+            f"{context} {original!r} must be an int or an SI string "
             f"parsing to a positive integer"
         )
     return str(int(parsed))
@@ -1464,6 +1514,8 @@ _RESERVED_VARIABLE_NAMES = frozenset({
 
 def _is_number(v: Any) -> bool:
     """A finite int or float, never a bool."""
+    if isinstance(v, np.generic):
+        v = _actual_values(v, python_scalars=True)
     return (isinstance(v, (int, float)) and not isinstance(v, bool)
             and math.isfinite(v))
 
@@ -1476,11 +1528,12 @@ def _var_ref_expr(ref: dict) -> str:
     never simplified (a scale of 1 still emits ``1.0 * w_in``).
     """
     if 'scale' in ref:
-        return f"{float(ref['scale'])!r} * {ref['variable']}"
+        scale = _actual_values(ref['scale'], python_scalars=True)
+        return f"{float(scale)!r} * {ref['variable']}"
     return ref['variable']
 
 
-def _validate_source_waveforms(src):
+def _validate_source_waveforms(src, check_fields=None):
     """Preserve omission and reject malformed authored source waveforms."""
     label = f'Source {src.instance!r}'
     if src.waveform is not None and src.pwl is not None:
@@ -1491,19 +1544,35 @@ def _validate_source_waveforms(src):
             raise ValueError(f'{label}: waveform must be a nonempty dict with a type.')
         if 'params' in wave and not isinstance(wave['params'], dict):
             raise ValueError(f'{label}: waveform params must be a dict.')
-        if 'params' in wave and set(wave) - {'type', 'params'}:
+        nested = 'params' in wave
+        mixed = nested and wave.keys() - {'type', 'params'}
+        if mixed and check_fields is None:
             raise ValueError(f"{label}: waveform dict mixes params and flat keywords; use one form.")
-        params = wave.get('params', {k: v for k, v in wave.items() if k != 'type'})
+        params = wave['params'] if nested else {k: v for k, v in wave.items() if k != 'type'}
         try:
             kind = require_python_identifier(_waveform_kind(wave['type']), 'source waveform kind')
-            for key in params:
-                require_python_identifier(key, 'source waveform parameter key')
+            if check_fields is None:
+                for key in params:
+                    require_python_identifier(key, 'source waveform parameter key')
             registry = _source_meta()['waveforms']
             if kind not in registry:
                 raise ValueError(f"unknown waveform type {wave['type']!r}")
             from silk.sources import waveforms
             import inspect
             signature = inspect.signature(getattr(waveforms, registry[kind]))
+        except (TypeError, ValueError) as error:
+            raise ValueError(f'{label}: waveform: {error}') from error
+        if check_fields is not None:
+            if mixed:
+                # Distinguish a stray field from two combined waveform forms.
+                check_fields(f'{label} waveform', wave,
+                             {'type', 'params', *signature.parameters})
+                raise ValueError(f"{label}: waveform dict mixes params and flat keywords; use one form.")
+            if nested:
+                check_fields(f'{label} waveform params', params, signature.parameters)
+            else:
+                check_fields(f'{label} waveform', wave, {'type', *signature.parameters})
+        try:
             signature.bind(**params)
             missing = [name for name, param in signature.parameters.items()
                        if param.default is waveforms.REQUIRED and name not in params]
@@ -1549,13 +1618,13 @@ def _value_slots(spec: 'CircuitSpec'):
 
 def _check_var_ref(ref: dict, where: str, declared: 'set[str]') -> str:
     """Check one reference object; return the variable name it names."""
-    unknown = sorted(str(k) for k in ref if k not in _VAR_REF_KEYS)
-    if unknown or 'variable' not in ref:
-        raise ValueError(
-            f"{where} must be a number or a variable reference "
-            f"{{'variable': <name>}} / {{'variable': <name>, 'scale': "
-            f"<number>}}, got {ref!r}"
-        )
+    expected = (
+        f"{where} must be a number or a variable reference "
+        f"{{'variable': <name>}} / {{'variable': <name>, 'scale': <number>}}"
+    )
+    _check_fields(expected, ref, _VAR_REF_KEYS)
+    if 'variable' not in ref:
+        raise ValueError(f"{expected}, got {ref!r}")
     name = ref['variable']
     if not isinstance(name, str) or name not in declared:
         raise ValueError(
@@ -1641,7 +1710,8 @@ def _emit_variables(spec: 'CircuitSpec', lines: list) -> None:
         return
     lines.append('# --- module variables ---')
     for var in spec.variables:
-        lines.append(f"{var.name} = Variable({var.name!r}, {var.value!r})")
+        value = _actual_values(var.value, python_scalars=True)
+        lines.append(f"{var.name} = Variable({var.name!r}, {value!r})")
     lines.append('')
 
 
@@ -1712,6 +1782,21 @@ def _require_source(sim: dict, kind: str) -> str:
     return src
 
 
+_SWEEP_DEFAULTS = dict(variation='dec', points=10, fstart=1,
+                       fstop=_DEFAULT_AC_FSTOP_HZ)
+_SIM_DEFAULTS = {
+    'transient': dict(step=_DEFAULT_TRAN_STEP_S, stop=_DEFAULT_TRAN_STOP_S),
+    'ac': _SWEEP_DEFAULTS,
+    'dc': dict(source=None, start=0, stop=1.8, step=0.01),
+    'noise': dict(output='vout', ref='0', source=None, **_SWEEP_DEFAULTS),
+    'op': {},
+}
+
+
+def _simulation_kind(sim):
+    return sim.get('type') or sim.get('kind', 'Transient')
+
+
 def _sim_code(sim: dict, receiver: str = 'ckt') -> str:
     """Generate the add_sim_type line from a simulation dict.
 
@@ -1723,42 +1808,43 @@ def _sim_code(sim: dict, receiver: str = 'ckt') -> str:
     (`'ckt'` for the circuit path, `'tb'` for the testbench generator).
     Raises ValueError if the simulation type is not supported.
     """
-    sim_type = sim.get('type') or sim.get('kind', 'Transient')
-    # Normalize to title case for comparison
-    sim_type_normalized = sim_type.capitalize() if isinstance(sim_type, str) else sim_type
+    sim_type = _simulation_kind(sim)
+    kind = sim_type.lower() if isinstance(sim_type, str) else sim_type
+    defaults = _SIM_DEFAULTS.get(kind, {}) if isinstance(kind, str) else {}
+    options = {name: sim.get(name, default) for name, default in defaults.items()}
 
-    if sim_type_normalized == 'Transient':
-        step = _fmt_value(sim.get('step', _DEFAULT_TRAN_STEP_S))
-        stop = _fmt_value(sim.get('stop', _DEFAULT_TRAN_STOP_S))
+    if kind == 'transient':
+        step = _fmt_value(options['step'])
+        stop = _fmt_value(options['stop'])
         return f"{receiver}.add_sim_type(analysis.Transient(step={step}, stop={stop}))"
 
-    if sim_type_normalized == 'Ac':
-        variation = repr(sim.get('variation', 'dec'))
-        points    = _require_points(sim.get('points', 10))
-        fstart    = _fmt_value(sim.get('fstart', 1))
-        fstop     = _fmt_value(sim.get('fstop', _DEFAULT_AC_FSTOP_HZ))
+    if kind == 'ac':
+        variation = repr(options['variation'])
+        points    = _require_points(options['points'])
+        fstart    = _fmt_value(options['fstart'])
+        fstop     = _fmt_value(options['fstop'])
         return f"{receiver}.add_sim_type(analysis.AC({variation}, {points}, {fstart}, {fstop}))"
 
-    if sim_type_normalized == 'Dc':
-        src   = repr(_require_source(sim, 'dc'))
-        start = _fmt_value(sim.get('start', 0))
-        stop  = _fmt_value(sim.get('stop', 1.8))
-        step  = _fmt_value(sim.get('step', 0.01))
+    if kind == 'dc':
+        src   = repr(_require_source(options, 'dc'))
+        start = _fmt_value(options['start'])
+        stop  = _fmt_value(options['stop'])
+        step  = _fmt_value(options['step'])
         return (f"{receiver}.add_sim_type(analysis.DC("
                 f"source={src}, start={start}, stop={stop}, step={step}))")
 
-    if sim_type_normalized == 'Noise':
-        out       = repr(sim.get('output', 'vout'))
-        ref       = repr(sim.get('ref', '0'))
-        source    = repr(_require_source(sim, 'noise'))
-        variation = repr(sim.get('variation', 'dec'))
-        points    = _require_points(sim.get('points', 10))
-        fstart    = _fmt_value(sim.get('fstart', 1))
-        fstop     = _fmt_value(sim.get('fstop', _DEFAULT_AC_FSTOP_HZ))
+    if kind == 'noise':
+        out       = repr(options['output'])
+        ref       = repr(options['ref'])
+        source    = repr(_require_source(options, 'noise'))
+        variation = repr(options['variation'])
+        points    = _require_points(options['points'])
+        fstart    = _fmt_value(options['fstart'])
+        fstop     = _fmt_value(options['fstop'])
         return (f"{receiver}.add_sim_type(analysis.Noise("
                 f"{out}, {ref}, {source}, {variation}, {points}, {fstart}, {fstop}))")
 
-    if sim_type_normalized == 'Op':
+    if kind == 'op':
         # No parameters (TASK-330.2): a bare operating-point request.
         return f"{receiver}.add_sim_type(analysis.Op())"
 
@@ -2177,6 +2263,11 @@ def _emit_submodule_instances(
         )
         alias = aliases[(sm.import_path, sm.module_var)]
         method = 'add_element' if sm.parameters else 'add_module'
+        parameters = {
+            key: _actual_values(value, python_scalars=True)
+            if isinstance(value, np.generic) else value
+            for key, value in (sm.parameters or {}).items()
+        }
         if sm.array is None:
             # Existing flat emission
             nets_literal = _format_submodule_nets_dict(
@@ -2187,7 +2278,7 @@ def _emit_submodule_instances(
                 f"nets={nets_literal}"
             )
             if sm.parameters:
-                call += f", parameters={sm.parameters!r}"
+                call += f", parameters={parameters!r}"
             call += ')'
             lines.append(call)
         else:
@@ -2213,7 +2304,7 @@ def _emit_submodule_instances(
                 f'nets={nets_literal}'
             )
             if sm.parameters:
-                call += f", parameters={sm.parameters!r}"
+                call += f", parameters={parameters!r}"
             call += ')'
             lines.append(call)
     lines.append('')
@@ -2240,6 +2331,8 @@ _PORTROLE_LITERAL = {
 
 def _bits_literal(bits) -> str:
     """Render an int, range, or slice as Python source."""
+    if isinstance(bits, np.generic):
+        bits = _actual_values(bits, python_scalars=True)
     if isinstance(bits, int):
         return str(bits)
     if isinstance(bits, range):
@@ -2306,6 +2399,12 @@ def _port_to_python(port, bindings) -> str:
     return f"Port({', '.join(parts)})"
 
 
+def _device_parameter_arg(key, value, source):
+    if key == 'as' and source == 'pdk':
+        return f"**{{'as': {_fmt_value(value)}}}"
+    return f"{require_python_identifier(key, 'device parameter key')}={_fmt_value(value)}"
+
+
 def _emit_per_copy_device(dev, lines, source, module_var):
     """Emit one wiring list and loop for a device or ideal element."""
     instance = require_python_identifier(dev.instance, "device instance name")
@@ -2317,7 +2416,7 @@ def _emit_per_copy_device(dev, lines, source, module_var):
                  else f'range({dev.array[0]}, {dev.array[1]})')
     name = f'{instance}[{{i}}]' if dev.naming == 'bracketed' else f'{instance}_{{i}}'
     factory = f'{source}.{dev_type}'
-    params = ', '.join(f"{require_python_identifier(k, 'device parameter key')}={_fmt_value(v)}"
+    params = ', '.join(_device_parameter_arg(k, v, source)
                        for k, v in dev.params.items())
     args = ', '.join(filter(None, [params, f'**{nets}']))
     lines.append(f'for i in {range_lit}: {module_var}.add({factory}(f{name!r}, {args}))')
@@ -2332,7 +2431,7 @@ def _device_call(dev: DeviceSpec, source: str) -> str:
         for k, v in dev.nets.items()
     )
     param_args = ', '.join(
-        f"{require_python_identifier(k, 'device parameter key')}={_fmt_value(v)}"
+        _device_parameter_arg(k, v, source)
         for k, v in dev.params.items()
     )
     all_args = ', '.join(filter(None, [net_args, param_args]))
@@ -2369,7 +2468,7 @@ def _device_array_call(dev: DeviceSpec, source: str) -> str:
 
     # Params are broadcast; no template support today.
     param_args = ', '.join(
-        f"{require_python_identifier(k, 'device parameter key')}={_fmt_value(v)}"
+        _device_parameter_arg(k, v, source)
         for k, v in dev.params.items()
     )
 
@@ -2636,6 +2735,23 @@ class Generator:
         """
         if isinstance(spec, dict):
             spec = CircuitSpec.from_dict(spec)
+        else:
+            collections = {}
+            for name in ('devices', 'ideal_elements', 'sources', 'submodules'):
+                entries = []
+                for entry in getattr(spec, name):
+                    instance = (entry.instance_name if isinstance(entry, SubmoduleSpec)
+                                else entry.instance)
+                    array = entry.array
+                    if isinstance(array, np.generic) or (
+                            isinstance(array, (list, tuple))
+                            and any(isinstance(bound, np.generic) for bound in array)):
+                        array, _ = _parse_array_and_naming(
+                            {'array': array}, f"{name} entry {instance!r}")
+                        entry = replace(entry, array=array)
+                    entries.append(entry)
+                collections[name] = entries
+            spec = replace(spec, **collections)
         _validate_identity_fields(spec)
         for entry in spec.ideal_elements:
             _validate_entry_type({'type': entry.type, 'instance': entry.instance},

@@ -20,7 +20,7 @@ from tests._env import needs_ngspice
                          ids=['NRZ', 'PAM4'])
 @pytest.mark.parametrize('tau_ui', [.1, .3])
 def test_real_rc_crossing_alignment_at_every_origin(tmp_path, levels, tau_ui, record_property):
-    """Regenerate the approved stimulus; no cached /tmp waveforms or band oracle.
+    """Regenerate the R/C stimulus for each case.
 
     Cropping changes the time average: check each full supplied record against
     independent public crossing extraction. Ideal R/C need no PDK models.
@@ -85,7 +85,7 @@ def test_real_rc_crossing_alignment_at_every_origin(tmp_path, levels, tau_ui, re
             np.testing.assert_array_equal(trace.x, sig.x[take] - start)
     record_property('absolute_centres_ui', centres)
     if tau_ui == .1:
-        # Owner-reviewed recorded-waveform observations, with tolerance for a
+        # Recorded waveform observations, with tolerance for a
         # fresh simulator run rather than requiring the temporary artifact.
         reference = .623878283641 if len(levels) == 2 else .628795868380
         assert abs((centres[0] - reference + .5) % 1 - .5) < 5e-4

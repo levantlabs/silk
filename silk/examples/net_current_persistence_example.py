@@ -2,8 +2,8 @@
 
 Run two characterizations with distinct test parameters and temperature/supply
 conditions at the tt corner. Store metrics, spec measurements and net currents.
-Rebuild the circuit, restore selected evidence and size wires without simulating
-again. Re-store one run's currents to show that superseded sets remain readable
+Rebuild the circuit, restore selected evidence and estimate wire capacitance
+without simulating again. Re-store one run's currents to show that superseded sets remain readable
 by ID. An edited circuit demonstrates an evidence mismatch.
 
 A characterization profile identifies the registered test, its owner and its
@@ -34,10 +34,6 @@ from silk.examples import example_output_dir
 
 pdk = load_pdk('sky130')
 
-# met1 constants for wire sizing (j_max in A/µm, widths in µm), from the
-# PDK manifest's routing section.
-MET1 = RoutingModel.from_pdk(pdk)
-
 # Shared spec declarations let a rebuild match the stored circuit version.
 SPEC_NOMINAL = dict(
     name='Output stays below VDD (nominal)', metric_name='vout_headroom_v',
@@ -55,7 +51,7 @@ SPEC_HOT = dict(
 def build_current_sink(load_ohm=560.0, db_path=None):
     """Build a two-leg NMOS mirror sinking current through Rload.
 
-    The internal out net has measurable pin currents for wire sizing.
+    The internal out net has measurable pin currents for the restore check.
     Specs are registered separately by each characterization test.
     """
     blk = Module('PDK_skywater130', example_output_dir(), 'sink.cir',
@@ -147,25 +143,21 @@ def run_and_store(dut, test, db_path, *, test_name, parameters, temperature,
 
 
 # --------------------------------------------------------------------------- #
-# Step 2 — a later sizing session: no simulation
+# Step 2 — a later estimation session without simulation
 # --------------------------------------------------------------------------- #
-def size_wires(module):
-    """Hand the module to the layout estimator and read the widths it computed
-    from each net's current.
+def estimate_widths(module):
+    """Return estimated widths grouped by whether net peak current is available.
 
-    Returns (sized, unsized). The estimator sizes a net from its
-    ``peak_current``; a **port net** (VDD/VSS) has none — a port's
-    boundary current is not one of its pins — so it stays at min-width instead
-    of being sized from a partial sum that would under-size the rail. Rails need
-    a KCL-boundary calculation from their annotated pin currents.
+    The sourced model uses minimum width for both groups. Restored currents
+    remain available as separate evidence.
     """
-    estimate_layout(module, MET1)
-    sized, unsized = {}, {}
+    estimate_layout(module, RoutingModel.from_pdk(module.pdk_details), return_net='VSS')
+    annotated, unannotated = {}, {}
     for name, net in sorted(module.net_dict.items()):
         if net.estimated_width is None:
             continue
-        (sized if net.peak_current is not None else unsized)[name] = net.estimated_width
-    return sized, unsized
+        (annotated if net.peak_current is not None else unannotated)[name] = net.estimated_width
+    return annotated, unannotated
 
 
 def main():
@@ -261,9 +253,9 @@ def main():
               f'back: origin={old_origin[:8]}…, {len(old_rows)} rows')
 
     # ----------------------------------------------------------------- #
-    # Later sizing session — rebuild fresh, never simulated, restore, size
+    # Rebuild a fresh circuit, restore measurements and estimate layout
     # ----------------------------------------------------------------- #
-    print('\n== Later sizing session — rebuild, restore, size wires ==\n')
+    print('\n== Later estimation session — rebuild and restore ==\n')
     fresh = build_current_sink(db_path=db_path)      # never simulated
     # Match the stored spec declarations before resolving the rebuilt version.
     fresh.declare_spec(SPEC_NOMINAL['name'], SPEC_NOMINAL['metric_name'],
@@ -285,12 +277,13 @@ def main():
         'restore selects the CURRENT set, never a superseded one'
     )
 
-    sized, unsized = size_wires(fresh)
-    for name, width in sized.items():
+    annotated, unannotated = estimate_widths(fresh)
+    for name, width in annotated.items():
         print(f'  {name:<6} carries {fresh.net_dict[name].peak_current * 1e3:6.3f} mA'
-              f'  ->  needs {width:.3f} µm on met1')
-    if unsized:
-        print(f'  Port nets held at min-width: {", ".join(unsized)} '
+              f'  |  estimated width {width:.3f} µm on met1')
+    print('  The sourced met1 model uses minimum width for every net.')
+    if unannotated:
+        print(f'  Port nets at minimum width: {", ".join(unannotated)} '
               '(a port has no net-level current by design).')
     fresh.close()
 

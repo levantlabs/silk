@@ -241,3 +241,117 @@ class TestParamDescriptor:
         assert mv.name == 'w_p'
         assert mv.value == 2.0
         assert mv.bounds == (0.42, 20.0)
+
+
+@pytest.mark.parametrize('accessor', [True, False])
+def test_allowed_device_variable_domain(tmp_path, accessor):
+    from tests.test_load_pdk import private_allowed_pdk
+
+    device = private_allowed_pdk(tmp_path).private_step
+
+    def variable(**kwargs):
+        if accessor:
+            return device.l.variable(name='length', **kwargs)
+        return device.variable('l', name='length', **kwargs)
+
+    var = variable()
+    assert var.var_type == 'categorical'
+    assert var.value is None
+    assert var.bounds == (pytest.approx(.02), None)
+    assert var.categories == pytest.approx([.02, .024, .036])
+    var = variable(categories=[.036, .024 * (1 + 5e-10), .02],
+                   bounds=(.023, .037), value=.036)
+    assert var.categories == pytest.approx([.036, .024])
+    assert var.value == .036
+
+    for kwargs in ({'categories': []}, {'categories': [.022]},
+                   {'bounds': (.025, .035)}, {'value': .022},
+                   {'bounds': (.023, .037), 'value': .02},
+                   {'var_type': 'integer'}, {'resolution': .001}, {'scale': 'log'}):
+        with pytest.raises(ValueError):
+            variable(**kwargs)
+
+
+@pytest.mark.parametrize('accessor', [True, False])
+@pytest.mark.parametrize('number_type', ['decimal', 'float16', 'float32'])
+def test_allowed_device_variable_numeric_inputs(tmp_path, accessor, number_type):
+    from decimal import Decimal
+
+    import numpy as np
+    from tests.test_load_pdk import private_allowed_pdk
+
+    number = Decimal if number_type == 'decimal' else getattr(np, number_type)
+    device = private_allowed_pdk(tmp_path).private_step
+
+    def variable(**kwargs):
+        if accessor:
+            return device.l.variable(name='length', **kwargs)
+        return device.variable('l', name='length', **kwargs)
+
+    value = number('0.024')
+    var = variable(value=value, categories=[value, number('0.036')])
+    assert var.value == pytest.approx(.024)
+    assert var.categories == pytest.approx([.024, .036])
+    for invalid in (number('0.022'), number('NaN'), number('Infinity'), True, np.bool_(True)):
+        with pytest.raises(ValueError, match='initial value'):
+            variable(value=invalid)
+        with pytest.raises(ValueError, match='categories'):
+            variable(categories=[value, invalid])
+
+
+@pytest.mark.parametrize('accessor', [False, True])
+@pytest.mark.parametrize('native,user,unit', [
+    ('base', 'u', 1e-6),
+    ('base', 'si', 1.0),
+    ('base', 'pdk', 1.0),
+    ('u', 'u', 1e-6),
+    ('u', 'si', 1.0),
+])
+def test_continuous_device_variable_uses_author_units(tmp_path, accessor, native, user, unit):
+    from silk.exceptions import CircuitError
+    from silk.pdk.basepdk import BasePDK
+
+    native_unit = 1.0 if native == 'base' else 1e-6
+    lo, hi, res = (x / native_unit for x in (2e-8, 8e-8, 2e-9))
+    catalog = tmp_path / 'devices.yaml'
+    catalog.write_text(f'''bounded_mos:
+  PDKDevice: bounded_mos
+  pinList: {{d: drain, g: gate, s: source, b: bulk}}
+  paramList:
+    l: {{pdk_unit: {native}, minval: {lo}, maxval: {hi}, resolution: {res}, default: {4e-8 / native_unit}}}
+''')
+    device = BasePDK(
+        str(catalog), library_location='/absent/models.lib', user_units=user,
+    ).bounded_mos
+    build = device.l.variable if accessor else lambda **kwargs: device.variable('l', **kwargs)
+
+    variable = build(name='length')
+    assert variable.bounds == pytest.approx((2e-8 / unit, 8e-8 / unit))
+    assert variable.resolution == pytest.approx(2e-9 / unit, abs=0)
+
+    value = 4e-8 / unit
+    variable = build(name='length', value=value)
+    assert variable.value == pytest.approx(value, abs=0)
+    assert variable.validate(value)
+    with pytest.warns(UserWarning):
+        variable.value = 4.07e-8 / unit
+    assert variable.value == pytest.approx(value, abs=0)
+    for bad in (1e-8 / unit, 9e-8 / unit):
+        with pytest.raises(ValueError, match='length'):
+            variable.value = bad
+        assert variable.value == pytest.approx(value, abs=0)
+
+    constraint = device._param_constraints['l']
+    assert (
+        float(constraint.minval), float(constraint.maxval), float(constraint.resolution),
+    ) == pytest.approx((lo, hi, res), abs=0)
+    pins = dict(d='d', g='g', s='0', b='0')
+    assert device('M1', **pins, l=variable).to_spice() == device('M1', **pins, l=value).to_spice()
+    with pytest.raises(CircuitError):
+        device('bad', **pins, l=9e-8 / unit).to_spice()
+
+    bounds = (3e-8 / unit, 7e-8 / unit)
+    resolution = 1e-9 / unit
+    override = build(name='length', value=value, bounds=bounds, resolution=resolution)
+    assert override.bounds == bounds
+    assert override.resolution == resolution

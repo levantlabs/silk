@@ -677,6 +677,9 @@ class EVMResult:
     fitted_gain: Optional[complex] = None
 
 
+_EVM_INPUT_READERS = {'i_sig': np.asarray, 'q_sig': np.asarray}
+
+
 @metric(domain='tran', outputs={'evm_percent': '%'},
         param_units={'symbol_period': 's', 'tstart': 's'})
 def evm_constellation(i_sig: Transient, q_sig: Transient, *,
@@ -932,8 +935,8 @@ def evm_constellation(i_sig: Transient, q_sig: Transient, *,
                 f'be one of ideal_points'
             )
     sample_times = span.times(n_symbols, count_name='n_symbols')
-    i_vals = i_axis.interp(sample_times, i_sig.y)
-    q_vals = q_axis.interp(sample_times, q_sig.y)
+    i_vals = i_axis.interp(sample_times, _EVM_INPUT_READERS['i_sig'](i_sig.y))
+    q_vals = q_axis.interp(sample_times, _EVM_INPUT_READERS['q_sig'](q_sig.y))
     if _any_nan(i_vals) or _any_nan(q_vals):
         details = {}
         for name, sig, values in (('i', i_sig, i_vals), ('q', q_sig, q_vals)):
@@ -1017,7 +1020,8 @@ def _evm_against_fitted_grid(received: np.ndarray, grid: np.ndarray,
 
 
 @metric(domain='tran', unit='%',
-        param_units={'symbol_period': 's', 'tstart': 's'})
+        param_units={'symbol_period': 's', 'tstart': 's'},
+        complex_readers=_EVM_INPUT_READERS)
 def evm_percent(i_sig: Transient, q_sig: Transient, *,
                 symbol_period: float, modulation: Modulation,
                 tstart: Optional[float] = None,

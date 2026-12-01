@@ -1,6 +1,6 @@
 """TASK-365: rise_time, fall_time and slew_rate share one edge core.
 
-Owner rulings 2026-10-01: (1) the caller may state the settled
+(1) The caller may state the settled
 ``initial``/``final`` levels the 10/90 points are based on (blank = the
 observed min/max, the pre-TASK-365 result); (2) any edge, not only the
 first: ``n=k`` the k-th, ``n=-k`` the k-th from the end, inside a

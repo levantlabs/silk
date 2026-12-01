@@ -216,6 +216,8 @@ class _CanonicalInputs:
     fanout: int
     classification: Optional[object]
     length: float   # statistical length in um (computed from wirelength model)
+    avg_current: Optional[float] = None
+    rms_current: Optional[float] = None
 
 
 def compute_canonical_inputs(
@@ -235,9 +237,11 @@ def compute_canonical_inputs(
     """
     from silk.layout.wirelength_model import estimate_net_length
 
-    # Peak current: max of non-None values
-    currents = [n.peak_current for n in members if n.peak_current is not None]
-    canonical_current = max(currents) if currents else None
+    def maximum(attribute):
+        values = (getattr(net, attribute, None) for net in members)
+        return max((value for value in values if value is not None), default=None)
+
+    canonical_current = maximum('peak_current')
     if canonical_current is None:
         for net in members:
             warnings.append(LayoutWarning(
@@ -270,4 +274,6 @@ def compute_canonical_inputs(
         fanout=canonical_fanout,
         classification=canonical_classification,
         length=canonical_length,
+        avg_current=maximum('avg_current'),
+        rms_current=maximum('rms_current'),
     )

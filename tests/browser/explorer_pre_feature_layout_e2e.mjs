@@ -1,4 +1,4 @@
-// TASK-319, reviewer decision (c): a saved layout's kind-section open/closed
+// TASK-319: a saved layout's kind-section open/closed
 // state lives in its OWN 'sections' field, never in 'expanded'. A layout
 // saved before this feature existed has 'expanded' but no 'sections' key at
 // all -- that absence must apply the KIND_SECTIONS defaults (Voltages open,

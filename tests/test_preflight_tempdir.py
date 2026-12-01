@@ -3,10 +3,13 @@ the log its message names on failure. A stub script stands in for ngspice, so
 no simulator or PDK is needed."""
 import os
 import stat
+import subprocess
 import tempfile
+from pathlib import Path
 
 import pytest
 
+from silk import load_pdk
 from silk.circuit.spice_netlister import PySpiceNetlister
 
 _STUB = """#!/bin/sh
@@ -56,3 +59,24 @@ def test_nonzero_exit_keeps_the_named_log(tmp_path, monkeypatch):
     assert result.available is False
     assert 'exited 3' in result.reason
     assert os.path.isfile(result.log_path)
+
+
+@pytest.mark.parametrize(('pdk_name', 'has_osdi'), [('asap7', True), ('sky130', False)])
+def test_preflight_loads_osdi_before_op(tmp_path, monkeypatch, pdk_name, has_osdi):
+    pdk = load_pdk(pdk_name, pdk_root=tmp_path / 'absent')
+    assert bool(pdk.osdi_files) == has_osdi
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
+
+    def run(args, **kwargs):
+        lines = Path(args[-1]).read_text().splitlines()
+        control = lines.index('.control')
+        op = lines.index('op')
+        assert lines[control + 1:op] == [f'pre_osdi {path}' for path in pdk.osdi_files]
+        assert not any(line.startswith('pre_osdi ') for line in lines[:control])
+        Path(args[3]).write_text('@n.xm1.n1[gm] = 1e-3\n')
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    result = PySpiceNetlister(pdk)._ngspice_param_preflight_uncached(
+        'ngspice', 'tt', 'test_model', 'gm', 'n', 'n1')
+    assert result.available

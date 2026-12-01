@@ -4,7 +4,7 @@ import pickle
 from dataclasses import dataclass, field
 from typing import Optional
 
-from silk.utils._utils import _render_param, render_pdk_device_line
+from silk.utils._utils import _python_scalar, _render_param, render_pdk_device_line
 from silk.elements.base import (
     AnalogElement, _PIN_UNSET, _validate_pin_value, param_context,
 )
@@ -99,19 +99,24 @@ class ParamAccessor:
             Nominal / initial value.
         **kwargs
             Forwarded to :class:`~silk.circuit.variable.Variable`.
-            Caller-supplied ``bounds`` and ``resolution`` override PDK values.
+            Inferred bounds and resolution use the selected author units.
+            Caller-supplied values override them.
         """
+        rules = getattr(self._cls, '_emission_spec', {}).get('paramList', {})
+        if 'allowed' in rules.get(self._param, {}):
+            return self._cls.variable(self._param, name=name, value=value, **kwargs)
         from silk.circuit.variable import Variable
         _name = name
         c = self._constraint
+        scale = getattr(self._cls, '_param_scales', {}).get(self._param, 1.0)
         if 'bounds' not in kwargs:
             # Shared derivation with AnalogElement.variable() — '-1' means an
             # unbounded end, and a None end must be handled by the variable
             # (validate/clip are None-safe), never crash it.
-            kwargs['bounds'] = AnalogElement._constraint_bounds(c)
+            kwargs['bounds'] = AnalogElement._constraint_bounds(c, scale)
         if 'resolution' not in kwargs and c is not None and c.resolution is not None:
             try:
-                kwargs['resolution'] = float(c.resolution)
+                kwargs['resolution'] = float(c.resolution) / scale
             except (ValueError, TypeError):
                 pass
         return Variable(_name, value=value, **kwargs)
@@ -311,7 +316,7 @@ def _apply_aliases(cls_name: str, kwargs: dict, alias_map: dict, kind_word: str)
 # `type(self)` at call time and falls back to plain, identity-based
 # reconstruction for anything not living in this module.
 
-#: {(device_type_name, sorted param_scales items): class}, process-local.
+#: {(base class, sorted param_scales items): class}, process-local.
 #: Keeps a single rebuilt class per distinct scale set instead of minting a
 #: new subclass on every unpickle, so repeated round-trips of instances
 #: from the same load share one class object (and one another's
@@ -329,24 +334,22 @@ def _rebuild_factory_element(device_type_name, param_scales, state=None):
     legitimately differ between two loads of the same PDK) — see the note
     above.
     """
-    import sys
-    cache_key = (device_type_name, tuple(sorted(param_scales.items())))
-    cls = _rebuilt_class_cache.get(cache_key)
-    if cls is None:
-        try:
-            base_cls = sys.modules[__name__].__dict__[device_type_name]
-        except KeyError:
-            raise pickle.PicklingError(
-                f"cannot unpickle {device_type_name!r}: no class registered "
-                f"in {__name__} in this process — the PDK or element module "
-                f"that defines it was never imported here"
-            ) from None
-        if dict(base_cls._param_scales) == param_scales:
-            cls = base_cls
-        else:
+    try:
+        base_cls = globals()[device_type_name]
+    except KeyError:
+        raise pickle.PicklingError(
+            f"cannot unpickle {device_type_name!r}: no class registered "
+            f"in {__name__} in this process — the PDK or element module "
+            f"that defines it was never imported here"
+        ) from None
+    cls = base_cls
+    if base_cls._param_scales != param_scales:
+        cache_key = (base_cls, tuple(sorted(param_scales.items())))
+        cls = _rebuilt_class_cache.get(cache_key)
+        if cls is None:
             cls = type(base_cls.__name__, (base_cls,),
                        {'_param_scales': dict(param_scales)})
-        _rebuilt_class_cache[cache_key] = cls
+            _rebuilt_class_cache[cache_key] = cls
     obj = cls.__new__(cls)
     if state is not None:
         obj.__dict__.update(state)
@@ -365,6 +368,9 @@ def _rebuild_plain_element(cls, state=None):
 def _factory_element_reduce(self):
     from silk.circuit.object_holders import detached_state
     state = detached_state(self)
+    for field in ('_op_internal_name', '_op_aliases'):
+        if isinstance(state.get(field), dict):
+            state[field] = dict(state[field])
     cls = type(self)
     if cls.__module__ == __name__:
         return (_rebuild_factory_element,
@@ -377,7 +383,8 @@ def _factory_element_reduce(self):
 # ---------------------------------------------------------------------------
 
 def make_device_class(device_name: str, spec: dict, is_pdk: bool = True,
-                      param_scales: dict = None):
+                      param_scales: dict = None, *, junction_geometry='estimate',
+                      _emission_spec=None):
     """Create a Python class for a device from its YAML spec.
 
     Parameters
@@ -389,6 +396,10 @@ def make_device_class(device_name: str, spec: dict, is_pdk: bool = True,
     is_pdk : bool
         ``True`` for PDK devices (default SPICE prefix ``XM``),
         ``False`` for ideal elements (prefix from YAML ``spice_prefix``).
+    junction_geometry : {'estimate', 'pdk_default'}, optional
+        Estimate supported junction geometry from catalog coefficients
+        (default) or leave omitted junction parameters to the PDK. Explicit
+        values take precedence under either policy.
 
     Returns
     -------
@@ -399,8 +410,13 @@ def make_device_class(device_name: str, spec: dict, is_pdk: bool = True,
     pin_names         = _build_pin_names(spec)
     pin_descriptions  = _build_pin_descriptions(spec)
     param_constraints = _build_constraints(spec)
-    from silk.elements._pdk_emission import validate_emission_spec
-    emission_spec = validate_emission_spec(device_name, spec)
+    emission_spec = _emission_spec
+    if emission_spec is None:
+        from silk.elements._pdk_emission import validate_emission_spec
+        emission_spec = validate_emission_spec(device_name, spec)
+    junction_outputs = emission_spec.get('junction_outputs', ())
+    for output in junction_outputs:
+        param_constraints[output].default = None
     param_names       = tuple(param_constraints.keys())
     param_defaults    = {p: c.default for p, c in param_constraints.items()}
     # Alternate spellings for a pin or parameter name (e.g. 'pos' -> 'p',
@@ -412,19 +428,15 @@ def make_device_class(device_name: str, spec: dict, is_pdk: bool = True,
     param_aliases     = dict(spec.get('paramAliases') or {})
     pdk_device_str    = spec.get('PDKDevice', '')
     category          = spec.get('category', '')
-    # Per-device op-point declaration (TASK-330.3 gate finding), read from
+    # Per-device operating-point declaration (TASK-330.3), read from
     # the SAME dict PDKDevice.from_dict parses for the add_element path, so
-    # the two families can never disagree about a model. Undeclared (either
-    # key absent) means None/None -- save_device_params skips this device
-    # entirely rather than guessing.
+    # the two families can never disagree about a model.
     _op_params_raw    = spec.get('op_params')
     op_params_tuple   = tuple(_op_params_raw) if _op_params_raw else None
     op_internal_name  = spec.get('op_internal_name')
-    if op_internal_name is not None:
-        op_internal_name = str(op_internal_name)
-    if not op_params_tuple or not op_internal_name:
-        op_params_tuple = None
-        op_internal_name = None
+    if isinstance(op_internal_name, dict):
+        op_internal_name = dict(op_internal_name)
+    op_aliases = dict(spec.get('op_aliases') or {})
     # Third per-device declaration alongside the pair above (TASK-330.4):
     # channel polarity ('n'/'p'), also read from the same dict, also
     # validated once at PDKDevice.from_dict time (never re-validated here).
@@ -432,13 +444,11 @@ def make_device_class(device_name: str, spec: dict, is_pdk: bool = True,
     if polarity is not None:
         polarity = str(polarity).lower()
     # Fourth per-device declaration (TASK-330.5): which simulator backends
-    # this device's op-point addressing has been verified on by a real run,
-    # paired with op_params/op_internal_name exactly like those two are
-    # paired with each other -- see PDKDevice.op_backends. Also read from
-    # the same dict, also validated once at PDKDevice.from_dict time.
+    # this device's op-point addressing has been verified on by a real run.
+    # Also read from the same dict and validated at PDKDevice.from_dict time.
     _op_backends_raw  = spec.get('op_backends')
     op_backends_tuple = tuple(_op_backends_raw) if _op_backends_raw else None
-    if not op_params_tuple or not op_internal_name or not op_backends_tuple:
+    if not op_internal_name or not op_backends_tuple or not (op_params_tuple or op_aliases):
         op_params_tuple   = None
         op_internal_name  = None
         op_backends_tuple = None
@@ -449,12 +459,24 @@ def make_device_class(device_name: str, spec: dict, is_pdk: bool = True,
     # Default prefix: XM for PDK subcircuit devices, from YAML for ideal
     spice_prefix      = spec.get('spice_prefix', 'XM' if is_pdk else 'X')
 
+    has_allowed = any('allowed' in rule for rule in emission_spec['paramList'].values())
+
     # ------------------------------------------------------------------
     # __init__ for the generated class
     # ------------------------------------------------------------------
 
     def __init__(self, name, **kwargs):
         AnalogElement.__init__(self, name)
+        self._op_params = op_params_tuple
+        self._op_internal_name = (dict(op_internal_name)
+                                  if isinstance(op_internal_name, dict) else op_internal_name)
+        self._op_backends = op_backends_tuple
+        self._op_aliases = dict(op_aliases)
+        self._polarity = polarity
+        if emission_spec.get('junctionGeometry'):
+            self._junction_geometry = junction_geometry
+        if has_allowed or emission_spec.get('junctionGeometry') or emission_spec.get('mos_derived'):
+            self._emission_spec = emission_spec
 
         # Resolve alias spellings ('pos'/'neg', 'resistance'/'res', ...) to
         # their canonical pin/parameter name before either resolution loop
@@ -490,6 +512,8 @@ def make_device_class(device_name: str, spec: dict, is_pdk: bool = True,
                 self.params[p] = refuse_line_breaks(
                     kwargs.pop(p), who=param_context(self, p))
                 self._caller_supplied.add(p)
+            elif p in junction_outputs:
+                continue
             elif constraint.default is not None:
                 if not emission_spec['paramList'].get(p, {}).get('emit_if_supplied'):
                     self.params[p] = constraint.default
@@ -542,23 +566,30 @@ def make_device_class(device_name: str, spec: dict, is_pdk: bool = True,
         # legacy add_element path keeps its historical warn-and-proceed
         # behavior via ParameterConstraint.validate_value.)
         if pdk_dev:
+            emission = self._emission_spec
+            params = (emission['paramList'] if emission.get('junction_outputs')
+                      else self.__class__._param_names)
             from silk.elements._pdk_emission import (
                 validate_strict, refuse_derived_inputs, validate_required_parameters)
-            refuse_derived_inputs(set(self.params) | vars(self).keys(), emission_spec, self.name)
-            validate_required_parameters(self.params, emission_spec, self.name)
+            refuse_derived_inputs(set(self.params) | vars(self).keys(), emission, self.name)
+            validate_required_parameters(self.params, emission, self.name)
+            rules = emission['paramList']
             for p, value in self.params.items():
-                validate_strict(value, p, emission_spec['paramList'].get(p, {}), self.name)
+                rule = rules.get(p, {})
+                if 'allowed' not in rule:
+                    validate_strict(value, p, rule, self.name)
             problems = []
             constraints = getattr(self.__class__, '_param_constraints', {}) or {}
-            for p in self.__class__._param_names:
-                if p not in supplied or p not in self.params:
+            for p in params:
+                if p not in supplied or p not in self.params or p in emission.get('junction_outputs', ()):
                     continue
                 c = constraints.get(p)
-                if c is None:
+                if c is None or 'allowed' in rules.get(p, {}):
                     continue
                 val = self.params[p]
                 if hasattr(val, 'value'):        # Variable duck-type
                     val = val.value
+                val = _python_scalar(val)
                 if not isinstance(val, (int, float)) or isinstance(val, bool):
                     continue
                 msg = c.violation(val * scales.get(p, 1.0), p)
@@ -578,8 +609,8 @@ def make_device_class(device_name: str, spec: dict, is_pdk: bool = True,
             return render_pdk_device_line(
                 prefix, self.name, nets, pdk_dev,
                 [(p, self.params[p], scales.get(p, 1.0) if p in supplied else 1.0)
-                 for p in self.__class__._param_names if p in self.params],
-                derived_params=emission_spec['derivedParams'])
+                 for p in params if p in self.params],
+                derived_params=emission['derivedParams'], device=self)
         from silk.circuit.emitted_names import emitted_component
         from silk.utils.deck_text import card_text
         instance = (card_text(prefix, who=f'{self.name!r} SPICE prefix')
@@ -624,6 +655,7 @@ def make_device_class(device_name: str, spec: dict, is_pdk: bool = True,
         '_op_internal_name':   op_internal_name,
         '_polarity':           polarity,
         '_op_backends':        op_backends_tuple,
+        '_op_aliases':         op_aliases,
         '_source_class':       source_class,
         '_device_type_name':   device_name,
         '_is_pdk_device':      is_pdk,

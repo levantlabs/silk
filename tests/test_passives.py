@@ -355,3 +355,37 @@ class TestGeneratePassives:
         assert 'Rr1 out gnd 1k' in result
         assert 'Cc1 vdd gnd 100p' in result
         assert 'Ll1 a b 1u' in result
+
+
+@pytest.mark.parametrize('cls, alias', [
+    (Resistor, 'resistance'), (Capacitor, 'capacitance'), (Inductor, 'inductance'),
+])
+@pytest.mark.parametrize('dtype', ['float16', 'float32', 'float64', 'int32', 'uint64', 'bool_'])
+def test_deprecated_passive_numpy_scalar_values(cls, alias, dtype):
+    import numpy as np
+
+    scalar = getattr(np, dtype)
+    initial = scalar(1)
+    with pytest.warns(DeprecationWarning):
+        element = cls('one', 'a', '0', initial)
+    assert getattr(element, alias) is initial
+    replacement = scalar(0)
+    setattr(element, alias, replacement)
+    assert element.value is replacement
+    assert element.to_spice().strip().endswith(' 0')
+
+
+@pytest.mark.parametrize('kind', ['object', 'array', 'list', 'variable'])
+def test_deprecated_passive_keeps_unsupported_value_policy(kind):
+    import numpy as np
+
+    from silk.circuit.variable import Variable
+
+    value = {'object': object(), 'array': np.array(1), 'list': [1],
+             'variable': Variable('resistance', 1)}[kind]
+    with pytest.warns(DeprecationWarning), pytest.raises(TypeError):
+        Resistor('one', 'a', '0', value)
+    with pytest.warns(DeprecationWarning):
+        element = Resistor('one', 'a', '0', 1)
+    with pytest.raises(TypeError):
+        element.resistance = value

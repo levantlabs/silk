@@ -1,0 +1,170 @@
+version: 1
+stack: sky130A
+units: {length: um, capacitance: fF, resistance: ohm, current: A}
+order: [li1, met1, met2, met3, met4, met5]
+default_layer: met1
+sources:
+  nominal_extract:
+    reference: libs.tech/magic/sky130A.tech (DRC widths and nominal extraction)
+    revision: open_pdks c6d73a35f524070e85faff4a6a9eef49553ebc2b sha256:31287ea98453d1a4a0fe9e18f8e2a9a0aa411bea3e5eae9db3dd5e450bcd57c0
+  nominal_current:
+    # The LEF states "Tj = 90oC" and gives no lifetime or failure criterion.
+    reference: libs.ref/sky130_fd_sc_hd/techlef/sky130_fd_sc_hd__nom.tlef, met1-met5
+    revision: sha256:5de46c6f7c2cf82599b93d30a6459465f770f63c85b36182c672782219938519
+layers:
+  li1:
+    # Width source: nominal_extract, DRC li.1.
+    # sky130_fd_pr.tlef line 64: "DCCURRENTDENSITY AVERAGE (no limit on this layer)".
+    min_width: 0.17
+    sheet_resistance: {value: 12.8, source: nominal_extract}
+    substrate: {area: 0.03699, fringe: 0.0407, source: nominal_extract}
+  met1:
+    # Width source: nominal_extract, DRC met1.1.
+    min_width: 0.14
+    sheet_resistance: {value: 0.125, source: nominal_extract}
+    substrate: {area: 0.02578, fringe: 0.04057, source: nominal_extract}
+    current_limits:
+      - statistic: average
+        measure: annotated
+        value: 0.0028
+        unit: A/um
+        temperature: {relation: exact, celsius: 90}
+        direction: unidirectional
+        width: {min: 0.14, max: null}
+        source: nominal_current
+      - statistic: rms
+        measure: annotated
+        value: 0.0061
+        unit: A/um
+        temperature: {relation: exact, celsius: 90}
+        direction: null
+        width: {min: 0.14, max: null}
+        source: nominal_current
+  met2:
+    # Width source: nominal_extract, DRC met2.1.
+    min_width: 0.14
+    sheet_resistance: {value: 0.125, source: nominal_extract}
+    substrate: {area: 0.0175, fringe: 0.03776, source: nominal_extract}
+    # Current source: nominal_current, lines 165-166.
+    current_limits:
+      - statistic: average
+        measure: annotated
+        value: 0.0028
+        unit: A/um
+        temperature: {relation: exact, celsius: 90}
+        direction: unidirectional
+        width: {min: 0.14, max: null}
+        source: nominal_current
+      - statistic: rms
+        measure: annotated
+        value: 0.0061
+        unit: A/um
+        temperature: {relation: exact, celsius: 90}
+        direction: null
+        width: {min: 0.14, max: null}
+        source: nominal_current
+  met3:
+    # Width source: nominal_extract, DRC met3.1.
+    min_width: 0.3
+    sheet_resistance: {value: 0.047, source: nominal_extract}
+    substrate: {area: 0.01237, fringe: 0.04099, source: nominal_extract}
+    # Current source: nominal_current, lines 207-208.
+    current_limits:
+      - statistic: average
+        measure: annotated
+        value: 0.0068
+        unit: A/um
+        temperature: {relation: exact, celsius: 90}
+        direction: unidirectional
+        width: {min: 0.3, max: null}
+        source: nominal_current
+      - statistic: rms
+        measure: annotated
+        value: 0.0149
+        unit: A/um
+        temperature: {relation: exact, celsius: 90}
+        direction: null
+        width: {min: 0.3, max: null}
+        source: nominal_current
+  met4:
+    # Width source: nominal_extract, DRC met4.1.
+    min_width: 0.3
+    sheet_resistance: {value: 0.047, source: nominal_extract}
+    substrate: {area: 0.00842, fringe: 0.03668, source: nominal_extract}
+    # Current source: nominal_current, lines 249-250.
+    current_limits:
+      - statistic: average
+        measure: annotated
+        value: 0.0068
+        unit: A/um
+        temperature: {relation: exact, celsius: 90}
+        direction: unidirectional
+        width: {min: 0.3, max: null}
+        source: nominal_current
+      - statistic: rms
+        measure: annotated
+        value: 0.0149
+        unit: A/um
+        temperature: {relation: exact, celsius: 90}
+        direction: null
+        width: {min: 0.3, max: null}
+        source: nominal_current
+  met5:
+    # Width source: nominal_extract, DRC met5.1.
+    min_width: 1.6
+    sheet_resistance: {value: 0.029, source: nominal_extract}
+    substrate: {area: 0.00632, fringe: 0.03885, source: nominal_extract}
+    # Current source: nominal_current, lines 291-292.
+    current_limits:
+      - statistic: average
+        measure: annotated
+        value: 0.01017
+        unit: A/um
+        temperature: {relation: exact, celsius: 90}
+        direction: unidirectional
+        width: {min: 1.6, max: null}
+        source: nominal_current
+      - statistic: rms
+        measure: annotated
+        value: 0.02234
+        unit: A/um
+        temperature: {relation: exact, celsius: 90}
+        direction: null
+        width: {min: 1.6, max: null}
+        source: nominal_current
+interlayer:
+  - lower: li1
+    upper: met1
+    area: 0.11420
+    fringe_lower_wire: 0.03470
+    fringe_upper_wire: 0.05950
+    source: nominal_extract
+    geometry: narrow_wire_facing_broad_conductor
+  - lower: met1
+    upper: met2
+    area: 0.13386
+    fringe_lower_wire: 0.04819
+    fringe_upper_wire: 0.06705
+    source: nominal_extract
+    geometry: narrow_wire_facing_broad_conductor
+  - lower: met2
+    upper: met3
+    area: 0.08619
+    fringe_lower_wire: 0.04443
+    fringe_upper_wire: 0.06985
+    source: nominal_extract
+    geometry: narrow_wire_facing_broad_conductor
+  - lower: met3
+    upper: met4
+    area: 0.08403
+    fringe_lower_wire: 0.04264
+    fringe_upper_wire: 0.07052
+    source: nominal_extract
+    geometry: narrow_wire_facing_broad_conductor
+  - lower: met4
+    upper: met5
+    area: 0.06833
+    fringe_lower_wire: 0.04698
+    fringe_upper_wire: 0.08282
+    source: nominal_extract
+    geometry: narrow_wire_facing_broad_conductor

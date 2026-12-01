@@ -713,7 +713,7 @@ def _catalog_identifier_errors(path):
 def main(argv=None):
     """Validate any registered PDK (or an ad-hoc device-details yaml).
 
-    Two modes:
+    Modes:
     - ``--pdk NAME`` (default ``sky130``): load the PDK through the registry
       (``silk.pdk.load_pdk``), so the device catalog, lib, corners, and
       ``extra_includes`` all come from its manifest. Works for any registered
@@ -721,6 +721,9 @@ def main(argv=None):
     - ``--yaml PATH``: validate a device-details yaml directly with a generic
       ``BasePDK``, bypassing the registry. Use this when authoring a PDK before
       its manifest exists.
+
+    - ``--routing-details PATH``: validate routing data alone or alongside
+      an explicit PDK or device catalog.
 
     Exit code 0 = no issues, 1 = validation issues, 2 = PDK/lib not resolvable —
     so this doubles as a CI/pre-commit gate for a new or edited PDK.
@@ -731,7 +734,7 @@ def main(argv=None):
         description='Vet a PDK: every device\'s pinList arity and emission must match '
                     'its real .subckt/.model, and (with --simulate) every device must '
                     'bind and simulate in ngspice.')
-    parser.add_argument('--pdk', default='sky130',
+    parser.add_argument('--pdk',
                         help='registered PDK name to validate (default: sky130; see '
                              'silk.pdk.available()). Resolves catalog/lib/corners/'
                              'extra_includes from its manifest.')
@@ -739,6 +742,8 @@ def main(argv=None):
                         help='validate an ad-hoc device-details yaml directly, bypassing '
                              'the registry (for authoring a PDK before its manifest exists); '
                              'constructs a generic BasePDK.')
+    parser.add_argument('--routing-details', metavar='PATH',
+                        help='validate a routing file alone or alongside --pdk or --yaml')
     parser.add_argument('--lib', default=None,
                         help='override the library_location (…/sky130.lib.spice); default '
                              'resolves from the manifest via $PDK_ROOT.')
@@ -749,6 +754,17 @@ def main(argv=None):
     from silk.exceptions import PDKError
     from silk.pdk.registry import PDKRegistryError, manifest
     try:
+        if args.routing_details is not None:
+            from silk.layout.routing_model import _read_routing_details
+
+            _read_routing_details(args.routing_details)
+            if args.pdk is None and args.yaml is None:
+                if args.simulate or args.lib is not None:
+                    parser.error('--simulate and --lib require --pdk or --yaml with --routing-details')
+                print('OK: routing details validated.')
+                return 0
+        if args.pdk is None:
+            args.pdk = 'sky130'
         if args.yaml:
             catalog_path = args.yaml
         else:
@@ -767,7 +783,11 @@ def main(argv=None):
             from silk import load_pdk
             pdk = load_pdk(args.pdk, library_location=args.lib)
             label = args.pdk
-    except (PDKError, yaml.YAMLError) as exc:
+    except yaml.YAMLError as exc:
+        from silk.pdk.basepdk import _catalog_yaml_error
+        print(f'validate: {_catalog_yaml_error(catalog_path, exc)}')
+        return 1
+    except PDKError as exc:
         print(f'validate: {exc}')
         return 1
     except (PDKRegistryError, OSError) as exc:

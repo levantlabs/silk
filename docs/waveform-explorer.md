@@ -425,10 +425,19 @@ An operation that cannot apply, such as the derivative of a one-sample trace,
 is refused with an error naming the trace and its sample count; it never
 creates an empty trace.
 
-Product and quotient display an empty unit when the result has no unit in the
-viewer vocabulary. Derivative and integral name a vocabulary unit when one
-matches (A × s → C, 1/s → Hz); otherwise they show the operand and x units
-composed, such as V/s, and an empty unit when either unit is unknown. Dimensionless products and quotients display an empty unit. That empty
+Product and quotient display an empty unit when no named unit matches, except
+that inverse-time results display `s⁻¹`. Derivative and integral also display
+`s⁻¹` for inverse time. Otherwise they name a matching unit (A × s → C) or
+compose the operand and x units, such as V/s, with an empty unit when either
+unit is unknown. Derived inverse-time traces show their original unit
+expression in the legend and value readouts when it differs, for example `s⁻¹ (S/F)`.
+Inverse-time values, including the cursor's `1/Δx` on a time axis, use powers
+of ten in multiples of three, such as `1.200×10⁹ s⁻¹`.
+Y-axis labels and grouping use the simplified unit alone. Scale, abs, sum,
+difference and mean keep their operand unit labels, including Hz. Raw frequency
+vectors and frequency axes also retain Hz.
+
+Dimensionless products and quotients display an empty unit. That empty
 string forms its own Y-axis group. Known dimensions are retained internally for
 chained derivations, so `(V × V) / V` recovers V, and dimensionless gain times A
 recovers A. An ordinary signal with an empty unit remains unknown. Sum,

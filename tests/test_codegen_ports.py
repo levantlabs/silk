@@ -204,3 +204,18 @@ class TestExplicitEmptyPorts:
         top.run_simulator()
         deck = Path(deck_path).read_text()
         assert '.subckt blk \n' in deck and 'xxblk blk' in deck
+
+
+@pytest.mark.parametrize('direct', [False, True])
+def test_numpy_port_width_builds_a_bus(tmp_path, direct):
+    import numpy as np
+
+    width = np.int32(3)
+    options = dict(circuit_name='bus_port', output_dir=str(tmp_path))
+    port = Port(PortDir.IN, bits=width)
+    spec = (CircuitSpec(**options, ports={'d': port}) if direct
+            else dict(options, ports={'d': {'dir': 'input', 'bits': width}}))
+    namespace = {}
+    exec(compile(Generator().generate(spec), '<generated>', 'exec'), namespace)
+    assert list(namespace['mod'].pin_list) == ['d[0]', 'd[1]', 'd[2]']
+    assert port.bits is width

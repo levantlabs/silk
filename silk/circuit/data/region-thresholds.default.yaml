@@ -20,3 +20,7 @@ pdks:
     min_current_a: 1.0e-9
     weak_sat_margin_v: 0.05
     subthreshold_margin_kt_q: 3.0
+  asap7:  # Preview policy.
+    min_current_a: 1.0e-9
+    weak_sat_margin_v: 0.05
+    subthreshold_margin_kt_q: 3.0

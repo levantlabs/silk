@@ -4,7 +4,7 @@ Two defects, one fix. (1) ``tb.set_simulator_options(...)`` raised
 ``AttributeError`` on a ``ModuleTestbench`` -- the docstring's own spelling
 did not work. (2) Calling ``set_simulator_options`` on a Module that owns
 tests was accepted, warned nothing, and every key except ``temp`` was
-silently dropped from the emitted deck. The owner ruling (2026-09-23): (1)
+silently dropped from the emitted deck. Now (1)
 ``tb.set_simulator_options`` becomes a thin delegate to
 ``tb.netlist.set_simulator_options``; (2) owner options reach every test it
 owns as defaults, resolved live at every run exactly as ``set_temperature``

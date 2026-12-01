@@ -1,5 +1,7 @@
 """Tests for load_pdk() convenience function."""
 import os
+from pathlib import Path
+
 import pytest
 from silk.pdk import load_pdk
 from silk.pdk.registry import PDKRegistryError
@@ -153,15 +155,15 @@ def test_generate_netlist_uses_the_pdks_declared_default_corner(tmp_path):
     with tb:
         pdk.nmos3p3('M1', d='d', g='d', s='0', b='0', w=10e-6, l=0.28e-6)
     tb.add_source(sources.vdc('d', positive='d', negative='0', dc=1.0))
-    tb.generate_netlist()
+    deck_path = tb.generate_netlist()
 
-    deck = (tmp_path / 'x.cir').read_text()
+    deck = Path(deck_path).read_text()
     lib = [l for l in deck.splitlines() if l.lower().startswith('.lib')]
     assert lib, deck
     assert lib[0].endswith(' typical'), lib[0]
 
-    tb.generate_netlist(corner='ss')
-    lib = [l for l in (tmp_path / 'x.cir').read_text().splitlines()
+    deck_path = tb.generate_netlist(corner='ss')
+    lib = [l for l in Path(deck_path).read_text().splitlines()
            if l.lower().startswith('.lib')]
     assert lib[0].endswith(' ss'), 'an explicit corner must still win'
 
@@ -190,9 +192,9 @@ def test_a_corner_can_declare_several_lib_files(tmp_path):
     with tb:
         pdk.nmos_lv('M1', d='n', g='n', s='0', b='0', w=1e-6, l=0.34e-6)
     tb.add_source(sources.vdc('n', positive='n', negative='0', dc=1.0))
-    tb.generate_netlist()
+    deck_path = tb.generate_netlist()
 
-    libs = [l.strip() for l in (tmp_path / 'x.cir').read_text().splitlines()
+    libs = [l.strip() for l in Path(deck_path).read_text().splitlines()
             if l.lower().startswith('.lib')]
     assert len(libs) == 6, libs
     assert sum('cornerMOSlv.lib" mos_tt' in l for l in libs) == 1
@@ -201,8 +203,8 @@ def test_a_corner_can_declare_several_lib_files(tmp_path):
     assert any('cornerHBT.lib" hbt_typ' in l for l in libs)
 
     # A different corner must move EVERY family, not just the MOS ones.
-    tb.generate_netlist(corner='ss')
-    libs = [l.strip() for l in (tmp_path / 'x.cir').read_text().splitlines()
+    deck_path = tb.generate_netlist(corner='ss')
+    libs = [l.strip() for l in Path(deck_path).read_text().splitlines()
             if l.lower().startswith('.lib')]
     assert any('mos_ss' in l for l in libs)
     assert any('res_wcs' in l for l in libs), 'passives must track the corner too'
@@ -221,7 +223,6 @@ def test_a_pdk_without_per_corner_includes_still_emits_one_lib_line(tmp_path):
     with tb:
         pdk.nmos1p8('M1', d='n', g='n', s='0', b='0', w=1.0, l=0.15)
     tb.add_source(sources.vdc('n', positive='n', negative='0', dc=1.0))
-    from pathlib import Path
     deck_path = tb.generate_netlist()
 
     libs = [l for l in Path(deck_path).read_text().splitlines()
@@ -285,9 +286,14 @@ def test_si_mode_converts_into_the_pdks_own_unit(tmp_path):
     """
     from silk import load_pdk
     pdk = load_pdk('sky130', user_units='si')
-    assert pdk.nmos1p8._param_scales == {'w': 1e6, 'l': 1e6}
-    dev = pdk.nmos1p8('M1', d='a', g='b', s='0', b='0', w=1e-6, l=0.3e-6)
-    assert 'w=1 l=0.3' in dev.to_spice(), dev.to_spice()
+    assert pdk.nmos1p8._param_scales == {
+        'w': 1e6, 'l': 1e6, 'ad': 1e12, 'as': 1e12, 'pd': 1e6, 'ps': 1e6}
+    legacy_line = 'XMM1 a b 0 0 sky130_fd_pr__nfet_01v8 m=1 w=1 l=0.3'
+    params = dict(d='a', g='b', s='0', b='0', w=1e-6, l=0.3e-6)
+    dev = pdk.nmos1p8('M1', **params)
+    assert dev.to_spice() == legacy_line + ' ad=0.29 as=0.29 pd=2.58 ps=2.58\n'
+    native = load_pdk('sky130', user_units='si', junction_geometry='pdk_default')
+    assert native.nmos1p8('M1', **params).to_spice() == legacy_line + '\n'
 
 
 @needs_pdk_named('gf180mcu')
@@ -301,8 +307,9 @@ def test_authoring_in_microns_lands_correctly_on_a_metres_pdk(tmp_path):
     from silk import load_pdk
     sky = load_pdk('sky130', user_units='u')
     gf = load_pdk('gf180mcu', user_units='u')
-    assert sky.nmos1p8._param_scales == {'w': 1.0, 'l': 1.0}
-    assert gf.nmos3p3._param_scales == {'w': 1e-6, 'l': 1e-6}
+    assert sky.nmos1p8._param_scales == dict.fromkeys(('w', 'l', 'ad', 'as', 'pd', 'ps'), 1.0)
+    assert gf.nmos3p3._param_scales == {
+        'w': 1e-6, 'l': 1e-6, 'ad': 1e-12, 'as': 1e-12, 'pd': 1e-6, 'ps': 1e-6}
 
     a = sky.nmos1p8('M1', d='a', g='b', s='0', b='0', w=1.0, l=0.3)
     b = gf.nmos3p3('M1', d='a', g='b', s='0', b='0', w=1.0, l=0.3)
@@ -317,7 +324,8 @@ def test_the_same_source_is_correct_on_a_base_unit_pdk(tmp_path):
     which is the whole point: the numbers in circuit code stop moving."""
     from silk import load_pdk
     pdk = load_pdk('gf180mcu', user_units='si')
-    assert pdk.nmos3p3._param_scales == {'w': 1.0, 'l': 1.0}
+    assert pdk.nmos3p3._param_scales == dict.fromkeys(
+        ('w', 'l', 'ad', 'as', 'pd', 'ps'), 1.0)
     dev = pdk.nmos3p3('M1', d='a', g='b', s='0', b='0', w=1e-6, l=0.3e-6)
     # 1e-6 m and 3e-7 m, SI-formatted — not µm numbers
     assert 'w=1u l=300n' in dev.to_spice(), dev.to_spice()
@@ -358,3 +366,166 @@ def test_an_unknown_unit_mode_lists_what_is_valid(tmp_path):
     with pytest.raises(ValueError) as e:
         load_pdk('sky130', user_units='micron')
     assert 'micron' in str(e.value) and 'base' in str(e.value)
+
+
+def test_separate_routing_details_are_captured(tmp_path):
+    from silk.layout.routing_model import RoutingModel
+
+    pdk = load_pdk('sky130', pdk_root=str(tmp_path))
+    layer = pdk._routing_details['layers']['met1']
+    assert layer['substrate']['area'] == 0.02578
+    assert RoutingModel.from_pdk(pdk).cap_area_per_um2 == 0.02578
+
+
+def test_manifest_routing_details_resolve_relative_to_manifest(tmp_path, monkeypatch):
+    from silk import pdk as pdk_api
+    from silk.exceptions import PDKError
+    from silk.layout.routing_model import RoutingModel
+    from tests.layout.test_routing_model import _write_routing
+
+    private = tmp_path / 'private'
+    private.mkdir()
+    routing = _write_routing(private / 'routing.yaml')
+    catalog = private / 'devices.yaml'
+    shipped_catalog = Path(pdk_api.__file__).with_name('data') / 'skywater_130_device_details.yaml'
+    catalog.write_bytes(shipped_catalog.read_bytes())
+    manifest = private / 'private.pdk.yaml'
+    base_manifest = (
+        'name: private\ndevice_details: devices.yaml\n'
+        'library: {lib_path: absent.spice, default_corner: tt, corners: {tt: {}}}\n'
+    )
+    details = 'routing_details: routing.yaml\n'
+    inline = 'routing: {layers: {/private/secret: {cap_per_um2: 0.04}}}\n'
+    manifest.write_text(base_manifest + details)
+    monkeypatch.setattr(pdk_api.registry, '_DATA_DIR', str(private))
+    monkeypatch.setattr(pdk_api.registry, '_CACHE', None)
+    monkeypatch.chdir(tmp_path)
+    pdk = load_pdk('private')
+    assert pdk._routing_details['stack'] == 'private_stack'
+    assert str(routing) not in repr(pdk)
+    assert RoutingModel.from_pdk('private').layer == 'first'
+    routing.unlink()
+    with pytest.raises(PDKError, match='routing.yaml: document: cannot read'):
+        RoutingModel.from_pdk('private')
+    assert RoutingModel.from_pdk(pdk).layer == 'first'
+
+    for declaration in ('', details):
+        manifest.write_text(base_manifest + declaration + inline)
+        monkeypatch.setattr(pdk_api.registry, '_CACHE', None)
+        with pytest.raises(PDKError, match='Inline routing is obsolete.*routing_details') as error:
+            load_pdk('private')
+        assert '/private/secret' not in str(error.value)
+        assert str(private) not in str(error.value)
+
+    manifest.write_text(base_manifest)
+    monkeypatch.setattr(pdk_api.registry, '_CACHE', None)
+    without_routing = load_pdk('private')
+    assert without_routing._routing_details is None
+    for factory in (RoutingModel.from_pdk, RoutingModel.stack_from_pdk):
+        with pytest.raises(ValueError, match='routing_details'):
+            factory(without_routing)
+    device = dict(d='out', g='in', s='0', b='0', w=1, l=0.35)
+    assert without_routing.nmos1p8('m', **device).to_spice() == pdk.nmos1p8(
+        'm', **device).to_spice()
+
+
+def test_malformed_manifest_discards_parser_context(tmp_path, monkeypatch):
+    from silk.pdk import registry
+
+    (tmp_path / 'private.pdk.yaml').write_text('routing_details: [secret')
+    monkeypatch.setattr(registry, '_DATA_DIR', str(tmp_path))
+    monkeypatch.setattr(registry, '_CACHE', None)
+    with pytest.raises(PDKRegistryError, match='private.pdk.yaml') as failure:
+        load_pdk('private')
+    assert str(tmp_path) not in str(failure.value)
+    assert 'secret' not in str(failure.value)
+    assert failure.value.__context__ is None
+
+
+_ROUTING_VALUES = [
+    ('sky130', 'met1', (0.14, 0.125, 0.02578, 0.04057), 'met1.1'),
+    ('gf180mcu', 'metal1', (0.23, 0.090, 0.029304, 0.039431), 'M1.1'),
+]
+
+
+def _routing_values(pdk, layer_name):
+    layer = pdk._routing_details['layers'][layer_name]
+    return (layer['min_width'], layer['sheet_resistance']['value'],
+            layer['substrate']['area'], layer['substrate']['fringe'])
+
+
+@pytest.mark.parametrize(('name', 'layer', 'values', 'rule'), _ROUTING_VALUES)
+def test_shipped_metal1_routing_values(name, layer, values, rule, tmp_path):
+    pdk = load_pdk(name, pdk_root=str(tmp_path))
+    assert pdk._routing_details['default_layer'] == layer
+    assert _routing_values(pdk, layer) == values
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(('name', 'layer', 'values', 'rule'), [
+    pytest.param(*_ROUTING_VALUES[0], marks=needs_pdk_named('sky130')),
+    pytest.param(*_ROUTING_VALUES[1], marks=[
+        needs_pdk_named('gf180mcu'), pytest.mark.requires_gf180]),
+])
+def test_shipped_metal1_matches_installed_source(name, layer, values, rule):
+    import hashlib
+    import re
+    from silk import settings
+
+    pdk = load_pdk(name)
+    routing = pdk._routing_details
+    source = routing['sources']['nominal_extract']
+    path = Path(settings.get('PDK_ROOT')) / routing['stack'] / source['reference'].split()[0]
+    content = path.read_bytes()
+    digest = hashlib.sha256(content).hexdigest()
+    if not source['revision'].endswith(f'sha256:{digest}'):
+        pytest.skip('installed technology file differs from the pinned routing source')
+    text = content.decode()
+    width = re.search(r'^\s*width \*m1,rm1 (\d+).*\(' + re.escape(rule) + r'\)', text, re.M)
+    sheet = re.search(r'^\s*resist \(allm1\)/metal1\s+(\d+)', text, re.M)
+    area = re.search(r'^\s*defaultareacap\s+allm1 metal1\s+([\d.]+)', text, re.M)
+    fringe = re.search(r'^\s*defaultperimeter\s+allm1 metal1\s+([\d.]+)', text, re.M)
+    # Source values are in nm, mΩ/square, aF/µm² and aF/µm.
+    installed = tuple(float(match[1]) / 1000 for match in (width, sheet, area, fringe))
+    assert _routing_values(pdk, layer) == pytest.approx(installed)
+
+
+def private_allowed_pdk(tmp_path, *, units='u', lengths=(20e-9, 24e-9, 36e-9),
+                        length_metadata=None, filename='allowed.yaml'):
+    from tests.test_sky130_fingers import _write_private_catalog
+
+    length = dict(minval=lengths[0], maxval=-1, pdk_unit='base',
+                  allowed=list(lengths))
+    length.update(length_metadata or {})
+    params = {
+        'l': length,
+        'fins': dict(minval=1, maxval=3, allowed=[1, 3], strict=True),
+        'optional': dict(minval=2, maxval=2, allowed=[2], emit_if_supplied=True),
+        'other': dict(minval=1, maxval=-1),
+    }
+    spec = dict(PDKDevice='private_step', pinList=dict(p='p', n='n'), paramList=params)
+    path = _write_private_catalog(tmp_path / filename, {'private_step': spec})
+    return BasePDK(path, '/dev/null', user_units=units)
+
+
+@pytest.mark.parametrize('metadata', [
+    {'allowed': None}, {'allowed': []}, {'allowed': '20n'},
+    {'allowed': [True]}, {'allowed': ['20n']}, {'allowed': [[20e-9]]},
+    {'allowed': [float('nan')]}, {'allowed': [float('inf')]},
+    {'allowed': [20e-9, 20e-9]}, {'allowed': [20e-9, 20e-9 * (1 + 5e-10)]},
+    {'allowed': [24e-9, 20e-9]}, {'allowed': [19e-9, 20e-9]},
+    {'maxval': 30e-9}, {'default': 22e-9}, {'resolution': 2e-9},
+    {'strict': True},
+])
+def test_invalid_allowed_catalog_domain(tmp_path, metadata):
+    from silk.pdk.basepdk import ValidationError
+
+    with pytest.raises(ValidationError, match='private_step.*l.*allowed'):
+        private_allowed_pdk(tmp_path, length_metadata=metadata)
+
+
+def test_allowed_catalog_accepts_close_default_and_unbounded_limits(tmp_path):
+    pdk = private_allowed_pdk(tmp_path, length_metadata={
+        'minval': -1, 'default': 20e-9 * (1 + 5e-10),
+    })
+    assert pdk.private_step('step', p='a', n='0').to_spice().startswith('XMstep a 0')

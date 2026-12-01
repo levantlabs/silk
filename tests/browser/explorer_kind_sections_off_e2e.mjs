@@ -1,7 +1,5 @@
-// TASK-319 AC#3: with groupSignalsByKind off, the rendered picker rows are
-// exactly what main (pre-TASK-319) rendered -- captured once, by hand,
-// against an unmodified checkout, and pinned here as BASELINE_ROWS. See the
-// task notes for the exact capture command.
+// TASK-319: with groupSignalsByKind off, the picker renders the same rows
+// as the unsectioned picker captured in BASELINE_ROWS.
 import assert from 'node:assert/strict';
 import {pathToFileURL} from 'node:url';
 import puppeteer from 'puppeteer-core';

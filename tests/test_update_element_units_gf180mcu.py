@@ -13,7 +13,7 @@ import yaml
 
 from silk.circuit.modules import Module
 from silk.circuit.variable import Variable
-from silk.exceptions import CircuitError
+from silk.exceptions import CircuitError, NotSupportedError
 from silk.pdk import load_pdk
 from silk.utils._utils import _parse_si
 
@@ -22,6 +22,11 @@ _CATALOG = Path(__file__).resolve().parents[1] / 'silk/pdk/data/gf180mcu_device_
 _SPECS = yaml.safe_load(_CATALOG.read_text())
 _DEVICES = sorted(_SPECS)
 _MODES = ('shipped', 'si', 'pdk')
+_SINGLE_FINGER = ('nmos3p3', 'pmos3p3', 'nmos6p0', 'pmos6p0')
+_WITH_FINGERS = ('nmos6p0_nvt', 'nmos3p3_dss', 'pmos3p3_dss',
+                 'nmos6p0_dss', 'pmos6p0_dss')
+_JUNCTIONS = ('ad', 'as', 'pd', 'ps')
+_AREAS = ('area', 'ad', 'as')
 
 
 @pytest.fixture(scope='module')
@@ -30,6 +35,7 @@ def pdks(tmp_path_factory):
     missing = tmp_path_factory.mktemp('gf180-model-free') / 'absent.lib'
     assert not missing.exists()
     return {mode: load_pdk('gf180mcu', library_location=str(missing),
+                          junction_geometry='pdk_default',
                           **({} if mode == 'shipped' else {'user_units': mode}))
             for mode in _MODES}
 
@@ -47,7 +53,10 @@ def _build(pdk, tmp_path, name, params=None, *, legacy=False):
 
 
 def _line(mod):
-    return mod.pdk_details.generate_netlist_entry('dut', mod.elem_dict['dut'])
+    entry = mod.elem_dict['dut']
+    if hasattr(entry['device'], 'to_spice'):
+        return _factory_line(mod)
+    return mod.pdk_details.generate_netlist_entry('dut', entry)
 
 
 def _factory_line(mod):
@@ -64,11 +73,11 @@ def _target(param, mode):
     # 12 um^2 area, two instances, three fingers. GF180's native unit is SI.
     if param in ('m', 'nf'):
         return (2 if param == 'm' else 3), (2 if param == 'm' else 3)
-    if param == 'area':
+    if param in _AREAS:
         return (12.0 if mode == 'shipped' else 12e-12), 12e-12
     if param in ('l', 'r_length', 'c_length'):
         return (2.0 if mode == 'shipped' else 2e-6), 2e-6
-    assert param in ('w', 'r_width', 'c_width', 'pj')
+    assert param in ('w', 'r_width', 'c_width', 'pj', 'pd', 'ps')
     return (4.0 if mode == 'shipped' else 4e-6), 4e-6
 
 
@@ -88,7 +97,7 @@ def test_catalog_coverage_is_complete(pdks):
     assert pdks['shipped'].user_units == 'u'
     assert {p for spec in _SPECS.values() for p in spec['paramList']} == {
         'm', 'nf', 'w', 'l', 'r_width', 'r_length', 'c_width', 'c_length',
-        'area', 'pj'}
+        'area', 'pj', *_JUNCTIONS}
     for spec in _SPECS.values():
         for param, data in spec['paramList'].items():
             if param in ('m', 'nf'):
@@ -97,11 +106,14 @@ def test_catalog_coverage_is_complete(pdks):
             else:
                 assert data['pdk_unit'] == 'base'
                 assert data.get('quantity', 'length') == (
-                    'area' if param == 'area' else 'length')
-                # No geometry bounds are declared: negative-geometry rejection
-                # cannot be claimed from this catalog. Counts supply the
-                # real below-minimum and integer checks below.
-                assert data['minval'] == data['maxval'] == -1
+                    'area' if param in _AREAS else 'length')
+                assert data['maxval'] == -1
+                if param in _JUNCTIONS:
+                    assert data['minval'] == 0
+                    assert data['default'] is None
+                    assert data['emit_if_supplied'] is True
+                else:
+                    assert data['minval'] == -1
 
 
 @pytest.mark.parametrize('name', _DEVICES)
@@ -119,7 +131,8 @@ def test_updates_match_physical_units_constructor_and_assignment(
     if not supplied:
         assert expected == pytest.approx({
             p: float(data.get('default', data['minval']))
-            for p, data in params.items()}, rel=1e-12, abs=0)
+            for p, data in params.items() if not data.get('emit_if_supplied')},
+            rel=1e-12, abs=0)
     for param in params:
         value, physical = _target(param, mode)
         built = _build(pdk, tmp_path, name, {**initial, param: value})
@@ -207,3 +220,122 @@ def test_legacy_updates_remain_compatible(pdks, tmp_path, mode, name):
     assert mod.elem_dict['dut']['device'].param_list[param].value is var
     var.value *= 2
     assert _values(_line(mod))[param] == pytest.approx(expected[param] * 2, rel=1e-12, abs=0)
+
+
+def _estimate(units='u', policy='estimate'):
+    return load_pdk('gf180mcu', user_units=units, junction_geometry=policy,
+                    library_location='/dev/null')
+
+
+def test_junction_catalog_and_schema():
+    from silk.elements.schema import export_schema
+
+    schema = export_schema(_estimate())
+    assert {name for name, entry in schema.items() if 'junctionGeometry' in entry} == {
+        *_SINGLE_FINGER, *_WITH_FINGERS}
+    for name in (*_SINGLE_FINGER, *_WITH_FINGERS):
+        spec = _SPECS[name]
+        rule = spec['junctionGeometry']
+        assert schema[name]['junctionGeometry'] == {'mode': 'expressions'}
+        assert set(rule) == {'mode', 'source', 'length_unit', 'inputs', 'constants',
+                             'expressions'}
+        assert rule['mode'] == 'expressions'
+        assert rule['length_unit'] == 'base'
+        assert rule['constants'] == {
+            'ld': {'value': 1.8e-7, 'quantity': 'length', 'pdk_unit': 'base'}}
+        assert f"{spec['PDKDevice']}.sym:30-33" in rule['source']
+        assert 'sm141064.ngspice' in rule['source']
+        inputs = {'w': 'positive_length'}
+        if name in _WITH_FINGERS:
+            inputs['nf'] = 'positive_integer'
+            assert spec['paramList']['nf']['default'] == 1
+            assert spec['paramList']['nf']['backend_max'] == {'xyce': 1}
+        else:
+            assert 'nf' not in spec['paramList']
+        assert rule['inputs'] == inputs
+
+
+def _expected_junctions(width, nf):
+    # Drain and source region counts for one through four fingers.
+    drain, source = ((1, 1), (1, 2), (2, 2), (2, 3))[nf - 1]
+    finger_width = width / nf
+    area = finger_width * 0.18e-6
+    perimeter = 2 * (finger_width + 0.18e-6)
+    return dict(zip(_JUNCTIONS, (drain * area, source * area,
+                                drain * perimeter, source * perimeter)))
+
+
+@pytest.mark.parametrize('name', (*_SINGLE_FINGER, *_WITH_FINGERS))
+@pytest.mark.parametrize('legacy', (False, True))
+@pytest.mark.parametrize('units', ('u', 'pdk', 'si'))
+def test_junction_numeric_and_default_widths(tmp_path, name, legacy, units):
+    pdk = _estimate(units)
+    values = _values(_line(_build(pdk, tmp_path, name, legacy=legacy)))
+    assert values['w'] == pytest.approx(10e-6)
+    assert {p: values[p] for p in _JUNCTIONS} == pytest.approx(
+        _expected_junctions(10e-6, 1), rel=1e-12, abs=0)
+    assert ('nf' in values) == (name in _WITH_FINGERS)
+    for nf in (range(1, 5) if name in _WITH_FINGERS else (1,)):
+        params = {'w': 4 if units == 'u' else 4e-6}
+        if name in _WITH_FINGERS:
+            params['nf'] = nf
+        values = _values(_line(_build(pdk, tmp_path, name, params, legacy=legacy)))
+        assert {p: values[p] for p in _JUNCTIONS} == pytest.approx(
+            _expected_junctions(4e-6, nf), rel=1e-12, abs=0)
+        if name in _WITH_FINGERS:
+            assert values['nf'] == nf
+
+
+@pytest.mark.parametrize('legacy', (False, True))
+@pytest.mark.parametrize('name', ('nmos3p3', 'nmos6p0_nvt'))
+@pytest.mark.parametrize('policy', ('estimate', 'pdk_default'))
+def test_individual_junction_overrides_and_live_variables(tmp_path, legacy, name, policy):
+    pdk = _estimate(policy=policy)
+    width = Variable('width', value=4)
+    nf = Variable('fingers', value=1)
+    params = {'w': width}
+    if name in _WITH_FINGERS:
+        params['nf'] = nf
+    for field in _JUNCTIONS:
+        override = Variable('override', value=0)
+        mod = _build(pdk, tmp_path, name, {**params, field: override}, legacy=legacy)
+        for scale in (1, 2):
+            width.value = 4 * scale
+            nf.value = scale
+            override.value = scale - 1
+            count = nf.value if name in _WITH_FINGERS else 1
+            expected = _expected_junctions(width.value * 1e-6, count)
+            if policy == 'pdk_default':
+                expected.clear()
+            expected[field] = override.value * (1e-12 if field in _AREAS else 1e-6)
+            values = _values(_line(mod))
+            assert {p: values[p] for p in _JUNCTIONS if p in values} == pytest.approx(
+                expected, rel=1e-12, abs=0)
+
+
+@pytest.mark.parametrize('legacy', (False, True))
+def test_symbolic_junction_inputs(tmp_path, legacy):
+    pdk = _estimate('si')
+    single = _line(_build(pdk, tmp_path, 'nmos3p3', {'w': '{width}'}, legacy=legacy))
+    assert ' ad={(width)*1.8e-07} as={(width)*1.8e-07}' in single
+    mod = _build(pdk, tmp_path, 'nmos6p0_nvt', {'w': '{width}', 'nf': '{fingers}'},
+                 legacy=legacy)
+    line = _line(mod)
+    assert ' w={width} ' in line and ' nf={fingers} ' in line
+    assert ' ad={floor(((fingers)+1)/2)*((width)/(fingers))*1.8e-07}' in line
+    assert ' ps={2*floor(((fingers)+2)/2)*(((width)/(fingers))+1.8e-07)}' in line
+
+
+@pytest.mark.parametrize('name', _WITH_FINGERS)
+@pytest.mark.parametrize('legacy', (False, True))
+@pytest.mark.parametrize('policy', ('estimate', 'pdk_default'))
+@pytest.mark.parametrize('nf', (None, 1, 2, 4, '{fingers}'))
+def test_xyce_finger_limit(tmp_path, name, legacy, policy, nf):
+    mod = _build(_estimate(policy=policy), tmp_path, name,
+                 {} if nf is None else {'nf': nf}, legacy=legacy)
+    mod.simulator = 'xyce'
+    if nf in (None, 1):
+        assert ' nf=1' in Path(mod.generate_netlist()).read_text()
+    else:
+        with pytest.raises(NotSupportedError, match=r'nf=.*unsupported on xyce'):
+            mod.generate_netlist()

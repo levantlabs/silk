@@ -340,3 +340,27 @@ def test_array_address_selects_real_xyce_row(tmp_path, path):
     report = dut.run_test('params')
     sig.y
     _assert_selects_the_row(report.rawfile_path, got['address'])
+
+
+def test_ngspice_op_matcher_keeps_n_prefix_placement_root():
+    from pathlib import Path
+
+    from silk.signals.rawfile import read_rawfile
+    from silk.simulation.backend import RawResult
+
+    path = Path(__file__).parent / 'fixtures' / 'op_point' / 'ngspice47_nested_n_op.raw'
+    raw = RawResult(native=read_rawfile(path), source_path=str(path))
+    backend = NgspiceBackend()
+    plot = select_plot(raw.native, 'op')
+    target, foreign = plot.vectors
+    assert backend.device_op_vectors(raw, '', 'X1')['gm'] == pytest.approx(306.477e-6)
+    assert backend.device_op_vectors(raw, '', 'X10')['gm'] == pytest.approx(297.527e-6)
+    assert backend.device_op_vectors(raw, 'X1', 'XMDEV')['gm'] == pytest.approx(306.477e-6)
+    # These candidates share the suffix but have a different root or type segment.
+    for name in ('@n.x10.x1.xmdev.n1[gm]', '@nn.x1.xmdev.n1[gm]',
+                 '@1.x1.xmdev.n1[gm]'):
+        plot.vectors.append(type(foreign)(name, foreign.type, data=foreign.data))
+    assert backend.device_op_vectors(raw, '', 'x1')['gm'] == pytest.approx(306.477e-6)
+    plot.vectors.append(type(target)('V(@N.X1.XMDEV.N2[GM])', target.type, data=target.data))
+    with pytest.warns(UserWarning, match='matches more than one'):
+        assert np.isnan(backend.device_op_vectors(raw, '', 'x1')['gm'])

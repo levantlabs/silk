@@ -49,7 +49,7 @@ def test_node_gate_exemptions_run_no_pytest():
 def test_every_job_provisions_node_before_pytest(name):
     steps = yaml.safe_load(WORKFLOW.read_text())['jobs'][name]['steps']
     node_indices = [i for i, step in enumerate(steps)
-                    if step.get('uses') == 'actions/setup-node@v4']
+                    if step.get('uses') == 'actions/setup-node@v7']
     assert len(node_indices) == 1, f'{name}: expected one Node setup step'
     node_index = node_indices[0]
     node = steps[node_index]
@@ -57,7 +57,7 @@ def test_every_job_provisions_node_before_pytest(name):
     assert 'if' not in node
     assert 'continue-on-error' not in node
     checkout_indices = [i for i, step in enumerate(steps)
-                        if step.get('uses') == 'actions/checkout@v4']
+                        if step.get('uses') == 'actions/checkout@v7']
     assert checkout_indices and max(checkout_indices) < node_index
     pytest_indices = [i for i, step in enumerate(steps)
                       if 'pytest' in step.get('run', '')]

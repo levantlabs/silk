@@ -85,16 +85,10 @@ def main():
     print("2. Configure a RoutingModel (sky130 M1 metal layer)")
     print("=" * 64)
 
-    # The PDK manifest declares the metal stack's routing values, so the
-    # model comes straight from it. To use your own numbers, construct
-    # RoutingModel(sheet_resistance=..., cap_per_um2=..., j_max=...,
-    # min_width=..., max_width=...) directly (step 10 does).
     rm = RoutingModel.from_pdk(pdk)
-
     print(f"  RoutingModel id: {rm.id}")
-    print(f"  j_max = {rm.j_max*1e3:.1f} mA/μm  "
-          f"  sheet_R = {rm.sheet_resistance} Ω/sq")
-
+    print(f"  Minimum width = {rm.min_width} μm")
+    print("  The sourced model uses minimum width without a user peak-current rule.")
 
     # ---------------------------------------------------------------------------
     # 3. Annotate nets with peak_current
@@ -113,7 +107,7 @@ def main():
     print("  vout_p.peak_current = 2.1 mA")
     print("  vout_n.peak_current = 1.8 mA")
     print("  tail.peak_current   = 4.0 mA")
-    print("  (vin_p, vin_n, vss — no current annotation → will use min_width)")
+    print("  (current annotations are separate from the sourced width estimate)")
 
 
     # ---------------------------------------------------------------------------
@@ -125,7 +119,7 @@ def main():
     print("4. estimate_layout — no HalfCircuit declared yet")
     print("=" * 64)
 
-    est_asymmetric = estimate_layout(amp, rm)
+    est_asymmetric = estimate_layout(amp, rm, return_net='vss')
 
     print(f"  Mode:            {est_asymmetric.computation_mode}")
     print(f"  Routing model:   {est_asymmetric.routing_model_id}")
@@ -136,15 +130,6 @@ def main():
     for name, nl in sorted(est_asymmetric.nets.items()):
         print(f"  {name:<10}  {nl.length:>9.2f}μ  {nl.width:>6.3f}μ  "
               f"{nl.r:>7.2f}Ω  {nl.c:>7.2f}f")
-
-    # Note the asymmetry: vout_p width > vout_n width (2.1 mA vs 1.8 mA)
-    w_p = est_asymmetric.nets['vout_p'].width
-    w_n = est_asymmetric.nets['vout_n'].width
-    print()
-    print(f"  vout_p width = {w_p:.3f} μm  (driven by 2.1 mA)")
-    print(f"  vout_n width = {w_n:.3f} μm  (driven by 1.8 mA)")
-    print(f"  → Asymmetric by {abs(w_p - w_n)*1000:.1f} nm "
-          "(unequal current annotations give unequal estimated widths)")
 
     if est_asymmetric.warnings:
         print()
@@ -167,7 +152,7 @@ def main():
     amp.declare_match_pair('diff_pair', 'mn1', 'mn2')
     print(f"  Declared: {amp.half_circuits['diff_pair']}")
 
-    est = estimate_layout(amp, rm)
+    est = estimate_layout(amp, rm, return_net='vss')
 
     w_p2 = est.nets['vout_p'].width
     w_n2 = est.nets['vout_n'].width
@@ -182,7 +167,7 @@ def main():
     print(f"    vout_n: width={w_n2:.3f}μm  R={r_n2:.3f}Ω  C={c_n2:.3f}fF")
     print()
     print(f"  Width difference: {abs(w_p2-w_n2)*1000:.1f} nm  "
-          f"(should be 0 — both scaled to the max 2.1 mA)")
+          f"(both use the model minimum)")
 
     eq_classes = est.equivalence_classes
     print()
@@ -217,50 +202,13 @@ def main():
 
 
     # ---------------------------------------------------------------------------
-    # 7. inject_parasitics — two modes
-    # ---------------------------------------------------------------------------
-
+    # 7. Add shunt capacitance to the recorded local return.
     print()
-    print("=" * 64)
-    print("7. inject_parasitics — rc (lumped-π loading) mode")
-    print("=" * 64)
-
-    inject_parasitics(amp, est, mode='rc')
-
-    par_nets     = [k for k in amp.net_dict     if k.startswith('__par_')]
-    par_resistors = [k for k in amp.passives_dict if k.startswith('__par_R_')]
-    par_caps     = [k for k in amp.passives_dict if k.startswith('__par_C')]
-
-    print(f"  Midpoint nets added : {len(par_nets)}")
-    print(f"  Loading-branch R    : {len(par_resistors)}")
-    print(f"  Shunt capacitors    : {len(par_caps)}  (C1 + C2 per net)")
-
-    # Show the vout_p π-section
-    r_vout_p  = amp.passives_dict.get('__par_R_vout_p')
-    c1_vout_p = amp.passives_dict.get('__par_C1_vout_p')
-    c2_vout_p = amp.passives_dict.get('__par_C2_vout_p')
-    if r_vout_p and c1_vout_p and c2_vout_p:
-        print()
-        print(f"  vout_p loading branch (original terminals stay on vout_p):")
-        print(f"    {r_vout_p.name:<20s}  {r_vout_p.nets['p']} → {r_vout_p.nets['n']}   "
-              f"R = {r_vout_p.value:.4f} Ω")
-        print(f"    {c1_vout_p.name:<20s}  {c1_vout_p.nets['p']} → {c1_vout_p.nets['n']}  "
-              f"C = {c1_vout_p.value*1e15:.4f} fF")
-        print(f"    {c2_vout_p.name:<20s}  {c2_vout_p.nets['p']} → {c2_vout_p.nets['n']}  "
-              f"C = {c2_vout_p.value*1e15:.4f} fF")
-
-    print()
-    print("  Switch to c_only mode (removes rc elements first):")
+    print("7. inject_parasitics — capacitance to vss")
     inject_parasitics(amp, est, mode='c_only')
-
-    par_nets_after   = [k for k in amp.net_dict     if k.startswith('__par_')]
-    par_rs_after     = [k for k in amp.passives_dict if k.startswith('__par_R_')]
-    par_caps_after   = [k for k in amp.passives_dict if k.startswith('__par_C_')]
-
-    print(f"  Midpoint nets remaining  : {len(par_nets_after)}  (rc nets cleaned up)")
-    print(f"  Loading-branch R         : {len(par_rs_after)}")
-    print(f"  Shunt capacitors         : {len(par_caps_after)}  (one per net)")
-
+    cap = amp.passives_dict['__par_C_vout_p']
+    print(f"  {cap.name}: {cap.nets['p']} → {cap.nets['n']}, "
+          f"{est.nets['vout_p'].c:.4f} fF")
 
     # ---------------------------------------------------------------------------
     # 8. generate_report with layout_estimate
@@ -314,7 +262,7 @@ def main():
     print(f"  Nominal snapshot:  computation_mode='{snap_nominal.computation_mode}'")
     print(f"  Nets captured: {sorted(snap_nominal.nets.keys())}")
 
-    # Double W and M, giving four times the estimated device area.
+    # Double W and M to compare the resulting contacted device footprints.
     amp2 = Module('PDK_skywater130', _out, 'diff_amp_v2.cir',
                   pdk_details=pdk, module_name='diff_amp_v2')
     amp2.define_module_ports(_DIFF_AMP_PORTS)   # same interface as section 1
@@ -326,7 +274,7 @@ def main():
     amp2.net_dict['vout_n'].peak_current = 3.6e-3
     amp2.net_dict['tail'].peak_current   = 8.0e-3
 
-    est2 = estimate_layout(amp2, rm)
+    est2 = estimate_layout(amp2, rm, return_net='vss')
 
     # Wrap both estimates in reports for diff_reports
     r1 = generate_report(amp,  layout_estimate=est,  auto_discover_config=False)
@@ -391,15 +339,13 @@ def main():
             bw_before = before.metrics["bw_hz"]
             print(f"  BW before parasitics : {bw_before/1e6:8.3f} MHz")
 
-            # Use illustrative effective capacitance 1 fF/µm², equivalent to
-            # 0.14 fF/µm at minimum width, including an approximate fringe allowance.
-            ota_rm = RoutingModel(sheet_resistance=0.08, cap_per_um2=1.0,
-                                  j_max=1e-3, min_width=0.14, max_width=10.0)
-            ota_est = estimate_layout(ota, ota_rm)
-            inject_parasitics(ota, ota_est, mode='rc')
-            print(f"  VOUT estimate        : R={ota_est.nets['VOUT'].r:.2f} Ω  "
-                  f"C={ota_est.nets['VOUT'].c:.2f} fF  (length={ota_est.nets['VOUT'].length:.1f} μm, "
-                  f"width={ota_est.nets['VOUT'].width:.2f} μm)")
+            ota_rm = RoutingModel.from_pdk(ota.pdk_details)
+            ota_est = estimate_layout(ota, ota_rm, return_net='VSS')
+            inject_parasitics(ota, ota_est, mode='c_only')
+            wire = ota_est.nets['VOUT']
+            print(f"  VOUT to {ota_est.return_net}         : strip R={wire.r:.2f} Ω, "
+                  f"C={wire.c_area:.2f} + {wire.c_fringe:.2f} = {wire.c:.2f} fF "
+                  f"(length={wire.length:.1f} μm, width={wire.width:.2f} μm)")
 
             try:
                 after = ac.run(corner="tt")

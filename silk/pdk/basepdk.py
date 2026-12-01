@@ -7,14 +7,18 @@ list names the (file, section) pairs to emit. (``getCornerPath`` used to be
 documented as the hook for this; it was never called by anything and is gone.)
 """
 
+import math
 import sys
 import yaml
+import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+import numpy as np
+
 from silk.utils._compat import yaml_safe_loader
 from silk.exceptions import CircuitError, DuplicateNameError, UndeclaredNetError, SimulationError, PDKError
-from silk.utils._utils import render_pdk_device_line
+from silk.utils._utils import _python_scalar, render_pdk_device_line
 from silk.elements.base import _PIN_UNSET, pin_context, validate_net_token
 
 
@@ -62,6 +66,16 @@ _StrictSafeLoader.add_constructor(
     yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
     _strict_construct_mapping,
 )
+
+
+def _catalog_yaml_error(path, error):
+    """Describe a catalog parser error without rendering its source snippets."""
+    mark = getattr(error, 'problem_mark', None)
+    location = f'{path}: line {mark.line + 1}, column {mark.column + 1}' if mark else str(path)
+    reason = ('duplicate key' if (getattr(error, 'problem', None) or '').startswith('found duplicate key ')
+              else 'invalid syntax or unsupported YAML construct')
+    return f'Error parsing YAML at {location}: {reason}'
+
 
 # ---------------------------------------------------------------------------
 # User-units constants — pass as user_units= to any PDK constructor
@@ -118,6 +132,16 @@ _QUANTITY_EXPONENT = {
     'length': 1,
     'area': 2,
 }
+
+
+def _pdk_unit_matches(unit, length_unit, quantity):
+    """Check whether a catalog unit represents the given length or its square."""
+    if not isinstance(unit, str) or not isinstance(length_unit, str):
+        return False
+    scale = _SI_TO_PDK_SCALE.get(unit)
+    length_scale = _SI_TO_PDK_SCALE.get(length_unit)
+    return (scale is not None and length_scale is not None
+            and math.isclose(scale, length_scale ** _QUANTITY_EXPONENT[quantity]))
 
 
 # ---------------------------------------------------------------------------
@@ -235,6 +259,7 @@ class ParameterConstraint:
                     break
 
     def _normalize(self, value) -> str:
+        value = _python_scalar(value)
         if isinstance(value, (int, float)):
             return str(value)
         return value
@@ -479,7 +504,7 @@ def parse_junction_rating(key, raw) -> Tuple[float, float]:
                 f'junction rating {key!r}: a signed range is {{min: <V>, max: <V>}}'
                 f' (missing {missing}, unexpected {extra})')
         return float(raw['min']), float(raw['max'])
-    if isinstance(raw, bool):
+    if isinstance(raw, (bool, np.bool_)):
         raise TypeError(f'junction rating {key!r}: got a bool, expected volts')
     m = float(raw)
     return -m, m
@@ -516,8 +541,10 @@ class PDKDevice:
         Fault-injection W/L schema.
     op_params : tuple of str, optional
         Verified operating-point vector names.
-    op_internal_name : str, optional
-        Internal instance name used in operating-point vector addresses.
+    op_internal_name : str or dict of str to str, optional
+        Dot-separated internal instance path used in operating-point vector
+        addresses. For ngspice, the final instance supplies the device type
+        letter.
     polarity : {'n', 'p'}, optional
         Channel polarity.
     op_backends : tuple of str, optional
@@ -569,13 +596,14 @@ class PDKDevice:
     #: verified to expose, a subset of the recognised vocabulary. ``None``
     #: means undeclared: no '@' saves are made for the device. A device
     #: declares ``op_params``, :attr:`op_internal_name` and :attr:`op_backends`
-    #: together; if any of the three is missing, all three are ``None``.
+    #: together for bulk capture. A probe-only alias can use an address and
+    #: backend declaration without this list.
     op_params: Optional[Tuple[str, ...]] = None
     #: Literal internal instance name the simulator needs before ``[<param>]``
     #: in this model's '@' vector address, for example
-    #: ``'msky130_fd_pr__nfet_01v8'``. It cannot be derived from
-    #: :attr:`pdk_device`. ``None`` when undeclared.
-    op_internal_name: Optional[str] = None
+    #: ``'msky130_fd_pr__nfet_01v8'``. A mapping supplies a separate path per
+    #: backend. ``None`` when undeclared.
+    op_internal_name: Optional[str | Dict[str, str]] = None
     #: Channel polarity, ``'n'`` or ``'p'``, declared per device because it
     #: cannot be inferred from the model name. ``None`` when undeclared; it is
     #: never guessed.
@@ -585,10 +613,22 @@ class PDKDevice:
     #: undeclared.
     op_backends: Optional[Tuple[str, ...]] = None
 
+    #: Canonical operating-point names mapped to physical simulator identifiers.
+    op_aliases: Dict[str, str] = field(default_factory=dict)
+
     _emission_spec: dict = field(default_factory=dict, repr=False)
+    _junction_geometry: str = field(default='estimate', repr=False, compare=False)
 
     def __post_init__(self):
         self.param_list = self.param_list
+
+    def __copy__(self):
+        device = type(self).__new__(type(self))
+        device.__dict__.update(self.__dict__)
+        for field in ('op_internal_name', 'op_aliases'):
+            if isinstance(device.__dict__.get(field), dict):
+                device.__dict__[field] = dict(device.__dict__[field])
+        return device
 
     def __setattr__(self, name, value):
         from silk.elements._pdk_emission import parameter_values, refuse_derived_inputs
@@ -599,7 +639,7 @@ class PDKDevice:
         object.__setattr__(self, name, value)
 
     @classmethod
-    def from_dict(cls, name: str, data: dict) -> 'PDKDevice':
+    def from_dict(cls, name: str, data: dict, *, _emission_spec=None) -> 'PDKDevice':
         """Create a PDKDevice from one entry of the standard silk YAML schema.
 
         ``spice_prefix`` is read here with the same default the factory path
@@ -616,15 +656,17 @@ class PDKDevice:
             ``pdk_unit`` and ``quantity``) and ``pinList`` are required.
             ``junction_ratings``, ``junction_ratings_provenance``,
             ``spice_prefix``, ``fault_params``, ``op_params``,
-            ``op_internal_name``, ``op_backends`` and ``polarity`` are optional.
+            ``op_internal_name``, ``op_backends``, ``op_aliases`` and ``polarity`` are optional.
 
         Returns
         -------
         PDKDevice
             The parsed device. A parameter whose ``default`` is missing or
-            null takes its ``minval`` as default; an explicit non-null
-            ``default`` (including ``0``) is kept. The three
-            ``op_*`` declarations are kept only if all three are present.
+            null takes its ``minval`` as default. Optional junction geometry
+            keeps a null default. An explicit non-null default (including
+            ``0``) is kept. Bulk operating-point capture requires all
+            three declarations. An alias can also address an explicit
+            probe when only the internal name and backends are declared.
 
         Raises
         ------
@@ -633,29 +675,30 @@ class PDKDevice:
             :class:`~silk.pdk.basepdk.ValidationError` while loading a catalog.
         silk.pdk.basepdk.ValidationError
             ``op_params`` names a parameter outside the recognised vocabulary,
-            ``op_backends`` names an unregistered backend, or ``polarity`` is
-            not ``'n'`` or ``'p'``.
+            ``op_backends`` names an unregistered backend, ``op_internal_name``
+            is malformed, or ``polarity`` is outside ``'n'`` and ``'p'``.
         ValueError
             A ``junction_ratings`` entry is neither a number nor a
             ``{min, max}`` mapping of numbers.
         """
-        from silk.elements._pdk_emission import validate_emission_spec
-        try:
-            emission_spec = validate_emission_spec(name, data)
-        except (ValueError, TypeError) as exc:
-            raise ValidationError(str(exc)) from exc
+        emission_spec = _emission_spec
+        if emission_spec is None:
+            from silk.elements._pdk_emission import validate_emission_spec
+            try:
+                emission_spec = validate_emission_spec(name, data)
+            except (ValueError, TypeError) as exc:
+                raise ValidationError(str(exc)) from None
         param_list = {}
         for param_name, constraints in data['paramList'].items():
+            default = constraints.get('default')
+            if default is None and param_name not in emission_spec.get('junction_outputs', ()):
+                default = constraints.get('minval')
             param_list[param_name] = ParameterConstraint(
                 minval=str(constraints['minval']),
                 maxval=str(constraints['maxval']),
                 pdk_unit=constraints.get('pdk_unit'),
                 quantity=constraints.get('quantity'),
-                # Same expression as the factory path: an explicit default (a numeric
-                # zero counts), or minval as the fallback when absent. Kept literally identical so the two
-                # cannot drift apart again.
-                default=(constraints['default'] if constraints.get('default') is not None
-                         else constraints.get('minval')),
+                default=default,
                 value=None,
                 emit_if_supplied=constraints.get('emit_if_supplied', False),
             )
@@ -682,18 +725,13 @@ class PDKDevice:
             )
 
         op_params = _parse_op_params(name, data.get('op_params'))
-        op_internal_name = data.get('op_internal_name')
-        if op_internal_name is not None:
-            op_internal_name = str(op_internal_name)
-        # Paired declaration (TASK-330.3): one without the other is not
-        # enough information to build a working '@' address, so it is
-        # undeclared either way rather than half-trusted.
+        op_aliases = _parse_op_aliases(name, data.get('op_aliases'), op_params or ())
         op_backends = _parse_op_backends(name, data.get('op_backends'))
-        # Triple-paired declaration (TASK-330.5, extends TASK-330.3's pair):
-        # any one of the three missing leaves the device fully undeclared --
-        # half of a working address plus a backend list nobody can use (or
-        # vice versa) is not enough to capture anything.
-        if not op_params or not op_internal_name or not op_backends:
+        op_internal_name = _parse_op_internal_name(
+            name, data.get('op_internal_name'), op_backends or ())
+        # Bulk capture needs all three declarations. Aliases may also
+        # supply physical names for explicit probes that require preflight.
+        if not op_internal_name or not op_backends or not (op_params or op_aliases):
             op_params = None
             op_internal_name = None
             op_backends = None
@@ -714,7 +752,62 @@ class PDKDevice:
             op_internal_name=op_internal_name,
             polarity=polarity,
             op_backends=op_backends,
+            op_aliases=op_aliases,
         )
+
+
+def _parse_op_internal_name(device_name, raw, backends):
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        from silk.simulation.backend import SimulatorBackend
+
+        unknown = [key for key in raw if key not in SimulatorBackend._registry]
+        if unknown:
+            raise ValidationError(
+                f"device {device_name!r}: op_internal_name has unknown backends {unknown}.")
+        missing = sorted(set(backends).difference(raw))
+        if missing:
+            raise ValidationError(
+                f"device {device_name!r}: op_internal_name is missing backends {missing}.")
+        for value in raw.values():
+            if value is None or isinstance(value, dict):
+                raise ValidationError(
+                    f"device {device_name!r}: op_internal_name requires instance paths, "
+                    f"got {value!r}.")
+            _parse_op_internal_name(device_name, value, ())
+        return dict(raw)
+    if not isinstance(raw, str) or not re.fullmatch(
+            r'[A-Za-z][\w$<>-]*(?:\.[A-Za-z][\w$<>-]*)*', raw):
+        raise ValidationError(
+            f"device {device_name!r}: op_internal_name must be a dot-separated SPICE "
+            f"instance path with a type letter at the start of each segment, got {raw!r}.")
+    return raw
+
+
+def _parse_op_aliases(device_name, raw, params):
+    from silk.simulation.backend import DEVICE_OP_PARAMS
+
+    if raw is None:
+        return {}
+    prefix = f"device {device_name!r}: op_aliases"
+    if not isinstance(raw, dict):
+        raise ValidationError(f"{prefix} must map canonical parameter names to identifiers.")
+    aliases = {}
+    for key, target in raw.items():
+        canonical = key.casefold() if isinstance(key, str) else key
+        if canonical not in DEVICE_OP_PARAMS or canonical in aliases:
+            raise ValidationError(f"{prefix} has unknown or repeated parameter {key!r}.")
+        if not isinstance(target, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', target):
+            raise ValidationError(f"{prefix} target for {key!r} must be a single identifier.")
+        aliases[canonical] = target.casefold()
+    for key, target in aliases.items():
+        if target != key and aliases.get(target, target) != target:
+            raise ValidationError(f"{prefix} cannot chain {key!r} through {target!r}.")
+    targets = {aliases.get(param, param) for param in params}
+    if len(targets) != len(set(params)):
+        raise ValidationError(f"{prefix} maps declared parameters to ambiguous targets.")
+    return aliases
 
 
 def _parse_op_params(device_name: str, raw) -> Optional[Tuple[str, ...]]:
@@ -802,7 +895,7 @@ def _pdk_unit_to_um(pdk_unit, param_name, owner):
     return _SI_TO_PDK_SCALE[_CANONICAL_LENGTH_PREFIX] / _SI_TO_PDK_SCALE[pdk_unit]
 
 
-def _numeric_or_none(raw):
+def _numeric_or_none(raw, *, spice_suffixes=False):
     """Unwrap a Variable and return ``(value, is_literal)``.
 
     ``value`` is a float, or None when the parameter is unassigned or is a
@@ -811,20 +904,23 @@ def _numeric_or_none(raw):
     and never unit-scales it, so a plain-decimal string such as the
     ``'1e-05'`` PyYAML hands back for a dot-less catalog default is a number
     in the PDK's OWN unit — read it that way here too, so the two paths
-    agree, but never apply the author→PDK factor to it.
+    agree, but never apply the author→PDK factor to it. Layout sizing also
+    accepts numeric SPICE suffixes with this same literal convention.
     """
     if hasattr(raw, 'value'):          # Variable duck-type
         raw = raw.value
-    if raw is None or isinstance(raw, bool):
+    if raw is None or isinstance(raw, (bool, np.bool_)):
         return None, False
     if isinstance(raw, str):
+        from silk.utils import parse_spice_value
+
         try:
-            return float(raw), True
+            return (parse_spice_value(raw) if spice_suffixes else float(raw)), True
         except ValueError:
             return None, True
     try:
         return float(raw), False
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, False
 
 
@@ -836,7 +932,7 @@ def _lookup(mapping, *names):
     return None, None
 
 
-def device_geometry_um(device, pdk=None):
+def device_geometry_um(device, pdk=None, *, _layout=False):
     """Return ``(W_um, L_um, M)`` for a device, or ``None`` if it has no W/L.
 
     The single accessor for device geometry. Every consumer that needs a
@@ -911,9 +1007,16 @@ def device_geometry_um(device, pdk=None):
     device = _inspection_device(device)
     from silk.elements.base import AnalogElement
 
+    def numeric(raw):
+        return _numeric_or_none(raw, spice_suffixes=_layout)
+
+    widths = ('w', 'W', 'c_width') if _layout else ('w', 'W')
+    lengths = ('l', 'L', 'c_length') if _layout else ('l', 'L')
+
     if isinstance(device, AnalogElement):
         cls = type(device)
         constraints = getattr(cls, '_param_constraints', None) or {}
+        layout_params = device._emission_spec['paramList'] if _layout else {}
         scales = getattr(cls, '_param_scales', None) or {}
         supplied = getattr(device, '_caller_supplied', None) or ()
         params = getattr(device, 'params', None) or {}
@@ -923,17 +1026,20 @@ def device_geometry_um(device, pdk=None):
             p, raw = _lookup(params, *names)
             if p is None:
                 return None, False
-            val, literal = _numeric_or_none(raw)
+            val, literal = numeric(raw)
             if val is None:
                 return None, True
             if p in supplied and not literal:
                 val *= scales.get(p, 1.0)          # author unit → PDK unit
-            c = constraints.get(p)
-            unit = c.pdk_unit if c is not None else None
+            if p in layout_params:
+                unit = layout_params[p].get('pdk_unit')
+            else:
+                c = constraints.get(p)
+                unit = c.pdk_unit if c is not None else None
             return val * _pdk_unit_to_um(unit, p, owner), True
 
-        W_um, has_w = _length_um('w', 'W')
-        L_um, has_l = _length_um('l', 'L')
+        W_um, has_w = _length_um(*widths)
+        L_um, has_l = _length_um(*lengths)
         if not (has_w and has_l):
             return None                               # no geometry declared
         if W_um is None or L_um is None:
@@ -942,7 +1048,7 @@ def device_geometry_um(device, pdk=None):
         if _p is None:
             M = 1.0                                   # no multiplier declared — SPICE default
         else:
-            M = _numeric_or_none(m_raw)[0]
+            M = numeric(m_raw)[0]
             if M is None:
                 return None                           # declared but unresolved — same rule as W/L
         return W_um, L_um, M
@@ -966,15 +1072,15 @@ def device_geometry_um(device, pdk=None):
                 scale = 1.0                           # a default is PDK-unit
             else:
                 scale = pdk._scale_factor(c.pdk_unit, c.quantity)
-            val, literal = _numeric_or_none(raw)
+            val, literal = numeric(raw)
             if val is None:
                 return None, True
             if literal:
                 scale = 1.0                           # emitted verbatim
             return val * scale * _pdk_unit_to_um(c.pdk_unit, p, owner), True
 
-        W_um, has_w = _length_um('w', 'W')
-        L_um, has_l = _length_um('l', 'L')
+        W_um, has_w = _length_um(*widths)
+        L_um, has_l = _length_um(*lengths)
         if not (has_w and has_l):
             return None
         if W_um is None or L_um is None:
@@ -983,7 +1089,7 @@ def device_geometry_um(device, pdk=None):
         if mc is None:
             M = 1.0                                   # no multiplier declared — SPICE default
         else:
-            M = _numeric_or_none(mc.value if mc.value is not None else mc.default)[0]
+            M = numeric(mc.value if mc.value is not None else mc.default)[0]
             if M is None:
                 return None                           # declared but unresolved — same rule as W/L
         return W_um, L_um, M
@@ -992,6 +1098,61 @@ def device_geometry_um(device, pdk=None):
         f'device_geometry_um: {type(device).__name__} is neither a factory '
         f'AnalogElement nor a PDKDevice; silk cannot read its geometry without '
         f'guessing a unit.')
+
+
+def device_layout_area_um2(device, pdk=None, *, packing_factor=None, instance=None):
+    """Evaluate a captured MOS footprint, or return None for non-MOS devices."""
+    from silk.circuit.device_view import _inspection_device
+    from silk.elements._pdk_emission import (
+        _evaluate_geometry_expression, emission_spec, parameter_state,
+    )
+    from silk.exceptions import NotSupportedError
+
+    device = _inspection_device(device)
+    spec = emission_spec(device)
+    if not spec.get('mos_derived'):
+        return None
+
+    name = instance or getattr(device, 'name', None) or device.device_name
+    catalog = spec.get('layout_pdk') or getattr(pdk, 'pdk_name', None)
+    device_key = f'{catalog}.{device.device_name}' if catalog else device.device_name
+    label = f"device {name!r} ({device_key})"
+    rule = spec.get('layoutGeometry')
+    if packing_factor is None:
+        guidance = ('Pass an explicit packing_factor for a W*L*m estimate, or use '
+                    'set_footprint on the enclosing block and reuse its fixed footprint.')
+        if rule is None:
+            raise NotSupportedError(
+                f'Automatic layout estimation is unavailable for {label}: '
+                f'no verified layoutGeometry rule. {guidance}')
+        params, _ = parameter_state(device)
+        nf = _numeric_or_none(params.get('nf', 1), spice_suffixes=True)[0]
+        if nf != 1:
+            raise NotSupportedError(
+                f'Automatic layout estimation is unavailable for {label}: '
+                f'only unfolded devices (nf=1) are supported. {guidance}')
+
+    geometry = device_geometry_um(device, pdk, _layout=True)
+    if geometry is None or any(not math.isfinite(x) or x <= 0 for x in geometry):
+        raise ValidationError(
+            f'Layout estimation requires resolved, finite positive W, L and m for {label}. '
+            'Assign valid dimensions or reuse a fixed footprint for the enclosing block.')
+    w, l, m = geometry
+    if packing_factor is not None:
+        return w * l * m * packing_factor
+
+    scale = _pdk_unit_to_um(rule['length_unit'], 'layoutGeometry.length_unit', label)
+    values = {**rule['constants'], 'w': w / scale, 'l': l / scale}
+    try:
+        area = _evaluate_geometry_expression(*rule['expressions']['area'], values)
+        area_um2 = m * area * scale ** 2
+    except ArithmeticError:
+        area_um2 = math.nan
+    if not math.isfinite(area_um2) or area_um2 <= 0:
+        raise ValidationError(
+            f'{label}: layoutGeometry.expressions.area must produce a finite positive area '
+            'for the resolved dimensions. Check dimensions or use an explicit packing_factor.')
+    return area_um2
 
 
 # ---------------------------------------------------------------------------
@@ -1031,7 +1192,7 @@ class BasePDK:
         (default), :py:data:`~silk.pdk.UNIT_SI`, or a prefix token (``'u'``,
         ``'n'``, ``'p'``, ``'m'``, ``'base'``).
     debug : bool, optional
-        Print the parsed catalog and netlist lines while working.
+        Print the loaded device names and device emission details.
     corners : dict, optional
         Corner name to metadata (``kind``, ``desc`` and optionally
         ``includes``). Empty by default.
@@ -1053,6 +1214,12 @@ class BasePDK:
     statistical : object, optional
         Monte Carlo facts parsed from the manifest (a ``StatisticalModels``);
         ``None`` when the PDK declares none.
+    junction_geometry : {'estimate', 'pdk_default'}, optional
+        Estimate supported junction geometry from catalog coefficients
+        (default) or leave omitted junction parameters to the PDK. Explicit
+        values take precedence under either policy.
+    routing_details : str or os.PathLike, optional
+        Path to a routing YAML file to validate and capture at construction.
 
     Attributes
     ----------
@@ -1089,7 +1256,8 @@ class BasePDK:
         The catalog YAML does not parse or lacks a required field.
     silk.exceptions.PDKError
         A device is defined twice in the catalog, or a device, pin or
-        parameter name is not a valid Python identifier.
+        parameter name is not a valid Python identifier. Also raised when
+        a declared routing file cannot be read or validated.
     OSError
         *model_list* cannot be opened.
 
@@ -1107,7 +1275,10 @@ class BasePDK:
                  debug=False, *, corners=None, default_corner='tt',
                  extra_includes=None, pdk_name=None, osdi_files=None,
                  xyce_library_location=None, xyce_extra_includes=None,
-                 statistical=None):
+                 statistical=None, junction_geometry='estimate',
+                 routing_details=None):
+        from silk.elements._pdk_emission import validate_junction_policy
+        self.junction_geometry = validate_junction_policy(junction_geometry)
         self.model_list = model_list
         self.library_location = library_location
         self.user_units = user_units
@@ -1141,6 +1312,11 @@ class BasePDK:
         self.count_devices_instantiated = 0
         self.devices_used_list = []
         self.modelCount = 0
+
+        self._routing_details = None
+        if routing_details is not None:
+            from silk.layout.routing_model import _read_routing_details
+            self._routing_details = _read_routing_details(routing_details)
 
         self.initializeDeviceList()
 
@@ -1223,26 +1399,32 @@ class BasePDK:
                 # PDK YAML with two entries for the same device name fails
                 # loudly instead of silently using the second definition.
                 config_data = yaml.load(f, Loader=_StrictSafeLoader)
-                if self.debug:
-                    print(config_data)
                 for device_name, device_data in config_data.items():
-                    _validate_device_names(device_name, device_data, yaml_path, PDKError)
-                    device = PDKDevice.from_dict(device_name, device_data)
+                    emission = _validate_device_names(
+                        device_name, device_data, yaml_path, PDKError,
+                        domain_error_type=ValidationError)
+                    if emission.get('mos_derived'):
+                        emission['layout_pdk'] = self.pdk_name
+                    device = PDKDevice.from_dict(device_name, device_data, _emission_spec=emission)
+                    device._junction_geometry = self.junction_geometry
                     self._devices[device_name] = device   # internal: keep PDKDevice
                     cls = make_device_class(
-                        device_name, device_data, is_pdk=True,
-                        param_scales=self._param_scales(device_data))
+                        device_name, {
+                            **device_data,
+                            'op_params': device.op_params,
+                            'op_internal_name': device.op_internal_name,
+                            'op_backends': device.op_backends,
+                            'op_aliases': device.op_aliases,
+                        }, is_pdk=True,
+                        param_scales=self._param_scales(device_data),
+                        junction_geometry=self.junction_geometry, _emission_spec=emission)
                     self._device_classes[device_name] = cls
                     setattr(self, device_name, cls)       # public: expose the class
-            except yaml.constructor.ConstructorError as e:
-                # Duplicate-key error from _StrictSafeLoader is raised here.
-                if 'duplicate key' in str(e):
-                    raise PDKError(
-                        f'Error: device defined multiple times in YAML: {e}'
-                    ) from e
-                raise ValidationError(f"Error parsing YAML: {e}") from e
-            except yaml.YAMLError as e:
-                raise ValidationError(f"Error parsing YAML: {e}") from e
+            except yaml.YAMLError as error:
+                diagnostic = _catalog_yaml_error(yaml_path, error)
+                if diagnostic.endswith(': duplicate key'):
+                    raise PDKError(f'Error: device defined multiple times in YAML: {diagnostic}') from None
+                raise ValidationError(diagnostic) from None
             except KeyError as e:
                 raise ValidationError(f"Missing required field in YAML: {e}") from e
 
@@ -1447,6 +1629,8 @@ class BasePDK:
                     who=pin_context(type_name, name, p), kind='pin')
                 for p in device.pin_list]
 
+        junction_outputs = device._emission_spec.get('junction_outputs', ())
+        rules = device._emission_spec.get('paramList', {})
         params = []
         for p, constraint in device.param_list.items():
             if self.debug:
@@ -1455,9 +1639,16 @@ class BasePDK:
             raw = constraint.value
             if raw is None and constraint.emit_if_supplied and not constraint.emission_set:
                 continue
+            rule = rules.get(p, {})
+            if 'allowed' in rule:
+                if raw is None:
+                    params.append((p, constraint.default, 1.0))
+                else:
+                    scale = self._scale_factor(constraint.pdk_unit, constraint.quantity)
+                    params.append((p, raw, scale))
+                continue
             from silk.elements._pdk_emission import validate_strict
-            validate_strict(constraint.default if raw is None else raw, p,
-                            device._emission_spec.get('paramList', {}).get(p, {}), name)
+            validate_strict(constraint.default if raw is None else raw, p, rule, name)
             if raw is None:
                 # Caller omitted it. Fill from the catalog, and do NOT scale:
                 # a `default:` is already in the PDK's own unit and is a fixed
@@ -1469,6 +1660,10 @@ class BasePDK:
             # Author's unit -> the PDK's own. A string passes through: it is
             # already a SPICE literal ('1u', or a parameter reference).
             scale = self._scale_factor(constraint.pdk_unit, constraint.quantity)
+            if p in junction_outputs:
+                params.append((p, param_val, scale))
+                continue
+            param_val = _python_scalar(param_val)
             if scale != 1.0 and not isinstance(param_val, str):
                 try:
                     param_val = float(param_val) * scale
@@ -1482,7 +1677,7 @@ class BasePDK:
         # The one writer, shared with AnalogElement.to_spice (TASK-416).
         str_netlist = render_pdk_device_line(
             device.spice_prefix, name, pins, device.pdk_device, params,
-            derived_params=device._emission_spec.get('derivedParams'))
+            derived_params=device._emission_spec.get('derivedParams'), device=device)
         if self.debug:
             print(str_netlist, end='')
 

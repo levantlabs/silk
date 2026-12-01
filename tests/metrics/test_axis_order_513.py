@@ -235,7 +235,7 @@ def test_descending_point_nan_support(name):
 
 def test_metric_catalog_unchanged():
     payload = json.dumps(export_metric_schema(), sort_keys=True, separators=(',', ':')).encode()
-    assert hashlib.sha256(payload).hexdigest() == 'f47ca45cb4a0666deb6a955dfe495e17888bfa63308be96cb15e27966e65c040'
+    assert hashlib.sha256(payload).hexdigest() == '5e12c982e83e8d65216a7fb8fbcede6db2b681c2a10346afe55341ae9631e7df'  # Adds accepts_complex.
 
 
 def test_clock_sample_count_matches_endpoint_tolerance():

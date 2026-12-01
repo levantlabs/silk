@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import typing
+import warnings
 
 import numpy as np
 import pytest
@@ -59,7 +60,7 @@ def test_gain_at_freq_reflects_actual_unit_not_assumption(schema):
 def test_scalar_params_separated_from_signals(schema):
     gaf = schema['gain_at_freq']
     assert gaf['signal_inputs'] == [{'name': 'sig',
-                                     'kind': 'frequency_response'}]
+                                     'kind': 'frequency_response', 'accepts_complex': True}]
     assert [p['name'] for p in gaf['parameters']] == ['freq', 'interpolate']
     freq = gaf['parameters'][0]
     assert freq['unit'] == 'Hz'
@@ -84,8 +85,8 @@ def test_multi_signal_metric(schema):
     (2026-08-23 — explicit instead of the accidental sample-0)."""
     cm = schema['cmrr_dB']
     assert cm['signal_inputs'] == [
-        {'name': 'vdiff', 'kind': 'frequency_response'},
-        {'name': 'vcm', 'kind': 'frequency_response'},
+        {'name': 'vdiff', 'kind': 'frequency_response', 'accepts_complex': True},
+        {'name': 'vcm', 'kind': 'frequency_response', 'accepts_complex': True},
     ]
     assert [p['name'] for p in cm['parameters']] == ['freq']
     assert cm['parameters'][0]['required'] is False   # has a default
@@ -93,7 +94,7 @@ def test_multi_signal_metric(schema):
 
 def test_two_scalar_params(schema):
     inb = schema['integrated_noise']
-    assert inb['signal_inputs'] == [{'name': 'sig', 'kind': 'noise_density'}]
+    assert inb['signal_inputs'] == [{'name': 'sig', 'kind': 'noise_density', 'accepts_complex': False}]
     assert [p['name'] for p in inb['parameters']] == ['f1', 'f2']
     assert all(p['unit'] == 'Hz' for p in inb['parameters'])
 
@@ -111,7 +112,7 @@ def test_noise_density_at_freq_unit_is_the_inputs_own_unit(schema):
     result-in-the-input's-unit."""
     ndf = schema['noise_density_at_freq']
     assert ndf['unit'] == '[y]'
-    assert ndf['signal_inputs'] == [{'name': 'sig', 'kind': 'noise_density'}]
+    assert ndf['signal_inputs'] == [{'name': 'sig', 'kind': 'noise_density', 'accepts_complex': False}]
 
 
 def test_integrated_noise_unit_is_relative_to_the_inputs_own_unit(schema):
@@ -124,7 +125,90 @@ def test_integrated_noise_unit_is_relative_to_the_inputs_own_unit(schema):
     for ``noise_density_at_freq``."""
     inb = schema['integrated_noise']
     assert inb['unit'] == '[y]*sqrt([x])'
-    assert inb['signal_inputs'] == [{'name': 'sig', 'kind': 'noise_density'}]
+    assert inb['signal_inputs'] == [{'name': 'sig', 'kind': 'noise_density', 'accepts_complex': False}]
+
+
+# Supply required scalar arguments while leaving optional arguments at their
+# defaults. These values lie inside the synthetic sweeps and clock grids.
+_COMPLEX_PROBE_PARAMS = {
+    'x': 16., 'kind': 'rms', 'floor': 0.01, 'initial': 0., 'target': 1.,
+    'period': 16., 'threshold': 0.5, 'tclk': 1., 'f1_hz': 1 / 16,
+    'f2_hz': 5 / 64, 'n': 2, 'symbol_period': 4., 'modulation': 'qpsk',
+    'full_scale': 2., 'n_bits': 6, 'f_pass': 16., 'f_stop': 16.,
+    'freq': 16., 'f1': 2., 'f2': 50., 'rs': 50., 'temp_sim_k': 290.,
+}
+
+
+def _complex_probe_signal(slot):
+    name, kind = slot['name'], slot['kind']
+    x = np.arange(65, dtype=float)
+    y = .5 + .45 * np.cos(2 * np.pi * x / 16) + .04 * np.sin(2 * np.pi * 5 * x / 64)
+    xlabel, quantity, unit = 'time', 'voltage', 'V'
+    if kind == 'frequency_response':
+        x = x + 1.
+        y = 4 / (1 + 1j * x / 8) ** 3
+    elif kind == 'noise_density':
+        x = x + 1.
+        y = np.sqrt(1. + 20. / x) * 1e-9
+        unit = 'V/sqrt(Hz)'
+    elif kind == 'code_transitions':
+        x, y = x[:63], x[1:64] / 32
+        xlabel = 'code'
+    elif kind == 'power_sweep':
+        y = 10 + x - np.maximum(x - 20, 0) / 2
+        xlabel, unit = 'power', 'dBm'
+    if kind in ('frequency_response', 'noise_density'):
+        xlabel = 'frequency'
+    if name == 'sig_i':
+        quantity, unit = 'current', 'A'
+    if name == 'sig_out_falling':
+        y = 1 - y
+    return Signal(name, quantity, xlabel, unit, x, y)
+
+
+@pytest.mark.parametrize('name', sorted(export_metric_schema(include_metadata=False)))
+def test_all_metric_slots_report_complex_sample_handling(schema, name):
+    spec = schema[name]
+    metric = get_metric(name)
+    slots = spec['signal_inputs']
+    baseline = {slot['name']: _complex_probe_signal(slot) for slot in slots}
+    params = {p['name']: _COMPLEX_PROBE_PARAMS[p['name']]
+              for p in spec['parameters'] if p['required']}
+    from silk.metrics.diagnostics import MetricWarning
+    from silk.signals.kinds import KindMatch
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', MetricWarning)
+        metric(**baseline, **params)
+
+    for slot in slots:
+        sig = baseline[slot['name']]
+        imag = .41 + np.sin(.19 * sig.x) ** 2
+        kind = SIGNAL_KINDS[slot['kind']]
+        results = []
+        # A pure-real complex array is still valid evidence for an AC slot.
+        # Varying only the imaginary component detects silent projections.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            for scale in (0., .1, 1., 10.):
+                y = sig.y.real + 1j * scale * imag
+                if scale == 0 and slot['kind'] != 'frequency_response':
+                    y = y.real
+                probe = Signal(sig.name, sig.type, sig.xlabel, sig.ylabel, sig.x, y)
+                if kind.check(probe) is KindMatch.CONFLICTS:
+                    break
+                try:
+                    results.append(metric(**{**baseline, slot['name']: probe}, **params))
+                except ValueError as exc:
+                    assert ('complex samples' in str(exc)
+                            or 'real voltage samples' in str(exc)), (name, exc)
+                    break
+        accepts = (
+            len(results) == 4
+            and all(w.category.__name__ != 'ComplexWarning' for w in caught)
+            and not np.allclose(results[0], results, equal_nan=True, atol=0.)
+        )
+        assert slot['accepts_complex'] is accepts, (name, slot['name'])
 
 
 class TestReflectionContract:
@@ -163,7 +247,9 @@ class TestReflectionContract:
                 kinds = [m for m in metadata if isinstance(m, SignalKind)]
                 assert len(kinds) == 1, (name, n)
                 expected.append({'name': n, 'kind': kinds[0].name})
-            assert spec['signal_inputs'] == expected, name
+            actual = [{key: slot[key] for key in ('name', 'kind')}
+                      for slot in spec['signal_inputs']]
+            assert actual == expected, name
 
     def test_no_signal_input_exports_without_a_kind(self, schema):
         """AC#1 — the whole point of v2's shape. A slot with no kind is a
@@ -173,7 +259,7 @@ class TestReflectionContract:
             if name == '_meta':
                 continue
             for entry in spec['signal_inputs']:
-                assert set(entry) == {'name', 'kind'}, name
+                assert set(entry) == {'name', 'kind', 'accepts_complex'}, name
                 assert entry['kind'] in SIGNAL_KINDS, (name, entry)
                 seen += 1
         # The catalog measured at T-D: 71 signal inputs across 61 metrics;
@@ -217,8 +303,7 @@ class TestReflectionContract:
         assert 'sig' in inspect.signature(M.dc_gain_dB).parameters
 
     def test_signal_subclass_detected(self):
-        """A metric annotated with a Signal *subclass* is a signal input, not a
-        scalar param (review finding on _is_signal_param)."""
+        """A Signal subclass annotation identifies a signal input."""
         from silk.signals.schema import metric
         from silk.signals.spice import NgspiceSignal
 
@@ -230,7 +315,7 @@ class TestReflectionContract:
         try:
             spec = metric_schema(_probe)
             assert spec['signal_inputs'] == [{'name': 'sig',
-                                              'kind': 'transient'}]
+                                              'kind': 'transient', 'accepts_complex': False}]
             assert [p['name'] for p in spec['parameters']] == ['thr']
         finally:
             # Do not leak a fixture metric into the process-wide registry:
@@ -664,7 +749,7 @@ def _string_params(schema):
 
 
 class TestParamChoices:
-    """TASK-194 (design §5.2, owner decision D2a) — the permitted values of a
+    """The permitted values of a
     string param are REFLECTED from its ``Literal[...]`` annotation.
 
     Before this, a consumer reading the schema saw ``type: "str"`` and had no
@@ -889,7 +974,7 @@ class TestChoicesConformance:
 
     def test_window_none_is_refused_like_any_other_bogus_value(self, schema):
         """The legacy string ``'none'`` alias of ``'rectangular'`` is GONE
-        (owner ruling 2026-09-13): the declared ``choices`` and the body guard
+        and the declared ``choices`` and body guard
         agree exactly, so nothing outside ``choices`` is tolerated on input.
         ``None`` (the object) remains accepted because ``optional`` says so.
         """
@@ -997,7 +1082,7 @@ class TestSignalKinds:
     fits which slot, and can refuse a metric no probe will ever satisfy.
     """
 
-    #: THE ALLOW-LIST (reviewer finding 1 on TASK-196). ``any`` has a
+    #: ``any`` has a
     #: ``produced_by`` naming every analysis, so a slot annotated ``any`` is
     #: refused by nobody — it is the escape hatch with no guard, and the lazy
     #: pick whenever a kind is unclear. It is CORRECT for exactly one family:
@@ -1042,16 +1127,16 @@ class TestSignalKinds:
         ('offset_error_lsb', 'sig'),
         ('gain_error_lsb', 'sig'),
         ('full_scale_error_lsb', 'sig'),
-        # reviewer finding 2 on TASK-196: a goal is a waveform the USER
+        # The goal is a waveform the user
         # writes down. Offering error_norm wired to two probes would compute
         # the difference between two measurements and call it an error
-        # against a target.
+        # against a target (TASK-196).
         ('error_norm', 'goal'),
         ('relative_error_norm', 'goal'),
-        # TASK-200 (design §9, owner decision D5a): a power sweep is
+        # A power sweep is
         # assembled from a parameter sweep across N runs, not produced by any
         # single analysis. This entry is why p1db can be IN the catalog --
-        # re-decorated, discoverable, callable -- and still never offered.
+        # re-decorated, discoverable, callable -- and still never offered (TASK-200).
         ('p1db', 'sig'),
     }
 
@@ -1121,7 +1206,7 @@ class TestSignalKinds:
         can_author = {'tran', 'ac', 'dc', 'noise'}
 
         assert schema['p1db']['signal_inputs'] == [
-            {'name': 'sig', 'kind': 'power_sweep'}]
+            {'name': 'sig', 'kind': 'power_sweep', 'accepts_complex': False}]
         assert kinds['power_sweep']['produced_by'] == []
         assert not all(set(kinds[e['kind']]['produced_by']) & can_author
                        for e in schema['p1db']['signal_inputs'])
@@ -1155,8 +1240,8 @@ class TestSignalKinds:
         round_tripped = json.loads(export_metric_schema_json())
         assert round_tripped == json.loads(json.dumps(schema))
         assert round_tripped['error_norm']['signal_inputs'] == [
-            {'name': 'sig', 'kind': 'any'},
-            {'name': 'goal', 'kind': 'reference_waveform'},
+            {'name': 'sig', 'kind': 'any', 'accepts_complex': True},
+            {'name': 'goal', 'kind': 'reference_waveform', 'accepts_complex': False},
         ]
         assert round_tripped['_meta']['format_version'] == '2.0'
 

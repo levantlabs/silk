@@ -1114,3 +1114,110 @@ def test_cli_rejects_invalid_manifest_process_warning(monkeypatch, capsys, warni
     diagnostic = ('library.statistical.process must be a mapping' if warning is None
                   else 'library.statistical.process.warnings[0]')
     assert diagnostic in out
+
+
+def test_validate_cli_does_not_print_private_yaml_or_formula_errors(tmp_path, capsys):
+    from silk.pdk import BasePDK
+    from silk.pdk.basepdk import ValidationError
+    from silk.pdk.validate import main
+    from tests.test_sky130_fingers import _PRIVATE_FACTOR, _private_junction_spec, _write_private_catalog
+
+    entry = _private_junction_spec()
+    entry['junctionGeometry']['expressions']['ad'] = f'{_PRIVATE_FACTOR}('
+    path = _write_private_catalog(tmp_path / 'private.yaml', {'generic_fet': entry})
+    assert main(['--yaml', str(path), '--lib', '/dev/null']) == 1
+    diagnostic = capsys.readouterr().out
+    assert str(path) in diagnostic and 'junctionGeometry.expressions.ad' in diagnostic
+    assert _PRIVATE_FACTOR not in diagnostic
+
+    path.write_text(f'generic_fet: [{_PRIVATE_FACTOR}\n')
+    import traceback
+    with pytest.raises(ValidationError) as error:
+        BasePDK(path, '/dev/null')
+    assert str(path) in str(error.value)
+    assert _PRIVATE_FACTOR not in ''.join(traceback.format_exception(error.value))
+    assert main(['--yaml', str(path), '--lib', '/dev/null']) == 1
+    diagnostic = capsys.readouterr().out
+    assert str(path) in diagnostic and 'YAML' in diagnostic
+    assert _PRIVATE_FACTOR not in diagnostic
+
+
+@pytest.mark.parametrize('content, reason', [
+    (b'private_coefficient: [', 'invalid YAML'),
+    (b'private_coefficient: \xff', 'invalid UTF-8'),
+])
+def test_routing_details_only_reports_safe_errors(tmp_path, capsys, content, reason):
+    from silk.pdk.validate import main
+
+    path = tmp_path / 'routing.yaml'
+    path.write_bytes(content)
+    assert main(['--routing-details', str(path)]) != 0
+    output = capsys.readouterr()
+    assert 'routing.yaml' in output.out
+    assert str(tmp_path) not in output.out
+    assert 'private_coefficient' not in output.out
+    assert reason in output.out
+    assert output.err == ''
+
+
+def test_routing_details_only_bypasses_registry_and_catalog(tmp_path, monkeypatch):
+    from silk.pdk import registry, validate
+    from tests.layout.test_routing_model import _write_routing
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('routing-only validation accessed a device catalog')
+
+    monkeypatch.setattr(registry, 'manifest', unexpected)
+    monkeypatch.setattr(validate, '_catalog_identifier_errors', unexpected)
+    routing = _write_routing(tmp_path / 'routing.yaml')
+    assert validate.main(['--routing-details', str(routing)]) == 0
+
+
+def test_routing_details_with_explicit_catalog_or_pdk(tmp_path, capsys):
+    from silk.pdk.validate import main
+    from tests.layout.test_routing_model import _write_routing
+
+    catalog = tmp_path / 'devices.yaml'
+    catalog.write_text('{}')
+    lib = tmp_path / 'models.spice'
+    lib.write_text('* empty library\n')
+    routing = _write_routing(tmp_path / 'routing.yaml')
+    args = ['--yaml', str(catalog), '--lib', str(lib), '--routing-details', str(routing)]
+    assert main(args) == 0
+    assert '0 devices' in capsys.readouterr().out
+    routing.unlink()
+    assert main(args) == 1
+    assert 'routing.yaml' in capsys.readouterr().out
+    assert main(['--pdk', 'sky130', '--routing-details', str(routing)]) == 1
+    assert 'routing.yaml' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('expressions', [
+    {'area': 'w * (l + private_landing'},
+    {'area': 'w + l + private_landing'},
+    {'area': 'w * (l + private_landing) * 1e400'},
+    {'area': '-w * (l + private_landing)'},
+    {'area': 'w * (l + private_landing) / (w / l - 1)'},
+    {'perimeter': 'w + l + private_landing'},
+])
+def test_cli_checks_layout_expressions_without_exposing_private_inputs(
+        expressions, tmp_path, capsys):
+    from silk.exceptions import PDKError
+    from silk.pdk import BasePDK
+    from silk.pdk.validate import main
+    from tests.test_sky130_fingers import _private_layout_spec, _write_private_catalog
+
+    entry = _private_layout_spec()
+    entry['layoutGeometry']['expressions'] = expressions
+    path = _write_private_catalog(tmp_path / 'private.yaml', {'generic_fet': entry})
+    with pytest.raises(PDKError, match=r'generic_fet.*layoutGeometry\.expressions') as error:
+        BasePDK(path, '/dev/null')
+    assert main(['--yaml', str(path), '--lib', '/dev/null']) == 1
+    diagnostic = capsys.readouterr().out
+    assert 'generic_fet' in diagnostic and 'layoutGeometry.expressions' in diagnostic
+    chain = error.value
+    while chain is not None:
+        diagnostic += str(chain)
+        chain = chain.__context__
+    for secret in ('private_landing', 'private-layout-source', '0.789123'):
+        assert secret not in diagnostic

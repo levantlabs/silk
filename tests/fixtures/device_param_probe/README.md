@@ -1,14 +1,13 @@
-# TASK-330.8 AC#1 verification fixtures
+# Device parameter probe fixtures
 
 Hand-written decks (SPICE structure derived from `tests/fixtures/op_point/`'s
-decks) and their captured ngspice/Xyce output, backing TASK-330.8's spike:
+decks) and their captured ngspice/Xyce output demonstrate
 **"one probe spelling for a device parameter, used the same way in every
 analysis"** — specifically, whether the parameters a *probe* would request
 are readable **per point**, in **op, DC sweep, transient and AC**, when the
 `save`/`.print` line is issued **before** the analysis runs (the shape a
 probe needs, as opposed to `save_device_params`'s post-run `op1` capture —
-see TASK-330.3/330.4). Nothing here is consumed by production code; the
-design proposal (AC#2) and the build come in a later spawn.
+see the operating-point fixtures).
 
 Environment: `PDK_ROOT=$PDK_ROOT` (sky130A). ngspice 42 = system
 `/usr/bin/ngspice`; ngspice 47 = `$SILK_NGSPICE_BIN`
@@ -41,18 +40,16 @@ hand-read numbers.
 - `tran_10k_baseline.sp` / `tran_10k_with_params.sp` — 20 flat NMOS
   instances (same topology as `op_point/tran_size_{baseline,with_params}.sp`,
   scaled from `.tran 10n 10u` to **`.tran 10n 100u`** = 10,001 points), to
-  measure per-probe capture cost on a *long* transient as AC#1 asks (330.1's
-  own cost check used ~1000 points).
+  measure per-probe capture cost on a long transient.
 - `flat_hierarchy_check.sp` / `flat_tran_check.sp` — isolation decks (flat
   top-level `XM1`, no `dut` wrapper, matching
   `tests/test_op_point_params.py::_single_nmos_tb`'s exact geometry/bias)
   used to pin down the ngspice-42-vs-47 `cgso`/`cgdo`/`cgbo` divergence
   below to *save ordering*, not hierarchy depth.
 - `xyce_dc_sweep.cir` — Xyce, `.dc vvg 0 1.8 0.05` (37 points), prints
-  `N(...:GM/GDS/VTH/VDSAT)` + `ID(...)` per point. Answers the task's
-  explicitly-flagged "per-point N() in .dc ... on Xyce 7.10 is unverified".
+  `N(...:GM/GDS/VTH/VDSAT)` + `ID(...)` per point on Xyce 7.10.
 - `xyce_tran.cir` — Xyce, `.tran 1n 5n`, prints the same N()/ID() columns
-  per timestep. Answers "... and .tran ... is unverified".
+  per timestep on Xyce 7.10.
 - `xyce_tran_10k_baseline.cir` / `xyce_tran_10k_with_params.cir` — Xyce
   20-device analogue of the ngspice tran-cost decks, `XYCE_OP_CAPABILITY`
   columns only (`id vgs vds vbs vth vdsat gm gds` — Xyce doesn't expose
@@ -63,7 +60,7 @@ hand-read numbers.
 - `compare_vectors.py` — loads two rawfiles via silk's own
   `read_rawfile` (read-only; `PYTHONPATH=<worktree>` needed) and diffs
   every vector name and value the two share, to check the "no perturbation
-  of the main analysis's own vectors" claim (AC#1) at full 10k-point scale.
+  of the main analysis's own vectors" claim at full 10k-point scale.
 
 ## Committed rawfiles
 
@@ -82,7 +79,7 @@ PYTHONPATH=<worktree> <worktree>/.venv/bin/python compare_vectors.py \
     ngspice42_tran_10k_baseline.raw ngspice42_tran_10k_with_params.raw
 ```
 
-## AC#1 findings
+## Measurements
 
 ### (a) Readable per point, by analysis and backend
 
@@ -183,18 +180,10 @@ for these three per `tests/test_op_point_params.py::test_op_only` and
   (what a probe naturally needs, so ngspice populates it per-point) →
   `nan` on 42, **real values on 47**, on every analysis type.
 
-**Implication for AC#2 (not resolved here, spike only):** the "a probe
-may name any parameter the backend supports, validated before the run,
-refused by name+what's-available if not" design (task Implementation
-Notes) needs the "what's available" answer to be **per ngspice binary**,
-not just per (backend, param, analysis) — at least for `cgso`/`cgdo`/
-`cgbo` on sky130. Whether 47's non-zero values are a real physical
-overlap-cap computation (plausible — the magnitudes are sane for a W=1µm
-device and self-consistent across analyses) or a stale/uninitialized read
-that happens to look plausible was **not** determined here (would need a
-sensitivity/geometry sweep to confirm physical scaling, out of scope for
-a spike); flagging as a fact-with-evidence for AC#2/the reviewer to rule
-on, per this task's own "if this probe surprises, flag it" convention.
+Probe availability for `cgso`, `cgdo` and `cgbo` on sky130 depends on the
+ngspice binary and save ordering. The nonzero readings from ngspice 47
+are consistent across analyses for this W=1 µm device. These fixtures do
+not measure their scaling with bias or geometry.
 
 ### (d) Byte-identity of the main analysis's own vectors
 
@@ -209,5 +198,4 @@ Confirmed at full 10k-point scale on **both** backends via
   extra `N()`/`ID()` vectors added, 0 missing → `RESULT: BYTE-IDENTICAL`.
 
 Requesting extra per-device saves does not perturb either simulator's
-Newton solve or its existing output vectors, on real data, at the scale
-the task asked for.
+Newton solve or its existing output vectors in these runs.

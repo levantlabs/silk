@@ -6,7 +6,9 @@ Split out of ``modules.py`` as a per-subsystem **part**. ``_TestbenchMethods`` i
 from silk.circuit.emitted_names import emitted_submodule_name
 import inspect
 import weakref
-from silk.circuit.test_placement import execution_scope, selected_test, authored_test, current_placement
+from silk.circuit.test_placement import (
+    SelectedTestbench, execution_scope, selected_test, authored_test, current_placement,
+)
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 from silk.circuit.module_test import (
@@ -66,15 +68,30 @@ def _execution_nodes(module, *, recursive, ambient=None, supply=None):
     return tuple(replace(entry, test=selected_test(module, entry)) for entry in entries)
 
 
-def _check_process_sources(nodes, *, standalone=None, corner=None):
-    """One invocation promises one chip: reject conflicting process sources first."""
+def _check_process_sources(nodes, *, standalone=None, corner=None, tests=None):
+    """Reject conflicting process sources before runs on one chip.
+
+    A suite can supply ordered (alias, handle, corner) triples with a corner
+    per test. Otherwise use the existing execution nodes or standalone bench.
+    """
     from silk.exceptions import VariationError
     from silk.simulation._behavioral_variation import resolve_test
     from contextlib import nullcontext
     processes = {}
-    entries = nodes if standalone is None else (None,)
-    for entry in entries:
-        scope = execution_scope(entry) if entry is not None else nullcontext(standalone)
+
+    def scoped_tests():
+        if tests is not None:
+            for alias, handle, request in tests:
+                scope = (execution_scope(handle._entry()) if isinstance(handle, SelectedTestbench)
+                         else nullcontext(handle))
+                yield alias, scope, request
+        elif standalone is not None:
+            yield None, nullcontext(standalone), corner
+        else:
+            for entry in nodes:
+                yield entry.report_key, execution_scope(entry), corner
+
+    for alias, scope, request in scoped_tests():
         with scope as test:
             if (not isinstance(test, ModuleTestbench)
                     or test.netlist is None
@@ -82,7 +99,9 @@ def _check_process_sources(nodes, *, standalone=None, corner=None):
                 continue
             from silk.circuit.module_test import _planned_conditions
             try:
-                planned = test._plan_runs(corner=corner, _deterministic=True) if (test._variable_lists or test._groups) else None
+                planned = None
+                if test._variable_lists or test._groups:
+                    planned = test._plan_runs(corner=request, _deterministic=True)
             except ConfigurationError:
                 raise
             except Exception:
@@ -101,7 +120,7 @@ def _check_process_sources(nodes, *, standalone=None, corner=None):
                     resolved = record.resolved
                     if resolved.variation != 'process':
                         continue
-                    report_key = entry.report_key if entry is not None else test.test_name
+                    report_key = alias if alias is not None else test.test_name
                     place = (f'test {report_key!r}, point {getattr(point, "key", None)!r}, '
                              f'block {record.block!r}, param {record.param!r}')
                     previous, previous_place = processes.setdefault(resolved.name, (resolved, place))

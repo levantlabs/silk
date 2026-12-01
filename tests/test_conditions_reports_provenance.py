@@ -75,16 +75,16 @@ def test_report_json_values_null_and_old_files():
     assert _measurement_from_dict(old).corner == 'ff'
 
 
-def test_provenance_v3_carries_kinds_and_v1_stays_readable():
+def test_provenance_v4_carries_kinds_and_v1_stays_readable():
     c = OperatingConditions('silk', 'ngspice', None, corner_kind='none',
                             supply_kind='none')
     rec = build(run_origin='silk-launch', launch=None, prepared=None,
                 pdk_name=None, conditions=c)
     d = rec.to_dict()
-    assert SCHEME == 'silk.provenance/v3' == d['scheme']
+    assert SCHEME == 'silk.provenance/v4' == d['scheme']
     assert d['corner_kind'] == 'none' and d['supply_kind'] == 'none'
     assert 'corner_kind' in FIELDS and 'supply_kind' in FIELDS
-    v1 = {k: v for k, v in d.items() if k not in ('corner_kind', 'supply_kind')}
+    v1 = {k: v for k, v in d.items() if k not in ('corner_kind', 'supply_kind', 'parasitics')}
     v1['scheme'] = 'silk.provenance/v1'
     old = _provenance_from_list([v1])[0]
     assert old.scheme == 'silk.provenance/v1'
@@ -129,3 +129,21 @@ def test_supply_sweep_summary_and_optional_codec_field_preserve_old_bytes():
     assert c.to_dict()['supply_sweep'] == {'start': 0, 'stop': 2, 'step': 0.5}
     assert _conditions(c.to_dict()) == c
     assert 'supply sweep' in SpecReport('tb', 'm', {}, operating_conditions=c).summary()
+
+
+def test_behavioral_launch_snapshots_input_application_independently(tmp_path):
+    from silk.simulation.behavioral_backend import behavioral_element_notes
+    from silk.simulation.provenance import from_module
+    from tests.test_behavioral_rawresult import _top
+    from tests.test_provenance import _application_stamp, _attach_application_stamp
+
+    module = _top(tmp_path)
+    _attach_application_stamp(module, _application_stamp(), net='vout')
+    module._prepared_deck_record = {'parasitics': [dict(_application_stamp('d'), owner_path='$')]}
+    with pytest.warns(UserWarning, match="ignored C load"):
+        module.simulate()
+    module._parasitics_stamp['estimate_sha256'] = 'e' * 64
+    producing = from_module(module)
+    assert producing.simulator == 'behavioral'
+    assert producing.parasitics == [dict(_application_stamp(), owner_path='$')]
+    assert any('ignored C load' in note for note in behavioral_element_notes(module))

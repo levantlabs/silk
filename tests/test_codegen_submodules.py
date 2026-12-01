@@ -976,3 +976,15 @@ def test_bus_names_construct_and_preserve_bits(
         deck = Path(deck).read_text()
     for name in (['u'] if array is None else ['u<0>', 'u<1>']):
         assert f'x{name} {bus_name}[0] {bus_name}[1] scalar leaf' in deck
+
+
+def test_numpy_submodule_parameters_preserve_input_and_reject_containers():
+    import numpy as np
+
+    entry = {'instance_name': 'leaf', 'nets': {},
+             'module_ref': {'import_path': 'child', 'module_var': 'mod'},
+             'parameters': {'code': np.int64(2**53 + 1)}}
+    assert SubmoduleSpec.from_dict(entry).parameters['code'] is entry['parameters']['code']
+    entry['parameters']['code'] = np.array([1])
+    with pytest.raises(TypeError, match=r"parameters\['code'\]"):
+        SubmoduleSpec.from_dict(entry)

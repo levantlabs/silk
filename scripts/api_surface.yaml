@@ -72,6 +72,7 @@ include:
   - silk.circuit.modules_testbench.TestEntry
   - silk.circuit.monte_carlo.derive_sample_seed
   - silk.circuit.monte_carlo.wilson_interval
+  - silk.circuit.monte_carlo.clopper_pearson_bound
   - silk.simulation.backend.SpiceBackend
   - silk.simulation.backend.DEVICE_OP_PARAMS
   - silk.metrics.diagnostics.MetricWarning

@@ -5,7 +5,7 @@ prefixes with installed models. `--simulate` also builds and runs a small
 circuit per device; neither pass verifies performance or pin order.
 
 Only sky130 is release-validated for transistor simulation.
-GF180MCU and SG13G2 are registered preview/catalog integrations; a local
+GF180MCU, SG13G2 and ASAP7 are registered preview/catalog integrations; a local
 validation result does not change that support boundary.
 
 ## Run the validator
@@ -51,6 +51,28 @@ line includes the device count and `no issues (scope: ...)`. For device
 validation issues, failure output names each device, issue kind and detail.
 Counts and paths depend on the catalog and model installation.
 
+## Validate a routing file
+
+Run the same routing parser used by the PDK loader without loading a device
+catalog, looking up simulator models, or launching a simulator.
+
+```bash
+python -m silk.pdk.validate --routing-details path/to/routing.yaml
+```
+
+Add `--pdk NAME` or `--yaml PATH` to run device catalog validation as well.
+A registered PDK's manifest-declared routing file is also checked during
+normal PDK loading. Routing errors identify the file by basename and the
+failing field. Routing factories use captured data for area-plus-fringe
+estimates. PDK loading rejects obsolete inline `routing:` declarations.
+Migrate them to a separate sourced file referenced by `routing_details`.
+
+Optional `current_limits` are validated with the same parser. Validation
+checks the statistic and measure, units, positive limit, exact Celsius
+temperature, direction, inclusive width domain and source reference.
+Availability also depends on each estimate's annotations and caller
+assertions. See the [qualified row schema](adding-a-pdk.md#optional-routing-data).
+
 ## What the static pass checks
 
 The validator follows `.include`, `.inc` and file-based `.lib` references
@@ -73,6 +95,25 @@ against the collected `.subckt` and `.model` definitions:
 The emission check distinguishes subcircuit calls from primitive lines; it
 does not verify that every primitive uses the correct device letter. The
 static pass also does not check parameter values against model bins.
+
+### Junction geometry declarations
+
+During catalog loading, the static pass checks each `junctionGeometry`
+declaration and validates every family using a shared YAML anchor.
+
+- The mode, source reference and fields must match model ownership or the
+  expressions format.
+- Inputs must name canonical parameters with the declared domains, native
+  units, and valid defaults where required. Length constants must be positive,
+  finite and tagged in the native unit.
+- Expression families must expose all four optional geometry outputs with the
+  matching area or length units. Each expression must use allowed arithmetic,
+  declared symbols and compatible dimensions.
+- Duplicate keys and YAML merge keys are rejected. Diagnostics give the
+  catalog location or family and field while keeping formula text private.
+
+Compare resulting geometry against the PDK netlister to confirm the equations
+match the source. See [Junction geometry](adding-a-pdk.md#junction-geometry-junctiongeometry).
 
 ### Junction ratings and their sources
 

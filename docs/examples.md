@@ -1,6 +1,6 @@
 # Examples guide
 
-`silk/examples/` ships 82 runnable scripts, from a 30-line behavioral demo up
+`silk/examples/` ships 83 runnable scripts, from a 30-line behavioral demo up
 to a full transistor-level PLL closing lock in SPICE. This guide is the
 human-facing map: what to read first, and where to go for a given topic.
 
@@ -40,6 +40,8 @@ described in each row:
   OSDI-capable ngspice (`$SILK_NGSPICE_BIN` — PATH's stock ngspice-42 cannot
   load SG13G2's plugins) — see the
   [SG13G2 section](installing-the-pdk.md#sg13g2-simulates-end-to-end-with-two-environment-requirements-silk-cannot-supply).
+- **ASAP7 + ngspice** — uses the predictive ASAP7 model install under
+  `$PDK_ROOT/asap7` with an OSDI-capable ngspice or Xyce.
 
 The label covers the advertised workflow, not merely a zero exit status. Some
 SPICE examples catch a missing simulator and print a reduced build-only
@@ -98,8 +100,8 @@ they're not repeated in the topic tables.
    — **PDK + ngspice.** Sizes a sampling buffer from gain, bandwidth and
    settling requirements, then simulates it at two temperatures and supplies.
    Saves measurements and currents to a database, rebuilds the circuit, and
-   reloads one set of results. Uses the saved currents to size wiring,
-   estimates parasitics, and measures the resulting bandwidth change.
+   reloads one set of results. Uses the PDK's routing data to estimate
+   minimum-width wire capacitance and measures the resulting bandwidth change.
    Compares reports and generates a netlist from the same circuit.
    `python -m silk.examples.design_loop_walkthrough [OUT_DIR]`.
 
@@ -113,8 +115,8 @@ they're not repeated in the topic tables.
    — **SG13G2 + ngspice.** Runs the process with SG13G2's compiled OSDI models.
    Demonstrates why silk refuses device-current recording with this backend
    configuration (see [known issues](known_issues.md)), then reloads metrics
-   and spec measurements without currents. Its layout estimate therefore
-   uses minimum wire widths. Compares bandwidth before and after parasitics.
+   and spec measurements without currents. The walkthrough skips layout
+   feedback because SG13G2 routing data is unavailable.
    `python -m silk.examples.design_loop_walkthrough_sg13g2 [OUT_DIR]`.
 
 ## By topic
@@ -150,6 +152,7 @@ matching.
 | `bandgap_example.py` | A real hierarchical design (a bandgap voltage reference) built from smaller amplifier blocks, with temperature coefficient as a first-class spec. | PDK + ngspice |
 | `gm_id_lookup.py` | gm/Id sizing lookup curves for sky130 NMOS and PMOS at two L values, built from `tb.probe('M1:gm')` device-parameter probes over one DC sweep and `Signal.versus()` (re-plot one Signal against another's values): gm/Id vs Id/W, gm/gds vs gm/Id, ft vs gm/Id, Id/W vs gm/Id. Reads a design point off the curves (pick gm/Id, get Id/W, gain and W), checks gm/Id against `op_table()` at the same bias, checks the W independence of the curves, and reports where sky130's binned PMOS models make gm/Id non-monotonic. Writes a self-contained HTML page. | PDK + ngspice |
 | `amplifier_variants_example.py` | Placing one parameterised amplifier several times with different sizes and load caps, and reading the `.subckt` names that `variants=True` gives each distinct build (`cs_amp_<hash>`). | PDK only |
+| `cs_amp_asap7.py` | Biasing and characterizing a common-source FinFET stage with embedded OP and AC benches. Run `main(simulator="xyce")` to select Xyce. | ASAP7 + ngspice |
 
 ### Testbenches, metrics & specs
 
@@ -289,15 +292,15 @@ Loads layout constraints from a JSON file with `silk.constraints.serialization.f
 
 ### `design_loop_walkthrough.py`
 
-Builds a five-transistor OTA with a bias mirror from gain, bandwidth and settling requirements. Measures the circuit at 27 °C/1.8 V and 85 °C/1.62 V, saves metrics, spec results and currents, then rebuilds the design and reloads a selected set of results. Uses those currents to estimate wire widths and parasitics, simulates the bandwidth change, and compares reports. Also demonstrates that results from a different circuit are rejected with `EvidenceMismatchError`.
+Builds a five-transistor OTA with a bias mirror from gain, bandwidth and settling requirements. Measures the circuit at 27 °C/1.8 V and 85 °C/1.62 V, saves metrics, spec results and currents, then rebuilds the design and reloads a selected set of results. Uses sky130 routing data to estimate minimum-width wire capacitance, injects it to VSS, simulates the bandwidth change, and compares reports. Also demonstrates that results from a different circuit are rejected with `EvidenceMismatchError`.
 
 ### `design_loop_walkthrough_gf180mcu.py`
 
-Repeats the design process on GF180MCU using 3.3 V devices. Checks that dimensions in metres in the emitted netlist agree with dimensions in microns used for layout estimation. Reloads the stored run with the highest tail current and uses it for wire sizing and parasitic estimation.
+Repeats the design process on GF180MCU using 3.3 V devices. Checks that dimensions in metres in the emitted netlist agree with dimensions in microns used for layout estimation. Reloads the stored run with the highest tail current and uses GF180MCU's routing data for minimum-width estimates and shunt capacitance.
 
 ### `design_loop_walkthrough_sg13g2.py`
 
-Repeats the design process on SG13G2 using 1.2 V devices and compiled OSDI models. Demonstrates that device-current recording is incompatible with the required OSDI loading commands (see [known issues](known_issues.md)). Reloads metrics and spec results without currents, estimates parasitics using minimum wire widths, and measures their effect on bandwidth. Results from a changed circuit are rejected.
+Repeats the design process on SG13G2 using 1.2 V devices and compiled OSDI models. Demonstrates that device-current recording is incompatible with the required OSDI loading commands (see [known issues](known_issues.md)). Reloads metrics and spec results without currents. Silk ships no SG13G2 routing data, so this example omits layout estimation and the post-layout AC comparison. Results from a changed circuit are rejected.
 
 ### `mc_diff_pair_offset.py`
 
@@ -473,11 +476,12 @@ Reports: The report flow end to end; requires the sky130 PDK but no ngspice: `ge
 
 ### `net_current_persistence_example.py`
 
-Reuse simulated currents, metrics, and spec measurements without re-simulating (profile-scoped): Two `ModuleTestbench` characterizations of one DUT — different declared parameters and PVT, same process corner — each storing all three evidence families (`store_report` + `store_net_currents`) under its own characterization profile. Closes the writer, runs a provenance query through a bare `Database`, rebuilds the same Python definition (never simulated), and restores one profile's evidence with `restore_characterization_evidence()` to feed `estimate_layout()`/`RoutingModel` for wire sizing. Shows a current set being superseded (the old `current_set_id` stays retained and readable) and a loud `EvidenceMismatchError` when the requested evidence does not exist for an edited circuit. A final section keeps the original *unscoped* path alive: a plain `Module` calling `store_net_currents()`/`load_net_currents()` directly, no test identity at all. Guide: [database.md](database.md).
+Reuse simulated currents, metrics, and spec measurements without re-simulating (profile-scoped): Two `ModuleTestbench` characterizations of one DUT — different declared parameters and PVT, same process corner — each storing all three evidence families (`store_report` + `store_net_currents`) under its own characterization profile. Closes the writer, runs a provenance query through a bare `Database`, rebuilds the same Python definition (never simulated), and restores one profile's evidence with `restore_characterization_evidence()` to display restored currents alongside sourced capacitance estimates.
+The sourced model uses minimum width for every net. Shows a current set being superseded (the old `current_set_id` stays retained and readable) and a loud `EvidenceMismatchError` when the requested evidence does not exist for an edited circuit. A final section keeps the original *unscoped* path alive: a plain `Module` calling `store_net_currents()`/`load_net_currents()` directly, no test identity at all. Guide: [database.md](database.md).
 
 ### `layout_intelligence_example.py`
 
-Layout estimation: `estimate_layout`; statistical area and wire-length estimates. The base walkthrough uses the packaged sky130 catalog without simulation models. Section 10 demonstrates added RC loading: `inject_parasitics` + a before/after AC sim on the 5T OTA lowers bandwidth (ngspice/model-gated). Original terminals remain connected; this does not verify branch-aware routing or extracted post-layout accuracy.
+Both sky130 circuits use their loaded PDK's routing data to estimate area and fringe capacitance and inject one shunt capacitor per non-reference net to the local return port. Section 10 compares the 5T OTA's AC bandwidth before and after injection when ngspice and the models are available. Strip resistance is reported for reference.
 
 ### SAR SPICE accuracy after the control-waveform fix
 

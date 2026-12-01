@@ -278,3 +278,82 @@ def test_validate_clean_catalog_and_library_remain_exit_zero(tmp_path):
     result = _cli('silk.pdk.validate', '--yaml', str(path), '--lib', str(library))
     assert result.returncode == 0, result.stdout + result.stderr
     assert '1 devices, no issues' in result.stdout
+
+
+@pytest.mark.parametrize('edit, field', [
+    (('expressions', 'ad', '__private_marker__(wide)'), 'expressions.ad'),
+    (('expressions', 'ad', 'wide*missing_private_marker'), 'expressions.ad'),
+    (('expressions', 'ad', 'wide.__private_marker__'), 'expressions.ad'),
+    (('expressions', 'ad', 'wide%2'), 'expressions.ad'),
+    (('expressions', 'ad', 'wide if fins else 0'), 'expressions.ad'),
+    (('expressions', 'ad', 'wide # private_marker'), 'expressions.ad'),
+    (('expressions', 'ad', 'wide/0'), 'expressions.ad'),
+    (('expressions', 'ad', 'floor(wide)'), 'expressions.ad'),
+    (('expressions', 'ad', 'ｆｌｏｏｒ(fins)*wide*wide'), 'expressions.ad'),
+    (('expressions', 'ad', 'ｗide*wide'), 'expressions.ad'),
+    (('expressions', 'ad', '(1+' * 33 + 'wide' + ')' * 33), 'expressions.ad'),
+    (('expressions', 'ad', '1+' * 100 + 'wide'), 'expressions.ad'),
+    (('expressions', 'ad', '1e309*wide'), 'expressions.ad'),
+    (('expressions', 'ad', 'wide+' * 260 + 'wide'), 'expressions.ad'),
+    (('expressions', 'ad', '-' * 34 + 'wide'), 'expressions.ad'),
+    (('expressions', 'ad', 'wide'), 'expressions.ad'),
+    (('expressions', 'extra', 'wide'), 'expressions'),
+    (('inputs', 'not_a_parameter', 'positive_length'), 'inputs.not_a_parameter'),
+    (('inputs', 'wide', 'unknown_domain'), 'inputs.wide'),
+    (('constants', 'extra', dict(value=True, quantity='length', pdk_unit='u')), 'constants.extra'),
+    (('constants', 'extra', dict(value=float('inf'), quantity='length', pdk_unit='u')), 'constants.extra'),
+    (('constants', 'extra', dict(value=1, quantity='length', pdk_unit='n')), 'constants.extra'),
+    (('constants', 'extra', dict(value=1, quantity='length', pdk_unit='u')), 'constants.extra'),
+])
+def test_invalid_private_junction_has_a_safe_context(tmp_path, edit, field):
+    import traceback
+    from silk.exceptions import PDKError
+    from silk.pdk import BasePDK
+    from tests.test_sky130_fingers import _private_junction_spec, _write_private_catalog
+
+    entry = _private_junction_spec()
+    mapping, key, value = edit
+    entry['junctionGeometry'][mapping][key] = value
+    path = _write_private_catalog(tmp_path / 'private.yaml', {'private_nmos': entry})
+    with pytest.raises(PDKError) as error:
+        BasePDK(path, '/dev/null', junction_geometry='pdk_default')
+    assert str(path) in str(error.value) and 'private_nmos' in str(error.value)
+    assert 'junctionGeometry.' + field in str(error.value)
+    assert 'private_marker' not in ''.join(traceback.format_exception(error.value))
+
+
+def test_junction_anchor_uses_alias_family_metadata(tmp_path):
+    from silk.exceptions import PDKError
+    from silk.pdk import BasePDK
+    from tests.test_sky130_fingers import _private_junction_spec, _write_private_catalog
+
+    first, second = _private_junction_spec(), _private_junction_spec()
+    second['junctionGeometry'] = first['junctionGeometry']
+    second['paramList']['wide']['pdk_unit'] = 'n'
+    path = _write_private_catalog(tmp_path / 'private.yaml', {'first_fet': first, 'second_fet': second})
+    with pytest.raises(PDKError, match=r'private.yaml.*second_fet.*junctionGeometry.inputs.wide'):
+        BasePDK(path, '/dev/null')
+
+
+@pytest.mark.parametrize('edit, field', [
+    ('default', 'inputs.fins'), ('missing_output', 'expressions'),
+    ('model_extras', 'mode'), ('bad_output_unit', 'outputs.as'),
+])
+def test_private_junction_contract_uses_named_fields(tmp_path, edit, field):
+    from silk.exceptions import PDKError
+    from silk.pdk import BasePDK
+    from tests.test_sky130_fingers import _private_junction_spec, _write_private_catalog
+
+    entry = _private_junction_spec()
+    rule = entry['junctionGeometry']
+    if edit == 'default':
+        entry['paramList']['fins']['default'] = 1.5
+    elif edit == 'missing_output':
+        rule['expressions'].pop('pd')
+    elif edit == 'model_extras':
+        rule['mode'] = 'model'
+    else:
+        entry['paramList']['as'] = dict(entry['paramList']['as'], pdk_unit='u')
+    path = _write_private_catalog(tmp_path / 'private.yaml', {'generic_fet': entry})
+    with pytest.raises(PDKError, match=rf'private.yaml.*generic_fet.*junctionGeometry\.{field}'):
+        BasePDK(path, '/dev/null')

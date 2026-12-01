@@ -507,3 +507,13 @@ def test_numpy_analysis_decks_preserve_stored_scalars(
             assert stored == original
     finally:
         mod.close()
+
+
+@pytest.mark.parametrize('boolean', [False, True, np.bool_(False), np.bool_(True)])
+def test_analysis_bool_exclusions(boolean):
+    from silk.simulation.analysis import _finite_number, _positive_integer
+
+    with pytest.raises(ValueError, match=r'AC.fstart.*finite SPICE number'):
+        _finite_number('AC', 'fstart', boolean)
+    with pytest.raises(ValueError, match=r'AC.points.*positive whole number'):
+        _positive_integer('AC', 'points', boolean)

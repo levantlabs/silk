@@ -1219,3 +1219,181 @@ def test_unmanaged_retention_refuses_replacement_during_reindex(tmp_path, monkey
     monkeypatch.setattr('silk.signals.rawfile.read_rawfile', replace_before_reindex)
     with pytest.raises(RawfileError):
         EvidenceResults(module, _retained=True)
+
+
+@pytest.mark.parametrize('workers', [1, 2])
+@pytest.mark.parametrize('fail', [False, True])
+def test_optimizer_deletes_only_its_waveform(tmp_path, monkeypatch, workers, fail):
+    from silk import Optimizer, Variable, VariableSpace
+    from silk.optimize import query_results
+    from tests._env import _ngspice_available
+    from tests.circuit.test_selected_testbench import leaf
+
+    if not _ngspice_available():
+        pytest.skip('needs ngspice')
+    mod, bench = leaf(tmp_path)
+    unrelated = tmp_path / 'earlier.raw'
+    unrelated.write_text('earlier evidence')
+
+    def launch(argv, **kwargs):
+        raw = Path(argv[argv.index('-r') + 1])
+        raw.write_text('partial waveform')
+        raw.with_suffix('.res').write_text('draws')
+        Path(argv[argv.index('-o') + 1]).write_text('failed diagnostics')
+        return SimpleNamespace(returncode=1, stdout='', stderr='')
+
+    if fail:
+        _patch_simulator_launch(monkeypatch, launch)
+        monkeypatch.setattr('silk.simulation.runner.warn_version_advice', lambda *args: None)
+    path = tmp_path / 'optimizer.sqlite'
+    opt = Optimizer(bench, VariableSpace([Variable('w', value=1, bounds=(1, 2))]),
+                    db_path=path)
+    try:
+        history = opt.sweep(2, method='grid', n_workers=workers)
+        rows = query_results(path)
+        assert len(history) == len(rows) == 2
+        assert all(row['launched'] is True and row['waveform_status'] == 'deleted' for row in rows)
+        assert not list(tmp_path.rglob('rawfile.raw'))
+        assert len(list(tmp_path.rglob('output.log'))) == 2
+        assert unrelated.read_text() == 'earlier evidence'
+        if fail:
+            assert all(row['status'] == 'simulation_failure' for row in rows)
+            assert len(list(tmp_path.rglob('*.res'))) == 2
+            assert len(list(tmp_path.rglob('.silk-*.cir'))) == 2
+        else:
+            assert all(row['status'] == 'success' for row in rows)
+            assert [row['metrics']['level'] for row in rows] == pytest.approx([0.5, 0.5])
+            assert len(list(tmp_path.rglob('*.cir'))) >= 2
+    finally:
+        mod.close()
+
+
+def test_optimizer_cleanup_refuses_replaced_waveform(tmp_path, monkeypatch):
+    from silk import Optimizer, Variable, VariableSpace
+    from silk.simulation import generation
+    from silk.exceptions import DatabaseError
+    from silk.optimize import query_results
+    from tests._env import _ngspice_available
+    from tests.circuit.test_selected_testbench import leaf
+
+    if not _ngspice_available():
+        pytest.skip('needs ngspice')
+    mod, bench = leaf(tmp_path)
+    path = tmp_path / 'optimizer.sqlite'
+    opt = Optimizer(bench, VariableSpace([Variable('w', value=1, bounds=(1, 2))]),
+                    db_path=path)
+    originals = []
+    delete = generation._delete_waveforms
+
+    def replace_before_delete(generation):
+        row, = query_results(path)
+        assert row['status'] == 'success'
+        assert row['metrics']['level'] == pytest.approx(0.5)
+        raw = Path(generation.resolve('rawfile_path'))
+        replacement = raw.with_suffix('.replacement')
+        replacement.write_text('replacement')
+        replacement.replace(raw)
+        originals.append(raw)
+        return delete(generation)
+
+    monkeypatch.setattr(generation, '_delete_waveforms', replace_before_delete)
+    try:
+        with pytest.raises(DatabaseError, match='waveform cleanup'):
+            opt.evaluate({'w': 1})
+        row, = query_results(path)
+        assert row['waveform_status'] == 'error'
+        assert 'artifact changed' in row['waveform_error']
+        assert originals[0].read_text() == 'replacement'
+    finally:
+        mod.close()
+
+
+@pytest.mark.parametrize('backend', ['ngspice', 'behavioral'])
+def test_optimizer_preserves_partial_measurements_after_evaluation_failure(tmp_path, backend):
+    from silk import Optimizer, Variable, VariableSpace
+    from silk.exceptions import MetricBindingError
+    from silk.optimize import query_results
+    from tests._env import _ngspice_available
+    from tests.circuit.test_selected_testbench import leaf
+
+    if backend == 'ngspice' and not _ngspice_available():
+        pytest.skip('needs ngspice')
+    mod, bench = leaf(tmp_path)
+    mod.simulator = backend
+
+    def unbound(results):
+        raise MetricBindingError('injected invalid binding')
+
+    try:
+        previous = Path(bench.run().rawfile_path)
+        bench.add_metric('unbound', unbound)
+        bench.add_metric('later', lambda _: 9.0)
+        path = tmp_path / 'optimizer.sqlite'
+        opt = Optimizer(bench, VariableSpace([Variable('w', value=1, bounds=(1, 2))]),
+                        db_path=path)
+        result = opt.evaluate({'w': 1})
+        row, = query_results(path)
+        assert row['status'] == result['status'] == 'netlist_error'
+        assert row['error_type'] == 'MetricBindingError'
+        assert row['metrics'] == {'level': pytest.approx(0.5)}
+        assert row['metric_errors']['unbound']['exception_type'] == 'MetricBindingError'
+        assert 'Not evaluated' in row['metric_errors']['later']['message']
+        assert row['waveform_status'] == 'deleted'
+        assert list(tmp_path.rglob('*.raw')) == [previous]
+    finally:
+        mod.close()
+
+
+@pytest.mark.parametrize('second_commit_fails', [False, True])
+def test_optimizer_waits_for_shared_selected_test_consumers(tmp_path, monkeypatch, second_commit_fails):
+    from silk.db import _optimizer_measurements
+    from silk.exceptions import DatabaseError
+    from silk import Optimizer, Variable, VariableSpace
+    from silk.circuit.test_execution import invocation
+    from silk.optimize import query_results
+    from tests._env import _ngspice_available
+    from tests.circuit.test_selected_testbench import leaf, root
+
+    if not _ngspice_available():
+        pytest.skip('needs ngspice')
+    mod, _ = leaf(tmp_path)
+    top = root(tmp_path)
+    handles = {}
+    for name in ('a', 'b'):
+        top.add_module(mod, name, out=name, vss='0')
+        handles[name] = top.get_test('step', instance=name)
+    path = tmp_path / 'optimizer.sqlite'
+    opt = Optimizer(handles, VariableSpace([Variable('w', value=1, bounds=(1, 2))]),
+                    db_path=path)
+    if second_commit_fails:
+        store_run = _optimizer_measurements.store_run
+
+        def refuse_second_commit(connection, row, *, structure):
+            if row['test'] == 'b':
+                raise DatabaseError('second measurement could not commit')
+            return store_run(connection, row, structure=structure)
+
+        monkeypatch.setattr(_optimizer_measurements, 'store_run', refuse_second_commit)
+    try:
+        with invocation() as coordinator:
+            if second_commit_fails:
+                with pytest.raises(DatabaseError, match='second measurement could not commit'):
+                    opt.evaluate({'w': 1})
+            else:
+                opt.evaluate({'w': 1})
+            assert len(coordinator.runs) == 1
+            a, b = (handle.report for handle in handles.values())
+            assert a.run.launch_id == b.run.launch_id
+            raw = Path(a.rawfile_path)
+            assert raw == Path(b.rawfile_path)
+            assert raw.is_file()
+            rows = query_results(path)
+            owners = ['$/a'] if second_commit_fails else ['$/a', '$/b']
+            assert [row['owner_path'] for row in rows] == owners
+            assert [row['metrics']['level'] for row in rows] == pytest.approx([0.5] * len(owners))
+        assert raw.exists() == second_commit_fails
+        status = 'kept' if second_commit_fails else 'deleted'
+        assert [row['waveform_status'] for row in query_results(path)] == [status] * len(owners)
+    finally:
+        top.close()
+        mod.close()

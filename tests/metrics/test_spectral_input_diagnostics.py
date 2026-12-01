@@ -1,4 +1,4 @@
-"""Approved spectral input fixes, with numeric and locality controls."""
+"""Spectral input diagnostics with numerical and window-locality controls."""
 import math
 import warnings
 

@@ -13,6 +13,7 @@ import os
 import re
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 import threading
 from uuid import uuid4
@@ -20,7 +21,8 @@ import weakref
 
 from silk.exceptions import SimulationError
 
-_KINDS = ('rawfile_path', 'noise_path', 'logfile_path', 'temperature_path')
+_WAVEFORM_KINDS = ('rawfile_path', 'noise_path')
+_KINDS = (*_WAVEFORM_KINDS, 'logfile_path', 'temperature_path')
 _lock = threading.RLock()
 _owner = os.getpid()
 _origin_pid = _owner
@@ -564,6 +566,71 @@ def resolve_artifact(raw, kind):
         return gen.resolve(kind)
     files = getattr(raw, 'run_files', None)
     return getattr(files, kind, None) if files is not None else None
+
+
+def _capture_waveforms(*, generation=None, files=None):
+    """Capture only the actual waveform files owned by this attempt."""
+    from silk.signals.rawfile import _file_identity
+
+    if generation is not None:
+        with generation.read():
+            if generation.manifest is not None:
+                # Publication may have moved a subset of the offered files
+                # before failing. The manifest still identifies those files.
+                return tuple(
+                    (generation.paths[kind], record[2], None)
+                    for kind in _WAVEFORM_KINDS
+                    if (record := generation.manifest.get(kind)) is not None)
+        paths = (generation.paths[kind] for kind in _WAVEFORM_KINDS)
+        directory = generation.owned[0]
+    else:
+        paths = (getattr(files, kind, None) for kind in _WAVEFORM_KINDS)
+        directory = None
+    facts = []
+    for path in dict.fromkeys(paths):
+        if path is None:
+            continue
+        path = os.path.abspath(path)
+        try:
+            parent = os.path.realpath(os.path.dirname(path))
+            if directory is not None and parent != directory:
+                raise OSError('staging directory changed')
+            path = os.path.join(parent, os.path.basename(path))
+            info = os.lstat(path)
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError('expected an owned regular file')
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            facts.append((path, None, str(exc)))
+        else:
+            facts.append((path, _file_identity(info), None))
+    return tuple(facts)
+
+
+def _delete_waveforms(reference):
+    """Delete waveform kinds only, under the existing generation read lock."""
+    from silk.signals.rawfile import _file_identity
+
+    generation = reference if isinstance(reference, Generation) else None
+    with generation.read() if generation is not None else _lock:
+        if generation is not None:
+            reference = []
+            for kind in _WAVEFORM_KINDS:
+                path = generation.resolve(kind)
+                if path is not None:
+                    reference.append((path, generation.manifest[kind][2], None))
+        paths = []
+        for path, identity, error in reference:
+            if error is not None:
+                raise OSError(f'Cannot delete waveform {path!r}: {error}')
+            info = os.lstat(path)
+            if not stat.S_ISREG(info.st_mode) or _file_identity(info) != identity:
+                raise OSError(f'Cannot delete replaced or unowned waveform {path!r}')
+            paths.append(path)
+        for path in paths:
+            os.unlink(path)
+    return 'deleted' if paths else 'absent'
 
 
 def retained_source(owner):

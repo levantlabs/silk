@@ -947,14 +947,48 @@ def _spec_reconciliation_from_dict(d: dict) -> 'SpecReconciliationReport':
     )
 
 
+def _layout_net_evidence(estimate, net):
+    from silk.layout.estimator import _AREA_PLUS_FRINGE
+
+    evidence = (
+        'unavailable' if net.c_area is None else f'{net.c_area:.3f}',
+        'unavailable' if net.c_fringe is None else f'{net.c_fringe:.3f}',
+        net.layer or 'unavailable',
+        net.reference_layer or (
+            'substrate' if estimate.capacitance_basis == _AREA_PLUS_FRINGE else 'unavailable'
+        ),
+    )
+
+    if estimate.current_statistic is not None:
+        evidence += (', '.join(net.current_checks_run) or 'none',
+                     net.current_governing_check or 'none',
+                     ', '.join(net.current_unavailable_checks) or 'none')
+    return evidence
+
+
+_LAYOUT_CURRENT_COLUMNS = ('Current checks run', 'Governing current check',
+                           'Unavailable current checks')
+
+
+def _layout_area_basis(estimate):
+    return {
+        'pdk': 'PDK contacted-core rules',
+        'manual': 'manual packing override',
+    }.get(estimate.area_basis, 'unavailable')
+
+
+def _layout_current_assertions(estimate):
+    temperature = ('unspecified' if estimate.current_temperature is None
+                   else f'{estimate.current_temperature:g} °C')
+    return (
+        f'Current sizing statistic {estimate.current_statistic}. '
+        f'Caller-asserted current temperature {temperature}. '
+        f'Caller-asserted current direction {estimate.current_direction or "unspecified"}.'
+    )
+
+
 def _layout_from_dict(d: Optional[dict]) -> Optional[Any]:
-    """Rebuild a LayoutEstimate from the ``'layout'`` section ``save_json``
-    writes. ``equivalence_classes`` is not part of that serialization (it
-    is derived matching-run data, not needed by any report/diff consumer —
-    ``report_diff._diff_layout`` reads only ``nets``/``bounding_box``, and
-    the report renderers read only ``nets``/``devices``/``warnings``/
-    ``bounding_box``/``routing_model_id``) so it round-trips as ``{}``.
-    """
+    """Rebuild layout evidence, leaving unavailable historical fields unset."""
     if d is None:
         return None
     from silk.layout.estimator import LayoutEstimate, NetLayout, DeviceLayout
@@ -966,6 +1000,13 @@ def _layout_from_dict(d: Optional[dict]) -> Optional[Any]:
             r=nl['r'],
             c=nl['c'],
             equivalence_class=nl.get('equivalence_class'),
+            c_area=nl.get('c_area'),
+            c_fringe=nl.get('c_fringe'),
+            layer=nl.get('layer'),
+            reference_layer=nl.get('reference_layer'),
+            current_checks_run=tuple(nl.get('current_checks_run', ())),
+            current_governing_check=nl.get('current_governing_check'),
+            current_unavailable_checks=tuple(nl.get('current_unavailable_checks', ())),
         )
         for name, nl in d.get('nets', {}).items()
     }
@@ -985,15 +1026,27 @@ def _layout_from_dict(d: Optional[dict]) -> Optional[Any]:
     return LayoutEstimate(
         computation_mode=d['computation_mode'],
         routing_model_id=d['routing_model_id'],
+        structure_scheme=d.get('structure_scheme'),
+        structure_hash=d.get('structure_hash'),
+        routing_files=d.get('routing_files'),
         timestamp=d['timestamp'],
         bounding_box=tuple(d['bounding_box']),
         nets=nets,
         devices=devices,
-        equivalence_classes={},
+        equivalence_classes={name: tuple(members)
+                             for name, members in d.get('equivalence_classes', {}).items()},
         warnings=warnings,
         # Heuristic provenance; absent from files written before it existed.
         packing_factor=d.get('packing_factor'),
+        area_basis=d.get('area_basis'),
         routing_overhead=d.get('routing_overhead'),
+        return_net=d.get('return_net'),
+        capacitance_basis=d.get('capacitance_basis'),
+        current_statistic=d.get('current_statistic'),
+        current_temperature=d.get('caller_asserted_current_temperature_c'),
+        current_direction=d.get('caller_asserted_current_direction'),
+        child_footprints={name: tuple(value)
+                          for name, value in d.get('child_footprints', {}).items()},
     )
 
 
@@ -1649,10 +1702,26 @@ class CircuitReport:
             d['layout'] = {
                 'computation_mode': le.computation_mode,
                 'routing_model_id': le.routing_model_id,
+                'structure_scheme': le.structure_scheme,
+                'structure_hash': le.structure_hash,
+                'routing_files': le.routing_files,
                 'timestamp': le.timestamp,
                 'bounding_box': list(le.bounding_box),
                 'packing_factor': le.packing_factor,
+                **({'area_basis': le.area_basis} if le.area_basis is not None else {}),
                 'routing_overhead': le.routing_overhead,
+                'return_net': le.return_net,
+                'capacitance_basis': le.capacitance_basis,
+                **({
+                    'current_statistic': le.current_statistic,
+                    'caller_asserted_current_temperature_c': le.current_temperature,
+                    'caller_asserted_current_direction': le.current_direction,
+                } if (le.current_statistic is not None
+                      or le.current_temperature is not None
+                      or le.current_direction is not None) else {}),
+                'equivalence_classes': {name: list(members)
+                                        for name, members in le.equivalence_classes.items()},
+                'child_footprints': le.child_footprints,
                 'nets': {
                     name: {
                         'length': nl.length,
@@ -1660,6 +1729,17 @@ class CircuitReport:
                         'r':      nl.r,
                         'c':      nl.c,
                         'equivalence_class': nl.equivalence_class,
+                        'c_area': nl.c_area,
+                        'c_fringe': nl.c_fringe,
+                        'layer': nl.layer,
+                        'reference_layer': nl.reference_layer,
+                        **({
+                            'current_checks_run': list(nl.current_checks_run),
+                            'current_governing_check': nl.current_governing_check,
+                            'current_unavailable_checks': list(nl.current_unavailable_checks),
+                        } if (le.current_statistic is not None or nl.current_checks_run
+                              or nl.current_governing_check is not None
+                              or nl.current_unavailable_checks) else {}),
                     }
                     for name, nl in le.nets.items()
                 },
@@ -2029,6 +2109,18 @@ class CircuitReport:
             f'<p><strong>Bounding box:</strong> {w:.2f} × {h:.2f} μm '
             f'(routing model: <code>{esc(str(le.routing_model_id))}</code>)</p>'
         )
+        basis = (le.capacitance_basis or 'unavailable').replace('_', ' ')
+        out.append(f'<p><strong>Capacitance basis:</strong> {esc(basis)}. '
+                   f'<strong>Return net:</strong> {esc(le.return_net or "unavailable")}.</p>')
+        if le.current_statistic is not None:
+            out.append(f'<p>{esc(_layout_current_assertions(le))}</p>')
+        if le.child_footprints:
+            out.append('<h3>Child Footprints</h3><ul>')
+            for name, (area, source) in sorted(le.child_footprints.items()):
+                out.append(f'<li>{esc(name)}: {area:g} μm² ({esc(source)})</li>')
+            out.append('</ul>')
+        basis = _layout_area_basis(le)
+        out.append(f'<p><strong>Device area basis:</strong> {esc(basis)}</p>')
         if le.packing_factor is not None or le.routing_overhead is not None:
             heuristics = []
             if le.packing_factor is not None:
@@ -2044,13 +2136,19 @@ class CircuitReport:
             )
         if le.nets:
             out.append('<table><thead><tr><th>Net</th><th>Length (μm)</th>'
-                       '<th>Width (μm)</th><th>R (Ω)</th><th>C (fF)</th>'
-                       '</tr></thead><tbody>')
+                       '<th>Width (μm)</th><th>Strip R (Ω)</th><th>C (fF)</th>'
+                       '<th>Area C (fF)</th><th>Fringe C (fF)</th>'
+                       '<th>Layer</th><th>Reference layer</th>'
+                       + (''.join(f'<th>{label}</th>' for label in _LAYOUT_CURRENT_COLUMNS)
+                          if le.current_statistic is not None else '')
+                       + '</tr></thead><tbody>')
             for net_name, nl in sorted(le.nets.items()):
                 out.append(
                     f'<tr><td>{esc(str(net_name))}</td><td>{nl.length:.2f}</td>'
                     f'<td>{nl.width:.3f}</td><td>{nl.r:.3f}</td>'
-                    f'<td>{nl.c:.3f}</td></tr>'
+                    f'<td>{nl.c:.3f}</td>'
+                    + ''.join(f'<td>{esc(value)}</td>' for value in _layout_net_evidence(le, nl))
+                    + '</tr>'
                 )
             out.append('</tbody></table>')
         if le.warnings:
@@ -2785,6 +2883,16 @@ class CircuitReport:
                 f"**Bounding box:** {w:.2f} × {h:.2f} μm  "
                 f"(routing model: `{le.routing_model_id}`)"
             )
+            basis = (le.capacitance_basis or 'unavailable').replace('_', ' ')
+            lines.extend(['', f"**Capacitance basis:** {basis}. "
+                              f"**Return net:** {le.return_net or 'unavailable'}."])
+            if le.current_statistic is not None:
+                lines.extend(['', _layout_current_assertions(le)])
+            if le.child_footprints:
+                lines.extend(['', '### Child Footprints', ''])
+                for name, (area, source) in sorted(le.child_footprints.items()):
+                    lines.append(f"- {name}: {area:g} μm² ({source})")
+            lines.extend(['', f'**Device area basis:** {_layout_area_basis(le)}'])
             if le.packing_factor is not None or le.routing_overhead is not None:
                 # Each provenance field is recorded independently (a captured
                 # or hand-built estimate may carry one without the other), so
@@ -2805,12 +2913,19 @@ class CircuitReport:
                 )
             lines.append("")
             if le.nets:
-                lines.append("| Net | Length (μm) | Width (μm) | R (Ω) | C (fF) |")
-                lines.append("|---|---|---|---|---|")
+                columns = ("Net", "Length (μm)", "Width (μm)", "Strip R (Ω)", "C (fF)",
+                           "Area C (fF)", "Fringe C (fF)", "Layer", "Reference layer")
+                if le.current_statistic is not None:
+                    columns += _LAYOUT_CURRENT_COLUMNS
+                lines.append("| " + " | ".join(columns) + " |")
+                lines.append("|" + "---|" * len(columns))
                 for net_name, nl in sorted(le.nets.items()):
                     lines.append(
                         f"| {net_name} | {nl.length:.2f} | {nl.width:.3f} "
-                        f"| {nl.r:.3f} | {nl.c:.3f} |"
+                        f"| {nl.r:.3f} | {nl.c:.3f} | "
+                        + " | ".join(value.replace("|", "&#124;")
+                                     for value in _layout_net_evidence(le, nl))
+                        + " |"
                     )
             lines.append("")
             if le.warnings:
@@ -3246,13 +3361,33 @@ def _pvt_table(columns, rows, mode, *, specs=False):
 def _provenance_html(records, esc) -> List[str]:
     if not records:
         return []
+    lines = ['Run details: ' + line for line in _run_detail_lines(records)]
+    lines.extend(_applied_parasitics_lines(records))
     return ['<section class="provenance">', *(
-        '<p>Run details: ' + esc(line) + '</p>' for line in _run_detail_lines(records)), '</section>']
+        '<p>' + esc(line) + '</p>' for line in lines), '</section>']
 
 
 def _provenance_markdown(records) -> List[str]:
-    return [item for line in _run_detail_lines(records)
-            for item in ['Run details: ' + _pvt_text(line, 'markdown'), '']]
+    import re
+
+    lines = ['Run details: ' + _pvt_text(line, 'markdown') for line in _run_detail_lines(records)]
+    lines.extend(re.sub(r'([\[\]`*_~$])', r'\\\1', _pvt_text(line, 'markdown'))
+                 for line in _applied_parasitics_lines(records))
+    return [item for line in lines for item in (line, '')]
+
+
+def _applied_parasitics_lines(records):
+    """Render application facts without displaying routing-model contents."""
+    lines = []
+    for rec in records:
+        for stamp in rec.parasitics or ():
+            counts = ', '.join(f'{kind}={count}'
+                               for kind, count in sorted(stamp['element_counts'].items()))
+            replay = ', historical replay' if stamp['historical_replay'] else ''
+            lines.append(f"Applied parasitics at {stamp['owner_path']} "
+                         f"({stamp['mode']}, {counts}{replay}), "
+                         f"estimate SHA-256 {stamp['estimate_sha256']}")
+    return list(dict.fromkeys(lines))
 
 
 def _location_instance_path(loc) -> str:

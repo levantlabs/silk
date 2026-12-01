@@ -3,7 +3,7 @@
 Use 3.3 V devices and the shared ``design_loop_walkthrough`` runner. The
 transient tests measure settling under nominal and hot conditions. AC tests
 measure open-loop gain and bandwidth before and after estimated parasitics.
-Store evidence, rebuild the circuit, restore currents and size routing wires.
+Store evidence, rebuild the circuit, restore currents and estimate minimum-width routing.
 Print the measurements, spec checks and artifact paths.
 
 The author writes dimensions in microns; the models use metres. Step 0 checks
@@ -25,7 +25,7 @@ import sys
 from silk.circuit.modules import Module
 from silk.circuit.ports import Port
 from silk.examples import design_loop_walkthrough as dl
-from silk.layout import estimate_layout
+from silk.layout import RoutingModel, estimate_layout
 from silk.utils import parse_spice_value
 from silk.examples import example_output_dir
 
@@ -85,9 +85,9 @@ def prove_geometry_units(knobs, work_dir):
         knobs, tech=GF180MCU, intent=INTENT,
         work_dir=os.path.join(work_dir, 'factory'))
     twin = build_add_element_twin(knobs, work_dir=os.path.join(work_dir, 'twin'))
-    est_f = estimate_layout(factory, dl.MET1)
-    est_t = estimate_layout(twin, dl.MET1)
-    packing = est_f.packing_factor
+    model = RoutingModel.from_pdk(pdk)
+    est_f = estimate_layout(factory, model, return_net='VSS')
+    est_t = estimate_layout(twin, model, return_net='VSS')
 
     # The netlist is the one reading that is in the PDK's unit: GF180MCU's
     # models want metres, and the emitted `w=15.35u` says so in its suffix.
@@ -99,9 +99,9 @@ def prove_geometry_units(knobs, work_dir):
                   'M4': dl.L_LOAD_UM, 'M5': dl.L_TAIL_UM, 'M6': dl.L_TAIL_UM}
 
     print(f'PDK {pdk.pdk_name}: author writes µm (manifest user_units), models '
-          f'take metres (catalog pdk_unit: base); packing factor {packing}')
+          f'take metres (catalog pdk_unit: base); contacted-core footprint')
     print(f'{"dev":<4} {"netlist w=":>12} {"= metres":>10} | {"accessor W×L×M (µm)":>22} '
-          f'| {"est. area":>9} {"hand W·L·M·pack":>15} | Module.add twin')
+          f'| {"est. area":>9} {"hand core area":>15} | Module.add twin')
     out = {}
     for name in sorted(expected_w):
         number, suffix = _NETLIST_W.search(lines['XM' + name]).groups()
@@ -111,7 +111,9 @@ def prove_geometry_units(knobs, work_dir):
         geom_f = pdk.device_geometry_um(dev_f)
         geom_t = pdk.device_geometry_um(dev_t)
         W_um, L_um, M = geom_f
-        hand = knobs[expected_w[name]] * expected_l[name] * 1 * packing
+        contacted_length = expected_l[name] + 2 * (0.15 + 0.22 + 0.07)
+        contacted_width = knobs[expected_w[name]] + 0.22 + 0.17 + 0.22 + 0.07
+        hand = contacted_length * contacted_width
         area_f, area_t = est_f.devices[name].area, est_t.devices[name].area
         agree = (abs(area_f - area_t) < 1e-9 and geom_f == geom_t)
         out[name] = dict(netlist_w_m=w_m, accessor_um=geom_f, twin_um=geom_t,

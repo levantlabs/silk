@@ -13,11 +13,8 @@ naming neither the module nor the mistake, whenever port wiring was passed.
 
 These tests pin the early refusal for both shapes on ``add_element``, confirm
 ordinary named-subcircuit composition is unaffected, and document why the
-same early refusal was NOT added to ``Module.add_submodule`` (AC #5) —  it
-conflicts with an existing, deliberate use of that method as a purely
-organizational registration for the recursive test-walking tree; see
-``test_add_submodule_still_accepts_a_module_name_less_child`` below and the
-TASK-175 task notes.
+same guard would prevent ``Module.add_submodule`` from registering
+organizational children for recursive test runs.
 """
 import pytest
 
@@ -155,19 +152,12 @@ def test_add_element_refuses_a_module_name_less_portless_child(tmp_path):
         child.close()
 
 
-# --- add_submodule: AC #5 blocked, current behaviour pinned -----------------
+# --- Organizational children registered via add_submodule -------------------
 
 def test_add_submodule_still_accepts_a_module_name_less_child(tmp_path):
-    """AC #5 asked for the same early refusal here. Implementing it broke a
-    real, deliberate use documented in
-    ``tests/test_temperature_inheritance.py::test_recursive_runs_apply_the_nearest_setting``:
-    ``add_submodule`` also serves as a purely organizational parent/child
-    registration for the recursive test-walking tree
-    (``run_all_tests(recursive=True)``), where the registered module owns no
-    ports and its parent's ``generate_netlist()`` is never actually called —
-    so the late failure AC #5's premise describes never happens for this
-    use. This is left unresolved for the owner (see TASK-175 notes); pinning
-    today's unchanged behaviour so a future change here is deliberate."""
+    """add_submodule also registers organizational children for
+    run_all_tests(recursive=True). This path skips generate_netlist()
+    on the parent, so it accepts a child without a module name."""
     parent = subcircuit(tmp_path / 'p', name='parent', filename='parent.cir')
     child = top_level(tmp_path / 'c', filename='child.cir',
                       ports={'out': 'out', 'vss': 'ground'})

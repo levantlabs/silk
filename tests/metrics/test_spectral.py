@@ -757,8 +757,7 @@ class TestEvmConstellationReference:
 
     def test_closed_eye_reference_aware_reads_higher_than_nearest_point(self):
         """TASK-227 AC#4 / TASK-187.11 finding 3, ported into the test
-        rather than into silk/examples/metrics/prbs_eye.py (paused with
-        the eye work, per the owner ruling in this task's notes).
+        using the construction in silk/examples/metrics/prbs_eye.py.
 
         Synthetic port of prbs_eye.py's construction: two NRZ baseband
         lanes carrying a PRBS7 sequence (I) and the same sequence

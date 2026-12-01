@@ -789,3 +789,44 @@ def test_per_copy_nets_invalid_submodule_identity_uses_entry_error(name):
                       array=1, nets=[{'p': 'a'}])])
     with pytest.raises(ValueError):
         Generator().generate(spec)
+
+
+@pytest.mark.parametrize('per_copy', [False, True])
+def test_junction_as_override_in_generated_device_arrays(tmp_path, per_copy):
+    from silk.codegen.generator import Generator
+
+    pins = dict(d='d', g='g', s='0', b='0')
+    spec = {'circuit_name': 'junction', 'ports': {}, 'output_dir': str(tmp_path),
+            'junction_geometry': 'pdk_default',
+            'devices': [dict(type='nmos1p8', instance='mn', array=2,
+                             nets=[pins, pins] if per_copy else pins, params={'as': 0})]}
+    namespace = {}
+    exec(Generator().generate(spec), namespace)
+    mod = namespace['mod']
+    assert list(mod.elem_dict) == ['mn[0]', 'mn[1]']
+    assert mod.generate_netlist().count(' as=0\n') == 2
+
+
+@pytest.mark.parametrize('direct', [False, True])
+@pytest.mark.parametrize('interval', [False, True])
+def test_numpy_array_counts_and_ranges(tmp_path, direct, interval):
+    import numpy as np
+    from silk.codegen.generator import CircuitSpec, DeviceSpec, Generator
+
+    array = (np.int32(3), np.uint64(5)) if interval else np.int64(2)
+    entry = dict(type='resistor', instance='r', array=array,
+                 nets=[{'p': 'a', 'n': '0'}, {'p': 'b', 'n': '0'}],
+                 params={'value': 1000})
+    raw = dict(circuit_name='copies', ports={}, output_dir=str(tmp_path))
+    if direct:
+        device = DeviceSpec(**entry)
+        spec = CircuitSpec(**raw, ideal_elements=[device])
+    else:
+        spec = dict(raw, ideal_elements=[entry])
+    namespace = {}
+    code = Generator().generate(spec)
+    assert ('range(3, 5)' if interval else 'range(2)') in code
+    exec(compile(code, '<generated>', 'exec'), namespace)
+    assert len(namespace['mod'].elem_dict) == 2
+    if direct:
+        assert device.array is array

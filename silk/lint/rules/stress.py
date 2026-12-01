@@ -70,11 +70,11 @@ _BJT_PAIRS    = [('b', 'e', 'Vbe'), ('b', 'c', 'Vbc'), ('c', 'e', 'Vce')]
 # (that pair skipped, other pairs on the same device still score) — see
 # ``_is_ground_node``.
 #
-# TASK-85's ruling keeps this HEURISTIC (name-based) set out of
+# This heuristic name set lives apart from the SPICE invariant in
 # ``silk/lint/rules/interface.py``: only the literal SPICE ground node
 # ``'0'`` is backend fact, sourced from there as ``_is_spice_ground_node``
 # (``interface.SPICE_GROUND_NODE``) rather than re-spelled here; ``gnd``/
-# ``vss`` stay this module's own naming convention.
+# ``vss`` follow this module's naming convention (TASK-85).
 #
 # TASK-50: this is now the ONE ground-name predicate for STR-001, used by
 # both the SPICE-path walk (``_spice_stress_violations``) and the

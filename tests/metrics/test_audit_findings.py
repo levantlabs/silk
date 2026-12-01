@@ -63,7 +63,7 @@ class TestF1DeadSignalReportsInfiniteSndr:
     metric divided 0 by 0 and reported ``inf`` — a dead converter passed
     every SNDR/ENOB/SFDR spec.
 
-    FIXED (TASK-52, owner-ruled 2026-09-02): the power spectrum carries
+    The power spectrum carries
     an eps floor (added after squaring), so the dead-signal answer is a
     finite, always-failing floor artifact — ``sndr = -10·log10(N/2 − 1)``
     dB, N-dependent (−21 dB @ 256, −27 dB @ 1024), SFDR 0 dB, THD +6 dB.
@@ -158,7 +158,7 @@ class TestF1DeadSignalReportsInfiniteSndr:
 class TestF2FirstCodeTransitionIsRampStart:
     """The t=0 degenerate-extraction class from the 2026-08 artifact audit.
 
-    FIXED (TASK-53, owner-ruled 2026-09-02): ``extract_code_transitions``
+    ``extract_code_transitions``
     used to take "first sample where code k appears" as the transition
     INTO code k. For the lowest code that was the first sample of the
     capture — the ramp's starting voltage, not a converter transition —
@@ -258,7 +258,7 @@ class TestF4FastEdgeInOneSampleInterval:
 # ---------------------------------------------------------------------------
 
 class TestF5EmptyBandRaisesValueError:
-    """FIXED (TASK-56, owner ruling 2026-09-03). Seven metrics used to
+    """Seven metrics used to
     answer "0" (a perfect result) when asked about a band or window
     that contains no samples: 0 dB ripple, 0 dB attenuation, 0 V noise,
     0 s jitter, 0 V² spectral power — each read as a
@@ -281,10 +281,9 @@ class TestF5EmptyBandRaisesValueError:
     the data (``value_at``) returns ``nan``; a BAND
     AGGREGATE over an empty band raises.
 
-    ``on_time`` was originally grouped with these seven by the audit
-    ledger; the reviewer removed it from this finding — it has no band
-    parameter and its 0 on an empty trace is a real, correct answer, so
-    there is nothing here to key a raise off of. Its repro stays xfail,
+    ``on_time`` has no band parameter and its 0 on an empty trace is a real,
+    correct answer, so there is nothing here to key a raise off of. Its
+    repro stays xfail,
     untouched by TASK-56 (the empty-trace case belongs to TASK-59).
     """
 
@@ -449,10 +448,10 @@ class TestF6SweepTopReportedAsBandwidth:
 # ---------------------------------------------------------------------------
 # F7 — MED: phase-noise helpers interpolate / integrate in linear f
 #
-# FIXED (TASK-58, owner-ruled 2026-09-03), then TASK-210 (2026-09-23) removed
+# TASK-210 removed
 # both `phase_noise_at_offset` and `rms_jitter_from_phase_noise` entirely (no
 # silk analysis produces the `phase_noise_sideband` Signal either one took),
-# so the regression class that pinned F7's fix is retired with them.
+# so the regression class that pinned F7's fix (TASK-58) is retired with them.
 # ---------------------------------------------------------------------------
 
 
@@ -467,7 +466,7 @@ class TestF8NanSampleYieldsFiniteWrongNumber:
     used to sail past nine metrics and come out the other side as a
     *finite* number that looked like a real answer.
 
-    FIXED (TASK-59, owner-ruled 2026-09-03 via ``decision-1``): a NaN
+    A NaN
     sample is DATA-DEPENDENT (a failed convergence point, varies per
     corner), not a caller error — so the fix is NOT to reject it (that
     would abort a whole PVT campaign over one bad timestep in one corner).
@@ -475,7 +474,7 @@ class TestF8NanSampleYieldsFiniteWrongNumber:
     (``average``, ``rms``, ``peak_to_peak``, ``stddev``, ``integral``)
     already did before this task touched anything.
 
-    Fixture: the reviewer's 101-sample, 50 %-duty, 5-period square wave
+    Fixture: a 101-sample, 50 %-duty, 5-period square wave
     (T = 1 ns). ``_square101`` optionally places one NaN sample at a given
     index; ``HIGH_IDX``/``LOW_IDX`` are a HIGH and a LOW sample on the
     clean trace — the on/off/duty trio's old bug only showed up with the
@@ -613,7 +612,7 @@ class TestF8EmptySignalRaisesTypedValueError:
     """The other half of F8: a ZERO-LENGTH Signal used to produce four
     different behaviours across the library, none of them a contract.
 
-    Reviewer-measured 2026-09-03 across a sample of twelve metrics:
+    Previous behavior across a sample of twelve metrics:
     ``IndexError`` (average, rms, peak_to_peak, argmin_x, stddev,
     integral — a numpy accident), ``ValueError`` (average_duty, rise_time,
     crossings, slew_rate — typed by luck: numpy's untyped "zero-size
@@ -621,7 +620,7 @@ class TestF8EmptySignalRaisesTypedValueError:
     mention of the metric), a silent ``0.0`` (on_time — the F5 shape
     exactly: silent 0 PASSES a spec check) and ``nan`` (settling_time).
 
-    FIXED (TASK-77, owner-ruled 2026-09-03 via ``decision-1``): an empty
+    An empty
     Signal is a MALFORMED REQUEST — the caller handed the metric no data
     — which is decision-1 category 2, so it raises ``ValueError`` naming
     the metric and the condition. A run that genuinely produced nothing
@@ -702,8 +701,8 @@ class TestF8EmptySignalRaisesTypedValueError:
             average(one)
 
     def test_nan_propagation_contract_is_intact(self):
-        """TASK-59's ruling stands: the validators gained NO NaN
-        rejection, so a NaN-bearing (non-empty) Signal still returns nan
+        """Validators do not reject NaN samples, so a NaN-bearing
+        (non-empty) Signal still returns nan
         rather than raising."""
         t = np.arange(101) * 1e-11
         y = np.where((np.arange(101) % 20) < 10, 1.0, 0.0)
@@ -847,7 +846,7 @@ class TestF11AliasedHarmonicsNotFolded:
 
 
 # ---------------------------------------------------------------------------
-# TASK-62 — polynomial-nonlinearity sweep (owner-specified test design)
+# TASK-62 — sweep a polynomial nonlinearity across aliasing regimes
 # ---------------------------------------------------------------------------
 
 class TestPolynomialHarmonicFoldSweep:
@@ -860,7 +859,7 @@ class TestPolynomialHarmonicFoldSweep:
     stronger oracle than a single hand-picked aliasing case.
 
     N=4096, tclk=1e-9, a2=0.05, a3=0.02 -> analytic THD = -32.000 dB at
-    every frequency (reviewer-measured). Five frequencies span all
+    every frequency. Five frequencies span all
     three regimes: both harmonics in band, one folded (partial miss —
     the regime a fix that only handles total-alias would still get
     wrong), and both folded.
@@ -1041,7 +1040,7 @@ class TestThdSnrMutualConsistency:
 class TestTask79HarmonicFamilyConsistency:
     """After TASK-62, ``harmonic_levels_db`` reported the aliased H3 of the
     200/1024 fixture at -40 dBc while ``harmonic(sig, 3)`` said nan and
-    ``harmonic_freqs`` said H3 did not exist. Ruling (TASK-79):
+    ``harmonic_freqs`` said H3 did not exist.
     ``harmonic`` reads the same folded bin (true phase — the
     ``mix_product`` two-sided convention); ``harmonic_freqs`` reports
     the TRUE ``k·f0`` for every k (``observed=True`` for the folded bin
@@ -1354,7 +1353,7 @@ class TestTask78NanInConsumedSamples:
         catches both orderings, and a lone infinity (no NaN in either
         part) must still be left alone -- infinity is legitimate AC data
         (a zero at DC reads -inf dB; a pole at DC reads infinite
-        magnitude), never bad data on its own (owner ruling)."""
+        magnitude)."""
         from silk.metrics.diagnostics import MetricWarning
         f = np.logspace(1, 7, 121)
         h = 100.0 / (1 + 1j * f / 1e4)
@@ -1484,8 +1483,8 @@ class TestTask86GainMarginNanSample:
     from ``int(np.ceil((lo + 180) / 360))`` once the unwrapped phase went
     NaN from that sample on — a raise on DEGENERATE DATA (decision-1
     category 1: one corner's aborted tail), which would abort a whole PVT
-    campaign instead of recording that corner as failing. Ruled (task
-    Implementation Notes): ``gain_margins`` returns the one-element
+    campaign instead of recording that corner as failing.
+    ``gain_margins`` returns the one-element
     sentinel ``[(nan, nan)]`` — never confused with ``[]`` ("no
     crossover", a real result for a loop that never inverts phase) — and
     ``gain_margin`` returns ``nan``, not the ``+inf`` its empty-crossings

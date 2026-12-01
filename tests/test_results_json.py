@@ -396,3 +396,31 @@ def test_v4_envelope_keeps_highest_version_with_enriched_failure(variables, fail
     wire = api.results_to_dict(dict(reversed(entries) if failure_first else entries))
     assert wire['schema_version'] == 4
     assert api.results_to_dict(api.results_from_dict(wire)) == wire
+
+
+def test_new_provenance_roundtrips_for_selected_placements_in_corners_and_samples():
+    import pickle
+    from dataclasses import replace
+    from silk.circuit.monte_carlo import MonteCarloResults, MonteCarloSettings
+    from tests.test_provenance import _application_stamp
+
+    def placement_report(owner_path, digest):
+        report = record()
+        report.provenance = replace(
+            report.provenance, scheme='silk.provenance/v4', run_origin='silk-launch',
+            parasitics=[dict(_application_stamp(digest), owner_path=owner_path)])
+        return report
+
+    left = placement_report('$/dut/left', 'a')
+    right = placement_report('$/dut/right', 'd')
+    campaigns = (
+        CornerResults({'tt': left, 'ff': right}),
+        MonteCarloResults({('tt', 0): left, ('tt', 1): right},
+                          seeds={('tt', 0): 7, ('tt', 1): 8},
+                          settings=MonteCarloSettings(n=2)),
+    )
+    for campaign in campaigns:
+        wire = api.results_to_dict(campaign)
+        restored = api.results_from_dict(wire)
+        assert api.results_to_dict(restored) == wire
+        assert api.results_to_dict(pickle.loads(pickle.dumps(restored))) == wire

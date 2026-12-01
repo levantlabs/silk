@@ -126,12 +126,13 @@ def test_calibration_reaches_behavioral_testbench_run(tmp_path, side):
 @pytest.mark.parametrize('side', ['original', 'placed handle'])
 def test_injected_parasitics_reach_parent(tmp_path, side):
     from silk.layout import inject_parasitics
-    from tests.layout.test_parasitics import _estimate_for
+    from tests.layout.test_parasitics import _estimate_for, _routing_model
     child = block(tmp_path)
     parent = top(tmp_path)
     parent.add_module(child, 'one', a='vin', b='0')
     target = child if side == 'original' else parent.elem_dict['one']['device']
-    inject_parasitics(target, _estimate_for('a'), mode='c_only', return_net='b')
+    inject_parasitics(target, _estimate_for(target, 'a', return_net='b'),
+                      mode='c_only', routing_model=_routing_model())
     assert target is child
     parent_deck_path = parent.generate_netlist()
     assert any(line.startswith('C') and ' a b ' in line

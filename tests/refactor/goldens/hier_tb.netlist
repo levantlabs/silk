@@ -13,9 +13,9 @@
 *** subckt definition for inverter
 .subckt inverter vin vout vdd vss 
 *** mn.  Connections = ['d', 'g', 's', 'b'].
-XMmn vout vin vss vss sky130_fd_pr__nfet_01v8 m=1 w=1 l=0.15
+XMmn vout vin vss vss sky130_fd_pr__nfet_01v8 m=1 w=1 l=0.15 ad=0.29 as=0.29 pd=2.58 ps=2.58
 *** mp.  Connections = ['d', 'g', 's', 'b'].
-XMmp vout vin vdd vdd sky130_fd_pr__pfet_01v8 m=1 w=2 l=0.15
+XMmp vout vin vdd vdd sky130_fd_pr__pfet_01v8 m=1 w=2 l=0.15 ad=0.58 as=0.58 pd=4.58 ps=4.58
 .ends
 .subckt buffer vin vout vdd vss 
 *** inv1.  Connections = ['vin', 'vout', 'vdd', 'vss'].

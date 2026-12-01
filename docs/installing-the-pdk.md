@@ -75,7 +75,7 @@ pdk install sky130          # latest version
 For the preview PDKs, use `pdk install gf180mcu` or
 `pdk install ihp_sg13g2`. silk accepts both `sg13g2` and `ihp_sg13g2` for
 SG13G2. See the [preview requirements](#preview-integration-details-and-known-caveats)
-before trying to simulate it.
+before running SG13G2. For ASAP7, use the [IIC-OSIC-TOOLS installation](#asap7-iic-osic-tools-models).
 
 ### Where it installs
 
@@ -100,7 +100,11 @@ version. The library locations silk reads are:
 $PDK_ROOT/
 ├── sky130A/libs.tech/ngspice/sky130.lib.spice
 ├── gf180mcuD/libs.tech/ngspice/sm141064.ngspice
-└── ihp_sg13g2/ihp-sg13g2/libs.tech/ngspice/models/cornerMOSlv.lib
+├── ihp_sg13g2/ihp-sg13g2/libs.tech/ngspice/models/cornerMOSlv.lib
+└── asap7/libs.tech/
+    ├── ngspice/models/asap7.lib
+    ├── ngspice/osdi/bsimcmg.osdi
+    └── xyce/models/asap7.lib
 ```
 
 ### Status and updates
@@ -115,6 +119,37 @@ If an installed PDK is reported missing, compare the root used by
 `pdk status` with the root printed by `python -m silk.doctor`.
 
 ## Preview integration details and known caveats
+
+### ASAP7: IIC-OSIC-TOOLS models
+
+ASAP7 is a predictive FinFET PDK for research. Silk's preview catalog covers
+eight core MOSFET wrappers at 20 nm, with `tt` (default), `ff` and `ss` corners.
+Set `l=0.02` in the default micrometre units and size the device with integer
+`nfin`. The nominal core supply is 0.7 V for reference. The catalog has no
+temperature range, junction ratings, mismatch, footprint or wire-parasitic data.
+
+With pdksetup 0.3.2, run `pdk install asap7` with OpenVAF available on
+`PATH`. The pinned IIC-OSIC-TOOLS
+[`install_asap7.sh` recipe](https://github.com/iic-jku/IIC-OSIC-TOOLS/blob/46c9966bf02ac5041d9c7911f93e51e9110b1544/_build/images/open_pdks/scripts/install_asap7.sh)
+uses `asap7_models.py` to convert the model cards into simulator libraries and
+compiles the BSIM-CMG 107 OSDI plug-in. It installs both libraries and the
+plug-in under `$PDK_ROOT/asap7/libs.tech`, as shown above. Raw upstream
+checkouts, including those produced by older clone-only installers, require
+these conversion and compilation steps before they can simulate through Silk.
+
+You can also copy `/foss/pdks/asap7` from the IIC-OSIC-TOOLS 2026.11 image
+into `$PDK_ROOT/asap7`. That image supplies BSIM-CMG 111.2.1 for ngspice.
+Silk loads the OSDI plug-in by its path. The 107 recipe and the 111.2.1 image
+are tested configurations. Xyce uses its built-in BSIM-CMG 107 model with the
+Xyce library, so operating points can differ from ngspice. Run
+`python -m silk.doctor` to check whether your selected ngspice can load the
+installed plug-in.
+
+Silk accepts only `m=1` on both simulators. The ngspice plug-in reports
+`id`, `gm` and `gds` per copy even when terminal current scales with `m`.
+The Xyce wrapper drops multiplicity. Use `nfin` to size the device.
+Operating regions can remain unclassified when bias or saturation voltages
+are unavailable.
 
 <a id="sg13g2-simulates-end-to-end-with-two-environment-requirements-silk-cannot-supply"></a>
 
@@ -188,14 +223,14 @@ The model library's `res_statistical` section omits the sheet resistance for
 `statistical` corner. Use another metal layer or omit that resistor for
 that corner.
 
-Device names differ across PDKs: `nmos1p8` (sky130), `nmos3p3` (GF180MCU)
-and `nmos_lv` (SG13G2). Geometry values use the same author-facing units, as
-explained below.
+Device names differ across PDKs: `nmos1p8` (sky130), `nmos3p3` (GF180MCU),
+`nmos_lv` (SG13G2) and `nmos_rvt` (ASAP7). Geometry values use
+the author-facing units described below.
 
 ## Geometry units for registered PDKs
 
 Every shipped manifest defines its author-facing geometry in microns, including
-the two preview integrations. **Lengths such as W/L are in microns; areas
+the preview integrations. **Lengths such as W/L are in microns; areas
 are in square microns.** silk
 converts to whatever that PDK's own models actually expect before it emits the
 netlist:
@@ -218,8 +253,7 @@ For the same W/L, GF180MCU and SG13G2 emit `w=1u l=300n` because their
 models expect metres.
 
 This demonstrates the tested unit-emission contract for the registered
-catalogs. For GF180MCU and SG13G2 it does not imply end-to-end simulation
-support.
+catalogs. GF180MCU, SG13G2 and ASAP7 have optional simulation profiles.
 
 The manifest sets author units; each parameter's `pdk_unit` determines emission.
 See [Units in adding-a-pdk.md](adding-a-pdk.md#units) for conversion rules.
@@ -300,12 +334,14 @@ selected ngspice executable is available, it checks that the plugins load,
 warning with a fix if loading fails. If the executable is missing, the
 plugin-load check is skipped; read the separate ngspice row for that failure.
 
-A doctor's `[ ok ] pdk ...` result is an installation check: the primary
-model library and declared OSDI plugin files exist. It proves plugin loading
-only when the selected ngspice executable is available, so also read the
-separate ngspice row. It does not check every file transitively included by
-the library, validate device behavior,
-or change a preview PDK's support tier.
+A doctor's `[ ok ] pdk ...` result checks the ngspice model installation.
+The primary model library and declared OSDI plugin files exist. Doctor checks
+plugin loading when the selected ngspice executable is available, so also
+read the separate ngspice row. For generated Xyce decks using PDKs that also
+declare OSDI plugins, Silk checks the selected native model files before
+launch. These checks
+do not validate device behavior, inspect every transitive include, or change
+a preview PDK's support tier.
 
 ## Alternatives
 

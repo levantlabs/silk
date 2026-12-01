@@ -717,7 +717,7 @@ BY_DESIGN = {
     ('minimum', 'constant'): 'well-defined on a flat trace',
     ('minimum', 'wrongaxis'): 'axis-agnostic primitive by design (module docstring)',
     ('crossing', 'wrongaxis'): 'axis-agnostic primitive by design (module docstring)',
-    ('crossings', 'wrongaxis'): 'acquisition-order primitive on any monotonic axis (TASK-513 approval)',
+    ('crossings', 'wrongaxis'): 'acquisition-order primitive on any monotonic axis',
 }
 
 # Silent cells that are wrong or misleading — each owned by a filed task,
@@ -725,7 +725,7 @@ BY_DESIGN = {
 # the owner's backlog status; a closed or never-filed owner fails like a
 # missing one — TASK-78).
 #
-# History. TASK-59 (2026-09-04) fixed its ten ruled NaN outliers (crossings,
+# TASK-59 (2026-09-04) fixed ten NaN outliers (crossings,
 # average_duty, argmin_x, argmax_x, on_time, off_time, crossing, settling_time,
 # bandwidth_3dB, harmonic_freqs). TASK-77 (2026-09-04) closed the whole
 # 'empty' column (typed ValueError from _check_nonempty). TASK-78

@@ -215,6 +215,32 @@ class TestMaxFailuresChunking:
         assert len(records) == 3
         assert all(rec['status'] == 'simulation_failure' for rec in records)
 
+    def test_budget_reserves_all_points_with_in_flight_failures(self, tmp_path, monkeypatch):
+        opt, dut, tb, design = _build_optimizer(str(tmp_path), 'bounded_maxfail')
+        run_tasks = optimizer_module.run_tasks
+        submitted = []
+
+        def dispatch(tasks, *, n_workers):
+            submitted.append((len(tasks), n_workers))
+            return run_tasks(tasks, n_workers=1)
+
+        def always_fails(spec):
+            raise SimulationError('always fails')
+
+        monkeypatch.setattr('silk.simulation.executor.os.cpu_count', lambda: 2)
+        monkeypatch.setattr(optimizer_module, 'run_tasks', dispatch)
+        monkeypatch.setattr(type(tb), '_simulate_run', staticmethod(always_fails))
+        initial = design.value
+        with pytest.raises(ValueError, match='4 required'):
+            opt.sweep(4, method='grid', n_workers=2, max_failures=1, max_runs=3)
+        assert submitted == [] and not opt.history and design.value == initial
+
+        records = opt.sweep(4, method='grid', n_workers=2, max_failures=1, max_runs=4)
+        assert submitted == [(2, 2)]
+        record, = records
+        assert record['status'] == 'simulation_failure'
+        assert len(record) == 11
+
 
 class TestCustomTestRejectsRealParallel:
     """Custom (non-ModuleTestbench) tests cannot be split across workers."""
@@ -319,10 +345,10 @@ from tests.test_run_split import replacement_backend, _replacement_bench
 
 
 @pytest.mark.parametrize('api', ['evaluate', 'serial', 'parallel'])
-@pytest.mark.parametrize('declaration', ['mc', 'corners', 'single_corner', 'both'])
-def test_optimizer_refuses_declared_collection_before_preparation(
+@pytest.mark.parametrize('declaration', ['mc', 'both'])
+def test_optimizer_refuses_pdk_free_monte_carlo_before_preparation(
         tmp_path, monkeypatch, api, declaration):
-    from silk.exceptions import NotSupportedError
+    from silk.exceptions import MonteCarloError
     tb = _replacement_bench(tmp_path)
     x = Variable('x', value=1, bounds=(1, 2))
     opt = Optimizer(tb, VariableSpace([x]))
@@ -334,14 +360,13 @@ def test_optimizer_refuses_declared_collection_before_preparation(
         pytest.fail('collection reached preparation or simulation')
     monkeypatch.setattr(tb, '_prepare_run', forbidden)
     monkeypatch.setattr(tb, '_simulate_run', forbidden)
-    with pytest.raises(NotSupportedError) as caught:
+    with pytest.raises(MonteCarloError, match='no PDK device'):
         if api == 'evaluate':
             opt.evaluate({'x': 2})
         else:
             opt.sweep(2, method='grid', n_workers=2 if api == 'parallel' else 1)
-    assert ('set_monte_carlo' if declaration == 'mc' else 'set_corners') in str(caught.value)
     assert opt.history == []
-    assert x.value == 1
+    assert x.value == (2 if api == 'evaluate' else 1)
     assert not list(tmp_path.rglob('*.cir'))
 
 
@@ -540,12 +565,12 @@ def _declare_optimizer_collection(target, declaration):
 @pytest.mark.parametrize('api', ['evaluate', 'serial', 'parallel'])
 @pytest.mark.parametrize('route', ['authored', 'selected', 'inherited'])
 @pytest.mark.parametrize('declaration', [
-    'mc', 'corners', 'single_corner', 'temperature', 'supply', 'axes', 'all'])
+    'mc', 'all'])
 @pytest.mark.parametrize('retained', [False, True], ids=['fresh', 'retained'])
 def test_optimizer_collection_refusal_preserves_selected_evidence(
         tmp_path, monkeypatch, nested_optimizer_bench,
         api, route, declaration, retained):
-    from silk.exceptions import NotSupportedError
+    from silk.exceptions import MonteCarloError
     tb, dut, top, selected, knob = nested_optimizer_bench
     bench = tb if route == 'authored' else selected
     opt = Optimizer(bench, VariableSpace([knob]))
@@ -573,12 +598,12 @@ def test_optimizer_collection_refusal_preserves_selected_evidence(
         pytest.fail('collection reached preparation or simulation')
     monkeypatch.setattr(tb, '_prepare_run', forbidden)
     monkeypatch.setattr(tb, '_simulate_run', forbidden)
-    with pytest.raises(NotSupportedError, match='Optimizer requires one report per point'):
+    with pytest.raises(MonteCarloError, match='no PDK device'):
         if api == 'evaluate':
             opt.evaluate({'vg': 2})
         else:
             opt.sweep(2, method='grid', n_workers=2 if api == 'parallel' else 1)
-    assert knob.value == 1
+    assert knob.value == (2 if api == 'evaluate' else 1)
     assert opt.history == []
     assert bench._result_netlist() is reader
     assert getattr(reader, '_raw', None) is raw
@@ -602,9 +627,9 @@ def test_selected_optimizer_clear_masks_ancestor_list(
     setter = 'set_temperatures' if axis == 'temperature' else 'set_supply_voltages'
     kwargs = {} if axis == 'temperature' else {'source': 'vd'}
     getattr(top, setter)([27, 85] if axis == 'temperature' else [1.0, 1.8], **kwargs)
-    from silk.exceptions import NotSupportedError
-    with pytest.raises(NotSupportedError):
-        opt.evaluate({'vg': 2})
+    inherited = opt.evaluate({'vg': 2})
+    assert inherited['verification']['complete']
+    assert inherited['coverage']['planned'] == 2
     getattr(tb if clear_at == 'test' else dut, setter)(None)
     result = opt.evaluate({'vg': 2})
     assert result['status'] == 'success', result['error']
@@ -638,3 +663,615 @@ def test_selected_scalar_optimizer_keeps_serial_and_parallel_contract(
     assert report.owner_path == '$/u0/u1'
     assert report.sim_results.operating_conditions.temperature_c == 50
     assert report.sim_results.operating_conditions.supply_voltage_v == 1.2
+
+
+def test_optimizer_admits_declared_corner(tmp_path, replacement_backend):
+    tb = _replacement_bench(tmp_path)
+    tb.set_corners(['tt'])
+    x = Variable('x', value=1, bounds=(1, 2))
+    record = Optimizer(tb, VariableSpace([x])).evaluate({'x': 2})
+    assert record['metrics'] is None
+    assert [row['key'] for row in record['conditions']] == ['tt']
+    assert record['verification']['complete']
+
+
+@needs_ngspice
+@pytest.mark.parametrize('sampling', ['full', 'worst_first'])
+def test_declared_optimizer_real_worker_parity(tmp_path, sampling):
+    results = []
+    for workers in (1, 2):
+        opt, dut, tb, design = _build_optimizer(
+            str(tmp_path / f'workers-{workers}'), 'declared')
+        condition = Variable('bias', value=0.5, bounds=(0, 1))
+        tb.netlist.sig_sources_dict['vin'].dc = condition
+        tb.set_variable_values(condition, [0.1, 0.2])
+        tb.add_metric('bias_seen', lambda ckt: condition.value)
+        try:
+            options = {}
+            if sampling == 'worst_first':
+                opt = Optimizer(tb, opt.space).add_objective('bias_seen')
+                options = dict(sampling=sampling, max_runs=4)
+            records = opt.sweep(2, method='grid', n_workers=workers, **options)
+            assert all(record['verification']['complete'] for record in records), records
+            if sampling == 'worst_first':
+                first, second = (record['scheduling']['orders'][0] for record in records)
+                assert first['canonical'] == first['ordered'] == first['submitted']
+                assert second['ordered'] == second['submitted'] == second['canonical'][::-1]
+            assert design.value == records[-1]['applied_params']['r']
+            assert condition.value == 0.5
+            paths = [row['rawfile_path'] for r in records for row in r['conditions']]
+            assert len(set(paths)) == 4
+            assert all(f'point_{i // 2}' in path for i, path in enumerate(paths))
+            results.append((
+                [{k: r[k] for k in ('params', 'objectives', 'feasible', 'coverage')}
+                 for r in records],
+                [[(row['key'], row['metrics']) for row in r['conditions']] for r in records],
+                opt.best['id'], [r['id'] for r in opt.pareto]))
+        finally:
+            dut.close()
+    assert results[0] == results[1]
+
+
+def test_declared_optimizer_selected_targets_are_distinct(nested_optimizer_bench):
+    tb, dut, top, selected, knob = nested_optimizer_bench
+    top.add_module(dut, 'u2', d='out', g='in', s='0')
+    other = top.get_test('op', instance='u2')
+    tb.set_temperatures([27, 85])
+    tb.add_metric('design', lambda ckt: knob.value)
+    opt = Optimizer(selected, VariableSpace([knob])).add_objective('design')
+    left = opt.evaluate({'vg': 1})
+    assert opt.best is left
+    opt.test = other
+    assert opt.best is None
+    right = opt.evaluate({'vg': 2})
+    assert opt.best is right
+    assert left['verification']['target']['owner_path'] == '$/u0/u1'
+    assert right['verification']['target']['owner_path'] == '$/u2'
+    assert {row['rawfile_path'] for row in left['conditions']}.isdisjoint(
+        row['rawfile_path'] for row in right['conditions'])
+
+
+def test_collection_optimizer_forwards_resolved_workers_without_candidate_pool(
+        nested_optimizer_bench, monkeypatch):
+    from silk.exceptions import SimulationError
+
+    tb, _, top, selected, knob = nested_optimizer_bench
+    top.set_temperatures([27, 85])
+    calls = []
+
+    def run_plan(planned, *, n_workers, **kwargs):
+        calls.append((knob.value, n_workers, [run.key for run in planned]))
+        raise SimulationError('all failed', failed={run.key: 'failed' for run in planned})
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('optimizer collection entered the candidate pool')
+
+    monkeypatch.setattr(tb, '_run_plan', run_plan)
+    monkeypatch.setattr(optimizer_module, 'run_tasks', forbidden)
+    monkeypatch.setattr('silk.simulation.executor.os.cpu_count', lambda: 2)
+    opt = Optimizer(selected, VariableSpace([knob]))
+    opt.evaluate({'vg': 2}, n_workers='all')
+    assert calls[0][:2] == (2, 2)
+    with pytest.raises(ValueError, match='n_workers'):
+        opt.evaluate({'vg': 3}, n_workers=0)
+    assert knob.value == 2
+    assert len(opt.history) == 1
+    records = opt.sweep(3, method='grid', max_failures=2, n_workers=9)
+    assert [value for value, _, _ in calls] == [2, 1, 2]
+    assert all(workers == 2 and len(keys) == 2 for _, workers, keys in calls)
+    assert len(records) == 2
+    assert all(r['coverage']['failed'] == 2 for r in records)
+
+
+def test_declaring_collection_disqualifies_scalar_evidence(nested_optimizer_bench):
+    tb, _, top, selected, knob = nested_optimizer_bench
+    opt = Optimizer(selected, VariableSpace([knob])).add_objective('gain')
+    scalar = opt.evaluate({'vg': 1})
+    assert opt.best is scalar
+    top.set_temperatures([27, 85])
+    assert opt.best is None
+    assert opt.pareto == []
+    collection = opt.evaluate({'vg': 2})
+    assert opt.best is collection
+    assert opt.pareto == [collection]
+
+
+def test_behavioral_collection_budget_resolves_to_serial(nested_optimizer_bench, monkeypatch):
+    from silk.circuit.spec_report import CornerResults, SpecReport
+
+    tb, _, top, selected, knob = nested_optimizer_bench
+    tb.set_variable_values(Variable('rail', value=1.0), [1.2, 1.8])
+    rail, _ = tb._variable_lists[0]
+    tb.netlist.sig_sources_dict['vd'].dc = rail
+    tb.netlist.simulator = 'behavioral'
+    budgets = []
+
+    def run_plan(planned, *, n_workers, **kwargs):
+        budgets.append(n_workers)
+        return CornerResults({run.key: SpecReport('op', 'amp', {'gain': 10})
+                              for run in planned})
+
+    monkeypatch.setattr(tb, '_run_plan', run_plan)
+    opt = Optimizer(selected, VariableSpace([knob]))
+    record = opt.evaluate({'vg': 2}, n_workers='all')
+    assert record['verification']['complete'], record
+    assert budgets == [1]
+    with pytest.raises(ValueError, match='n_workers'):
+        opt.evaluate({'vg': 3}, n_workers=-1)
+    assert knob.value == 2
+    assert len(opt.history) == 1
+
+
+@pytest.mark.parametrize('api', ['evaluate', 'sweep', 'preview', 'bounded_evaluate', 'bounded_sweep'])
+def test_optimizer_collection_preflight_propagates_promoted_warning(
+        tmp_path, monkeypatch, api):
+    import warnings
+
+    tb = _replacement_bench(tmp_path)
+    tb.set_corners(['tt', 'ss'])
+    knob = Variable('x', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace([knob]))
+    launched = []
+
+    def launch(*args, **kwargs):
+        launched.append(True)
+        pytest.fail('preflight warning reached simulation')
+
+    monkeypatch.setattr(type(tb), '_simulate_run', staticmethod(launch))
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', UserWarning)
+        with pytest.raises(UserWarning, match='this deck instantiates no PDK device'):
+            if api == 'evaluate':
+                opt.evaluate({'x': 2})
+            elif api == 'sweep':
+                opt.sweep(2, method='grid')
+            elif api == 'preview':
+                opt.preview(2, method='grid')
+            elif api == 'bounded_evaluate':
+                opt.evaluate({'x': 2}, max_runs=1)
+            else:
+                opt.sweep(2, method='grid', max_runs=1)
+    assert not launched
+    assert opt.history == []
+    assert not list(tmp_path.rglob('*.cir'))
+
+
+@needs_ngspice
+def test_suite_real_worker_parity(tmp_path):
+    outcomes = []
+    for workers in (1, 2):
+        dut, slow, design = _build_variable_lowpass_tb(
+            str(tmp_path / f'workers-{workers}'), 'suite')
+        fast = dut.create_test('scalar')
+        fast.add_module_under_test({'in': 'vin', 'out': 'vout', 'vss': '0'})
+        fast.add_source(sources.VoltageSource('vin', positive='vin', negative='0', dc=1))
+        fast.add_sim_type(Transient(step=1e-9, stop=5e-9))
+        fast.add_metric('r_seen', lambda ckt: design.value)
+        slow.set_temperatures([27, 85])
+        opt = (Optimizer({'transfer/ac': slow, 'start.up': fast}, VariableSpace([design]))
+               .add_objective('vout_early', test='transfer/ac')
+               .add_objective('r_seen', maximize=True, test='start.up'))
+        try:
+            records = opt.sweep(2, method='grid', n_workers=workers)
+            assert [r['coverage']['executed'] for r in records] == [3, 3]
+            assert all(r['verification']['complete'] for r in records), records
+            paths = [row['rawfile_path'] for r in records for row in r['conditions']]
+            assert len(set(paths)) == 6
+            for i, r in enumerate(records):
+                assert all(f'point_{i}_test_{int(row["test"] == "start.up")}' in
+                           row['rawfile_path'] for row in r['conditions'])
+            outcomes.append((
+                [{k: r[k] for k in ('objectives', 'constraints', 'feasible', 'coverage')}
+                 for r in records],
+                [[(row['test'], row['key'], row['metrics']) for row in r['conditions']]
+                 for r in records],
+                opt.best['id'], [r['id'] for r in opt.pareto]))
+        finally:
+            dut.close()
+    assert outcomes[0] == outcomes[1]
+
+
+def test_suite_selected_placements_have_independent_evidence(nested_optimizer_bench):
+    from silk.circuit.module_placement import instance_children
+    from silk.exceptions import ConfigurationError
+
+    tb, dut, top, left, design = nested_optimizer_bench
+    middle = next(child for name, child, _, _ in instance_children(top) if name == 'u0')
+    middle.create_test('unrelated')
+    middle.set_temperatures([20, 30])
+    top.set_temperatures([40, 50])
+    top.add_module(dut, 'u2', d='out', g='in', s='0')
+    right = top.get_test('op', instance='u2')
+    tb.add_metric('seen', lambda ckt: design.value)
+    tb.add_spec('floor', 'seen', '>=', 1)
+    opt = (Optimizer({'left': left, 'right': right}, VariableSpace([design]))
+           .add_objective('seen', test='left'))
+    first = opt.evaluate({'vg': 2}, n_workers=1)
+    second = opt.evaluate({'vg': 3}, n_workers=2)
+    for record, applied in ((first, 2), (second, 3)):
+        assert record['verification']['complete'], record['verification']
+        assert [row['temperature'] for row in record['conditions']] == [20, 30, 40, 50]
+        assert [(row['test'], row['metrics']['seen'], row['checks'][-1]['owner_path'])
+                for row in record['conditions']] == [
+                    ('left', applied, '$/u0/u1'), ('left', applied, '$/u0/u1'),
+                    ('right', applied, '$/u2'), ('right', applied, '$/u2')]
+        assert len({row['rawfile_path'] for row in record['conditions']}) == 4
+    assert design.value == 3
+    assert opt.best is first
+    dut._tests.pop('op')
+    with pytest.raises(ConfigurationError, match='removed or replaced'):
+        opt.evaluate({'vg': 1})
+    assert design.value == 3
+
+
+def test_suite_uses_member_budgets_and_counts_failure_once(
+        nested_optimizer_bench, monkeypatch):
+    from silk.circuit.spec_report import CornerResults, SpecReport
+
+    tb, _, top, selected, knob = nested_optimizer_bench
+    behavioral = _replacement_bench(top.dir_folder)
+    behavioral.netlist.simulator = 'behavioral'
+    rail = Variable('rail', value=1.0, bounds=(0, 2))
+    behavioral.netlist.sig_sources_dict['vd'].dc = rail
+    behavioral.set_variable_values(rail, [1.2, 1.8])
+    tb.set_temperatures([27, 85])
+    calls = []
+
+    def behavioral_plan(planned, *, n_workers, run_label, **kwargs):
+        calls.append(('behavioral', knob.value, n_workers, run_label))
+        raise SimulationError('member failure', failed={run.key: 'failed' for run in planned})
+
+    def spice_plan(planned, *, n_workers, run_label, **kwargs):
+        calls.append(('spice', knob.value, n_workers, run_label))
+        return CornerResults({run.key: SpecReport('op', 'amp', {'gain': 10})
+                              for run in planned})
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('suite entered the candidate pool')
+
+    monkeypatch.setattr(behavioral, '_run_plan', behavioral_plan)
+    monkeypatch.setattr(tb, '_run_plan', spice_plan)
+    monkeypatch.setattr(Optimizer, '_evaluate_points', forbidden)
+    monkeypatch.setattr('silk.simulation.executor.os.cpu_count', lambda: 2)
+    opt = Optimizer({'a': behavioral, 'b': selected}, VariableSpace([knob]))
+    with pytest.raises(ValueError, match='n_workers'):
+        opt.evaluate({'vg': 2}, n_workers=0)
+    assert calls == []
+    records = opt.sweep(3, method='grid', n_workers='all', max_failures=1)
+    assert len(records) == 1
+    assert calls == [('behavioral', 1, 1, 'point_0_test_0'), ('spice', 1, 2, 'point_0_test_1')]
+    assert records[0]['status'] == 'simulation_failure'
+
+
+def test_suite_repeated_scalar_handle_keeps_distinct_runs(tmp_path, replacement_backend):
+    tb = _replacement_bench(tmp_path)
+    width = Variable('width', value=1, bounds=(1, 2))
+    opt = Optimizer({'first/placement': tb, 'second.placement': tb}, VariableSpace([width]))
+    rec = opt.evaluate({'width': 2}, n_workers=2)
+    assert rec['verification']['complete']
+    assert rec['coverage']['executed'] == 2
+    assert [row['key'] for row in rec['conditions']] == [None, None]
+    assert [row['test'] for row in rec['conditions']] == ['first/placement', 'second.placement']
+    paths = [row['rawfile_path'] for row in rec['conditions']]
+    assert len(set(paths)) == 2
+    assert all(f'point_0_test_{i}' in path for i, path in enumerate(paths))
+    assert opt.best is None and opt.pareto == []
+
+
+def test_suite_rejects_custom_run_shadowing_selected_handle(nested_optimizer_bench):
+    _, _, _, selected, design = nested_optimizer_bench
+    space = VariableSpace([design])
+    opt = Optimizer({'placed': selected}, space)
+    selected.run = lambda **kwargs: {'metrics': {'gain': 10}}
+    with pytest.raises(TypeError, match='placed.*single-test'):
+        Optimizer({'placed': selected}, space)
+    with pytest.raises(TypeError, match='placed.*single-test'):
+        opt.evaluate({'vg': 2})
+    assert design.value == 1
+    assert opt.history == []
+    from silk.exceptions import NotSupportedError
+
+    single = Optimizer(selected, space)
+    preview = single.preview()
+    assert preview['tests'][0]['kind'] == 'custom'
+    assert preview['required_runs'] is None
+    with pytest.raises(NotSupportedError, match='physical run count cannot be bounded'):
+        single.evaluate({'vg': 2}, max_runs=1)
+    with pytest.raises(NotSupportedError, match='physical run count cannot be bounded'):
+        single.sweep(1, sampling='worst_first')
+    assert design.value == 1 and single.history == []
+    assert Optimizer(selected, space).evaluate({'vg': 2})['metrics'] == {'gain': 10}
+
+
+def test_suite_selected_inherited_supply_overlap_refuses_before_apply(
+        nested_optimizer_bench, monkeypatch):
+    from silk.exceptions import SimulationConfigurationError
+
+    tb, _, top, selected, design = nested_optimizer_bench
+    top.set_supply_voltages([1.2, 1.8], source='vd')
+    tb.netlist.sig_sources_dict['vd'].dc = design * 2
+    opt = Optimizer({'authored': tb, 'selected': selected}, VariableSpace([design]))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('suite with a design overlap reached application or preparation')
+
+    monkeypatch.setattr(opt.space, 'apply', forbidden)
+    monkeypatch.setattr(tb, '_prepare_run', forbidden)
+    with pytest.raises(SimulationConfigurationError, match="'vg'.*both a design variable"):
+        opt.evaluate({'vg': 2})
+    assert design.value == 1
+    assert opt.history == []
+
+
+from tests.test_monte_carlo import events, fake_sim, sky130_tb
+
+
+@pytest.mark.parametrize('workers', [1, 2, 'all'])
+def test_optimizer_monte_carlo_workers_preserve_keys_and_scores(
+        sky130_tb, fake_sim, monkeypatch, workers):
+    from silk.circuit.monte_carlo import derive_sample_seed
+    import silk.simulation.executor as executor_module
+
+    executor = executor_module.run_tasks
+    budgets = []
+
+    def serial_executor(tasks, n_workers):
+        budgets.append(n_workers)
+        return executor(tasks, n_workers=1)
+
+    tb = sky130_tb.set_corners(['tt', 'ff']).set_monte_carlo(3, seed=19)
+    x = Variable('x', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace([x]))
+    opt.add_objective('gain', percentile=95)
+    opt.add_constraint(None, min=.9, statistic='yield')
+    monkeypatch.setattr(executor_module, 'run_tasks', serial_executor)
+    record = opt.evaluate({'x': 2}, n_workers=workers)
+    assert record['status'] == 'success'
+    assert record['feasible'] is True
+    from silk.simulation.executor import resolve_n_workers
+    assert set(budgets) == {resolve_n_workers(workers)}
+    assert [(row['key'], row['seed']) for row in record['conditions']] == [
+        ((corner, i), derive_sample_seed(19, i))
+        for corner in ('tt', 'ff') for i in range(3)
+    ]
+    assert [point['value'] for point in record['objectives'][0]['by_condition']] == [
+        pytest.approx(10.475), pytest.approx(12.475)]
+    assert opt.best is record
+
+
+def test_optimizer_monte_carlo_known_failed_samples_and_unknown_abort(
+        sky130_tb, fake_sim, monkeypatch):
+    from silk.exceptions import SimulationError
+
+    tb = sky130_tb.set_monte_carlo(3, seed=19)
+    fake_sim.fail_on(('tt', 0))
+    x = Variable('x', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace([x]))
+    opt.add_objective('gain')
+    opt.add_constraint(None, min=.6, statistic='yield')
+    record = opt.evaluate({'x': 1})
+    assert record['feasible'] is True
+    assert record['status'] == 'success'
+    assert record['verification']['complete']
+    assert record['coverage']['failed'] == 1
+    assert record['objectives'][0]['value'] is None
+    assert opt.best is None
+
+    yield_only = Optimizer(tb, opt.space)
+    yield_only.add_objective(None, statistic='yield', maximize=True)
+    yield_only.add_constraint(None, min=.6, statistic='yield')
+    observed = yield_only.evaluate({'x': 1})
+    assert observed['objectives'][0]['value'] == pytest.approx(2 / 3)
+    assert yield_only.best is observed
+
+    fake_sim.fail_on(('tt', 1), ('tt', 2))
+    all_failed = opt.evaluate({'x': 1})
+    assert all_failed['status'] == 'simulation_failure'
+    assert all_failed['coverage']['failed'] == 3
+    assert all_failed['verification']['monte_carlo'][0]['points'][0]['successes'] == 0
+
+    def abort(*args, **kwargs):
+        raise SimulationError('no trustworthy failure map')
+
+    monkeypatch.setattr(tb, '_run_plan', abort)
+    unknown = opt.evaluate({'x': 1})
+    assert unknown['status'] == 'simulation_failure'
+    assert [unknown['coverage'][field] for field in ('executed', 'failed', 'skipped')] == [None] * 3
+    assert not unknown['verification']['complete']
+    assert unknown['feasible'] is None
+    order, = unknown['scheduling']['orders']
+    assert order['submitted'] is None and order['rerun'] is None
+
+
+def test_optimizer_refuses_partial_derived_seed_overlap_before_launch(
+        sky130_tb, fake_sim, monkeypatch, events):
+    from silk.circuit import monte_carlo
+    from silk.exceptions import MonteCarloError
+
+    def seed(base, index):
+        return base + index
+
+    monkeypatch.setattr(monte_carlo, 'derive_sample_seed', seed)
+    tb = sky130_tb.set_monte_carlo(3, seed=19)
+    x = Variable('x', value=1, bounds=(1, 2))
+    opt = Optimizer(tb, VariableSpace([x]))
+    opt.add_objective('gain')
+    opt.evaluate({'x': 1})
+    launch_count = sum(event[0] == 'sim' for event in events)
+    tb.set_monte_carlo(2, seed=21, output_mode='new')
+    opt.add_constraint(None, min=.1, statistic='yield', confidence=.95)
+    with pytest.raises(MonteCarloError, match='requires fresh Monte Carlo samples'):
+        opt.evaluate({'x': 2})
+    assert sum(event[0] == 'sim' for event in events) == launch_count
+    assert len(opt.history) == 1
+    assert 'confidence_allocations' not in opt.summary()
+
+
+@pytest.mark.slow
+@needs_ngspice
+@needs_pdk
+def test_native_spice_monte_carlo_optimizer_workers(tmp_path):
+    from tests.test_monte_carlo import _bench
+
+    results = []
+    for workers in (1, 2):
+        tb = _bench(tmp_path / str(workers), 'sky130', 'nmos1p8')
+        tb.set_monte_carlo(2, seed=29)
+        x = Variable('x', value=1, bounds=(1, 2))
+        opt = Optimizer(tb, VariableSpace([x]))
+        opt.add_objective('gain')
+        result = opt.evaluate({'x': 2}, n_workers=workers)
+        assert result['feasible'] is True
+        assert opt.best is result
+        results.append(([(row['key'], row['seed'], row['metrics'])
+                         for row in result['conditions']], result['objectives']))
+    assert results[0] == results[1]
+
+
+def test_worst_first_selected_reader_follows_last_dispatched_condition(nested_optimizer_bench):
+    tb, _, _, selected, design = nested_optimizer_bench
+    tb.set_temperatures([27, 85])
+    seen = []
+
+    def temperature(ckt):
+        value = ckt.operating_conditions.temperature_c
+        seen.append(value)
+        return value
+
+    tb.add_metric('temperature', temperature)
+    opt = Optimizer(selected, VariableSpace([design])).add_objective('temperature')
+    first = opt.evaluate({'vg': 1})
+    assert seen == [27, 85]
+    seen.clear()
+    second = opt.evaluate({'vg': 2}, sampling='worst_first', max_runs=2)
+    assert seen == [85, 27]
+    assert [row['key'] for row in second['conditions']] == [
+        row['key'] for row in first['conditions']]
+    reports = selected.report.reports
+    assert list(reports) == [row['key'] for row in second['conditions']]
+    assert selected.netlist.results_file == second['conditions'][0]['rawfile_path']
+    for row in second['conditions']:
+        report = reports[row['key']]
+        assert report.metrics['temperature'] == row['temperature']
+        assert report.sim_results.results_file == row['rawfile_path']
+        assert report.sim_results.load_signal('vout', 'V').y[-1] == pytest.approx(1.25)
+
+    seen.clear()
+    selected.run()
+    assert seen == [27, 85]
+
+
+def test_bounded_selected_scalar_sweep_refuses_later_collection(
+        nested_optimizer_bench, monkeypatch):
+    from silk.exceptions import SimulationConfigurationError
+
+    tb, _, _, selected, design = nested_optimizer_bench
+    space = VariableSpace([design])
+    opt = Optimizer(selected, space)
+    apply = space.apply
+    prepared = []
+    prepare = tb._prepare_run
+
+    def mutate(point):
+        apply(point)
+        if point['vg'] == 3:
+            tb.set_temperatures([27, 85])
+
+    def track_prepare(*args, **kwargs):
+        prepared.append(kwargs)
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(space, 'apply', mutate)
+    monkeypatch.setattr(tb, '_prepare_run', track_prepare)
+    with pytest.raises(SimulationConfigurationError, match='scalar run changed after admission'):
+        opt.sweep(2, method='grid', max_runs=2)
+    assert len(prepared) == 1
+    record, = opt.history
+    assert record['status'] == 'success'
+    assert selected.report.rawfile_path == selected.netlist.results_file
+
+
+@needs_ngspice
+def test_exploration_completion_has_worker_parity(tmp_path):
+    outcomes = []
+    for workers in (1, 2, 'all'):
+        opt, dut, tb, design = _build_optimizer(str(tmp_path / f'explore-{workers}'), 'declared')
+        tb.set_temperatures([27, 55, 85])
+        opt.add_objective(design)
+        try:
+            screen = opt.preview()['tests'][0]['condition_keys'][:1]
+            records = opt.sweep(2, method='grid', n_workers=workers, sampling='explore',
+                                n_conditions=2, screen=screen, keep=1, max_runs=5)
+            winner, screened = records
+            assert winner['verification']['complete']
+            assert screened['status'] == 'screened'
+            assert design.value == winner['applied_params']['r']
+            assert len({row['rawfile_path'] for record in records for row in record['conditions']
+                        if row['status'] == 'success'}) == 5
+            assert winner['scheduling']['orders'][0]['submitted'] == [
+                key[2] for phase in ('screen', 'explore', 'complete')
+                for key in winner['scheduling']['selection']['phases'][phase]]
+            outcomes.append((winner['objectives'], winner['coverage'], screened['coverage'],
+                             [[(row['key'], row['metrics']) for row in record['conditions']]
+                              for record in records]))
+        finally:
+            dut.close()
+    assert outcomes[0] == outcomes[1] == outcomes[2]
+
+
+@pytest.mark.parametrize('bad_batch', ['old', 'future', 'partial', 'reverse', 'duplicate', 'foreign'])
+def test_fixed_look_strategy_batch_refuses_atomically(tmp_path, pdk, bad_batch):
+    from silk.simulation.variation import Normal
+    from tests._variation_bench import chip
+
+    _, tb = chip(pdk, tmp_path, {'offset': Normal(0, .001)}, n=1)
+    tb.set_monte_carlo(6, seed=9)
+    opt = Optimizer(tb, VariableSpace([Variable('x', value=1, bounds=(1, 2))]))
+
+    def strategy(history, remaining, *, budget, seed):
+        keys = [row['work_key'] for row in remaining]
+        if budget['look_index'] == 0:
+            return keys
+        assert [row['sample_index'] for row in remaining] == [2, 3]
+        return {
+            'old': [*keys, (0, None, ('tt', 1))],
+            'future': [*keys, (0, None, ('tt', 4))],
+            'partial': keys[:1],
+            'reverse': keys[::-1],
+            'duplicate': [*keys, keys[-1]],
+            'foreign': [*keys, (1, None, ('tt', 2))],
+        }[bad_batch]
+
+    options = dict(sampling=strategy, sample_counts=(2, 4, 6), n_workers='all', max_runs=6)
+    assert opt.preview(**options)['tests'][0]['workers'] == 1
+    with pytest.raises(ValueError, match='Optimizer sampling strategy:'):
+        opt.evaluate({'x': 1}, **options)
+    record, = opt.history
+    assert record['coverage']['executed'] == 2
+    assert record['scheduling']['orders'][0]['submitted'] == [('tt', 0), ('tt', 1)]
+    assert [row['key'] for row in record['coverage']['missing']] == [('tt', i) for i in range(2, 6)]
+    assert record['scheduling']['selection']['role'] == 'interrupted'
+
+
+@needs_ngspice
+def test_parallel_measurements_bind_each_design_to_its_own_fingerprint(tmp_path):
+    from silk.optimize import query_results
+
+    dut, bench, resistance = _build_variable_lowpass_tb(str(tmp_path), 'measurement_points')
+    path = tmp_path / 'measurements.sqlite'
+    opt = Optimizer(bench, VariableSpace([resistance]), db_path=path)
+    try:
+        records = opt.sweep(3, method='grid', n_workers=2)
+        rows = query_results(path, optimizer=opt)
+
+        assert len(rows) == len(records) == 3
+        expected = [200.0, 10100.0, 20000.0]
+        assert [row['applied_params']['r'] for row in rows] == expected
+        assert [row['metrics']['r_seen'] for row in rows] == expected
+        assert [row['metrics'] for row in rows] == [record['metrics'] for record in records]
+        assert len({row['metrics']['vout_early'] for row in rows}) == 3
+        assert {row['structure_scheme'] for row in rows} == {'silk.structure/v4'}
+        assert len({row['structure_hash'] for row in rows}) == 3
+        assert all(row['status'] == 'success' for row in rows)
+    finally:
+        dut.close()

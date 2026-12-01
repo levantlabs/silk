@@ -14,7 +14,7 @@ like installing ngspice — silk never runs a compiler. silk's three jobs:
    whose plugins ARE compiled — the same contract as ngspice itself, which
    emission also does not require); the RUN is what cannot work, so
    declared-but-missing fails at simulate time with instructions. Structural
-   impossibilities do fail at netlist time: Xyce (no OSDI loader) and
+   impossibilities do fail at netlist time: Xyce without a native route and
    batch-write mode (emits no .control block, so the load lines have no home).
 
 `python -m silk.doctor` reports declared-but-uncompiled per PDK, closing the
@@ -132,6 +132,7 @@ def test_doctor_reports_uncompiled_osdi_as_not_runnable(tmp_path, monkeypatch):
     monkeypatch.setenv('PDK_ROOT', str(_stub_sg13g2_root(tmp_path, compiled=False)))
     sg = next(c for c in check_pdks() if c.name == 'pdk sg13g2')
     assert sg.status != 'ok' and 'OSDI' in sg.detail
+    assert 'cannot simulate with ngspice' in sg.detail
 
 
 def test_doctor_reports_compiled_osdi_as_ok(tmp_path, monkeypatch):
@@ -244,6 +245,7 @@ def test_doctor_warns_when_ngspice_cannot_load_the_compiled_plugins(
     sg = next(c for c in doctor.check_pdks() if c.name == 'pdk sg13g2')
     assert sg.status == doctor.WARN                       # non-gating, honest
     assert 'ngspice-42 cannot load its OSDI plugins' in sg.detail
+    assert 'cannot simulate with ngspice' in sg.detail
     assert 'targets v0.4' in sg.detail
     assert 'SILK_NGSPICE_BIN' in sg.fix and 'ngspice 44' in sg.fix
 
@@ -263,3 +265,150 @@ def test_doctor_probe_asks_the_ngspice_the_runner_would_use(monkeypatch, tmp_pat
                         seen.setdefault('ngspice', ngspice))
     doctor._osdi_load_problem(['/a.osdi'])
     assert seen['ngspice'] == str(fake)
+
+
+@pytest.mark.parametrize(
+    'route, sample_kind, admitted',
+    [
+        ('library', None, True),
+        ('corner', None, True),
+        ('other_corner', None, False),
+        ('extras', None, False),
+        ('generic', None, False),
+        ('corner', 'section', False),
+        ('generic', 'section', True),
+        ('library', 'native_wrapper', True),
+        ('library', 'generic_wrapper', False),
+    ],
+)
+def test_xyce_osdi_admission_uses_emitted_route(tmp_path, route, sample_kind, admitted):
+    from types import SimpleNamespace
+
+    from silk.circuit.monte_carlo import _SampleSpec
+    from silk.circuit.xyce_netlister import XyceNetlister
+
+    native = str(tmp_path / 'native.lib')
+    generic = str(tmp_path / 'generic.lib')
+    wrapper = str(tmp_path / 'wrapper.lib')
+    native_includes = [{'file': native, 'section': 'native_tt'}]
+    pdk = SimpleNamespace(
+        library_location=generic,
+        xyce_library_location=native if route in ('library', 'generic') else None,
+        osdi_files=['missing.osdi'],
+        xyce_extra_includes=['extras.sp'],
+        corners={'ff': {'xyce_includes': native_includes}} if route != 'extras' else {},
+        statistical=SimpleNamespace(
+            process_includes=(native if sample_kind == 'native_wrapper' else generic,)
+        ),
+    )
+    if route == 'corner':
+        pdk.corners['tt'] = {'xyce_includes': native_includes}
+    elif route == 'generic':
+        pdk.corners['tt'] = {'includes': [{'file': generic}]}
+    sample = None
+    if sample_kind:
+        is_section = sample_kind == 'section'
+        sample = _SampleSpec(
+            index=0, seed=1, variation='mismatch' if is_section else 'both',
+            section='sample_tt' if is_section else None,
+            wrapper_path=None if is_section else wrapper,
+        )
+    netlister = XyceNetlister(pdk)
+    if admitted:
+        deck = netlister.generate_pdk_include('tt', sample)
+        assert (wrapper if sample_kind == 'native_wrapper' else native) in deck
+        assert generic not in deck
+        assert 'pre_osdi' not in deck
+        if sample_kind == 'native_wrapper':
+            Path(wrapper).touch()
+            with pytest.raises(SimulationError, match=r'native\.lib'):
+                netlister.require_native_model_files('tt', sample)
+    else:
+        remedy = r'tt.*xyce_lib_path' if sample else r'tt.*xyce_includes.*xyce_lib_path'
+        with pytest.raises(NotSupportedError, match=remedy):
+            netlister.generate_pdk_include('tt', sample)
+
+
+def _dual_model_bench(tmp_path, *, use_pdk_device=True, selected_corner=False):
+    from silk import sources
+    from silk.circuit.modules import Module
+    from silk.pdk import BasePDK
+    from silk.simulation import Op
+
+    catalog = tmp_path / 'catalog.yaml'
+    catalog.write_text("""
+nmos_rvt:
+  PDKDevice: nmos_rvt
+  pinList: {d: drain, g: gate, s: source, b: bulk}
+  paramList:
+    nfin: {minval: 1, maxval: -1}
+""")
+    native = tmp_path / 'native.lib'
+    pdk = BasePDK(
+        str(catalog), str(tmp_path / 'unused-ngspice.lib'),
+        osdi_files=[str(tmp_path / 'unused.osdi')],
+        xyce_library_location=str(tmp_path / 'unused-xyce.lib' if selected_corner else native),
+        corners={'ff': {'xyce_includes': [{'file': str(native)}]}} if selected_corner else None,
+    )
+    mod = Module('dual', str(tmp_path / 'out'), 'dual.cir', pdk_details=pdk)
+    mod.simulator = 'xyce'
+    mod.add_source(sources.VoltageSource('d', positive='d', negative='0', dc=0.7))
+    if use_pdk_device:
+        mod.add_source(sources.VoltageSource('g', positive='g', negative='0', dc=0.7))
+        mod.add(pdk.nmos_rvt('m1', d='d', g='g', s='0', b='0', nfin=3))
+    mod.add_sim_type(Op())
+    return mod, native
+
+
+@pytest.mark.parametrize('selected_corner', [False, True])
+def test_xyce_missing_effective_model_file_fails_before_launch(
+    tmp_path, monkeypatch, selected_corner,
+):
+    mod, native = _dual_model_bench(tmp_path, selected_corner=selected_corner)
+    corner = 'ff' if selected_corner else 'tt'
+    deck = Path(mod.generate_netlist(corner=corner)).read_text()
+    assert str(native) in deck
+    assert 'pre_osdi' not in deck and 'unused-' not in deck
+    monkeypatch.setattr(type(mod.backend), 'run', lambda *a, **k: pytest.fail('launched'))
+    with pytest.raises(SimulationError, match=rf"{corner!r}.*native\.lib"):
+        mod.run_simulator()
+
+
+@pytest.mark.slow
+@pytest.mark.requires_xyce
+@pytest.mark.parametrize('use_pdk_device', [False, True])
+def test_xyce_runs_osdi_catalog_without_ngspice_files(tmp_path, use_pdk_device):
+    from tests._env import xyce_executable
+
+    if not xyce_executable():
+        pytest.skip('Xyce binary is unavailable')
+    mod, native = _dual_model_bench(tmp_path, use_pdk_device=use_pdk_device)
+    if use_pdk_device:
+        decks = os.environ.get('SILK_ASAP7_OP_DECKS')
+        if not decks:
+            pytest.skip('set SILK_ASAP7_OP_DECKS to a folder holding the ASAP7 '
+                        'gen/xy_tt.pm and gen/xy_wrap.sp decks to run this check')
+        bundle = Path(decks) / 'gen'
+        files = [bundle / name for name in ('xy_tt.pm', 'xy_wrap.sp')]
+        missing = [str(file) for file in files if not file.is_file()]
+        if missing:
+            pytest.skip(f'SILK_ASAP7_OP_DECKS is missing: {", ".join(missing)}')
+        native.write_text('.lib tt\n' + '\n'.join(file.read_text() for file in files)
+                          + '\n.endl tt\n')
+        mod._pending_current_probes = ('vd',)
+    deck = Path(mod.generate_netlist()).read_text()
+    assert 'pre_osdi' not in deck and 'unused-' not in deck
+    mod.run_simulator()
+    assert mod.sim_results_loaded
+    if use_pdk_device:
+        assert mod.load_signal('i(vd)', 'I').y[0] == pytest.approx(-113.405e-6, rel=1e-4)
+
+
+def test_ngspice_run_still_requires_plugins(tmp_path, monkeypatch):
+    mod, _ = _dual_model_bench(tmp_path)
+    mod.simulator = 'ngspice'
+    (tmp_path / 'unused-ngspice.lib').touch()
+    mod.generate_netlist()
+    monkeypatch.setattr(type(mod.backend), 'run', lambda *a, **k: pytest.fail('launched'))
+    with pytest.raises(SimulationError, match=r'unused\.osdi'):
+        mod.run_simulator()

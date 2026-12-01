@@ -509,3 +509,14 @@ def test_real_ngspice_owner_setting_reaches_a_transistor_level_test(tmp_path, pd
         assert report.operating_conditions.supply_source == 'supply'
     block.close()
     root.close()
+
+
+@pytest.mark.parametrize('value', [False, True])
+def test_boolean_values_do_not_establish_literal_supply_or_ground(value):
+    import numpy as np
+
+    from silk.simulation.conditions import _literal_volts, _literal_zero
+
+    for scalar in (value, np.bool_(value)):
+        assert _literal_volts(scalar) is None
+        assert _literal_zero(scalar) is False

@@ -241,10 +241,9 @@ class TestTask197CrossKindGuards:
     SEPARATES them observably is the dtype of ``y`` and nothing else:
     ``.ac`` is the only producer of complex samples, so a complex ``y``
     RULES OUT the noise kind and those rows now raise. Real-vs-real is
-    UNDECIDABLE — a Signal carries no producer-stamped kind (owner ruling
-    D6, deferred) — so those rows still return their wrong numbers,
-    deliberately, and are pinned here so the D6 follow-on has to come back
-    and change them.
+    UNDECIDABLE because a Signal carries no producer-stamped kind.
+    Those rows still return their numbers despite the kind mismatch.
+    The checks pin this behavior until producer information is available.
 
     (A third kind, ``phase_noise_sideband``, used to share this axis too;
     TASK-210 retired its one consumer, ``phase_noise_at_offset``, and the

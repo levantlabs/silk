@@ -72,6 +72,8 @@ def test_wheel_is_complete_and_importable(tmp_path):
 
     # -- static contents: every silk subpackage and runtime data file ships --
     names = set(zipfile.ZipFile(wheel).namelist())
+    assert {'silk/pdk/data/sky130_routing.yaml',
+            'silk/pdk/data/gf180mcu_routing.yaml'} <= names
     src_pkgs = set()
     required_data = []
     for dirpath, dirnames, filenames in os.walk(os.path.join(REPO_ROOT, 'silk')):
@@ -114,6 +116,9 @@ def test_wheel_is_complete_and_importable(tmp_path):
         "import silk.sources          # reads source_metadata.yaml at import\n"
         "import silk.lint, silk.metrics, silk.faults, silk.specs\n"
         "import silk.codegen, silk.db, silk.layout, silk.simulators\n"
+        "from silk import load_pdk\n"
+        "for pdk_name in ('sky130', 'gf180mcu'):\n"
+        "    assert load_pdk(pdk_name)._routing_details['layers']\n"
         "from silk.pdk.registry import available\n"
         "assert 'sky130' in available(), available()\n"
         "from silk.circuit.port_roles import RoleRuleset\n"

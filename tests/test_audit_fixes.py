@@ -172,7 +172,8 @@ class TestMissingObjectives:
 
         assert opt.best is lo
         assert opt.summary()['objectives'] == [
-            {'name': 'obj', 'goal': 'minimize', 'value_source': 'metric'}]
+            {'name': 'obj', 'goal': 'minimize', 'value_source': 'metric',
+             'reduction': 'worst', 'weight': 1.0}]
 
 
 # ---------------------------------------------------------------------------

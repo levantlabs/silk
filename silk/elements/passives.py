@@ -16,6 +16,7 @@ passives, not as ordinary elements.
 import warnings
 
 from silk.elements import elements as _ideal
+from silk.utils._utils import _python_scalar
 
 
 def _validate_net(name, field):
@@ -51,6 +52,7 @@ def _validate_value(value, field, *, owner=None, name=None):
     from silk.utils.deck_text import refuse_line_breaks
     refuse_line_breaks(value, who=pin_context(owner or 'passive', name, field,
                                               noun='parameter'))
+    value = _python_scalar(value)
     if isinstance(value, str):
         if not value.strip():
             raise ValueError(f'{field} must be a non-empty string value, got {value!r}')

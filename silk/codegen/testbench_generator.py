@@ -6,14 +6,67 @@ dict format is described in ``docs/codegen-contract.md``.
 """
 import keyword
 import math
-from dataclasses import dataclass, field
+from collections import defaultdict
+from dataclasses import dataclass, field, fields, replace
 from numbers import Real
+
+import numpy as np
+
+from silk.codegen.generator import _check_fields as _check_record_fields
+from silk.utils._utils import _actual_values
 
 
 class TestbenchSpecError(ValueError):
     """Raised by generate_testbenches on a structurally invalid TestbenchSpec.
     silk never emits broken/uncompilable Python."""
     __test__ = False  # not a pytest test class (name starts with 'Test')
+
+
+def _check_fields(where, entry, known, *, label="field"):
+    """Reject keys outside the fields consumed by a JSON reader."""
+    _check_record_fields(where, entry, known, label=label, error_type=TestbenchSpecError)
+
+
+_RIG_FIELDS = ('name', 'sources', 'devices', 'ideal_elements', 'submodules')
+_TEST_FIELDS = (*_RIG_FIELDS, 'dut_portmap', 'applied_rigs', 'analyses',
+                'probes', 'derived_signals', 'metrics', 'specs', 'corner',
+                'temperature_c')
+
+
+def _read_record(where, raw, record_fields, *, label='field'):
+    """Read the declared fields, preserving omission and map values."""
+    _check_fields(where, raw, record_fields, label=label)
+    return {name: raw[name] for name in record_fields if name in raw}
+
+
+def _read_group(kind, index, raw):
+    """Read a rig or test and the test-local records it owns."""
+    group_fields = _RIG_FIELDS if kind == 'rig' else _TEST_FIELDS
+    where = f"{kind} {raw['name']!r}" if 'name' in raw else f"{kind} #{index}"
+    group = _read_record(where, raw, group_fields)
+    if kind == 'test':
+        for section, name, record_fields in (
+                ('metrics', 'metric', ('name', 'type', 'signal', 'signals', 'analysis', 'params')),
+                ('specs', 'spec', ('name', 'metric', 'op', 'target')),
+                ('probes', None, ('signal', 'analysis')),
+                ('derived_signals', 'derived signal', ('name', 'operation', 'inputs', 'params', 'analysis'))):
+            entries = group.get(section)
+            if not isinstance(entries, (list, tuple)):
+                continue
+            # Leave malformed entries and containers to structural validation.
+            if isinstance(entries, tuple) and section in ('probes', 'derived_signals'):
+                continue
+            records = []
+            for position, entry in enumerate(entries):
+                if isinstance(entry, dict):
+                    context = (f"{where} {name} {entry['name']!r}"
+                               if name and 'name' in entry
+                               else f"{where}: {section}[{position}]")
+                    label = 'key' if section == 'derived_signals' else 'field'
+                    entry = _read_record(context, entry, record_fields, label=label)
+                records.append(entry)
+            group[section] = records
+    return group
 
 
 @dataclass
@@ -94,6 +147,7 @@ class TestbenchSpec:
             The exception raised is ``TestbenchSpecError``, a ``ValueError``
             subclass.
         """
+        _check_fields('TestbenchSpec', d, {item.name for item in fields(TestbenchSpec)})
         if not d.get('circuit_name'):
             raise TestbenchSpecError("TestbenchSpec: circuit_name is required")
         from silk.codegen.generator import _validate_entry_type
@@ -126,17 +180,11 @@ class TestbenchSpec:
         )
 
 
-# Analysis kinds generator._sim_code handles (Transient/Ac/Dc/Noise/Op
-# branches, matched case-insensitively there via sim_type.capitalize()). No
-# exported kind set exists on generator, so this list is hardcoded here and
-# must be kept in sync with _sim_code by hand (Task 6 touches both; 'op'
-# added TASK-330.2).
-_ANALYSIS_KINDS = frozenset({'transient', 'ac', 'dc', 'noise', 'op'})
-
-
 def _analysis_kind_ok(kind) -> bool:
-    """True if `kind` is one of the analysis kinds generator._sim_code emits."""
-    return isinstance(kind, str) and kind.lower() in _ANALYSIS_KINDS
+    """True if the shared simulation reader supports this analysis kind."""
+    from silk.codegen.generator import _SIM_DEFAULTS
+
+    return isinstance(kind, str) and kind.lower() in _SIM_DEFAULTS
 
 
 # A metric's ``domain`` and a testbench analysis's ``kind`` are two
@@ -149,10 +197,8 @@ def _analysis_kind_ok(kind) -> bool:
 # caller who writes the domain's word is not refused for it. 'op' needs no
 # second spelling (TASK-330.2): ``Op``.lower() already is both words.
 #
-# REVIEWER BINDING (2026-09-27, TASK-330.2, commit 178250ed, amended same
-# day; sign-off confirmed on the digest check below): 'op' has no
-# ``@metric(domain=...)`` — it is not, and must never become, a metric
-# schema value. This table is internal to testbench codegen and is never
+# TASK-330.2: 'op' is testbench vocabulary. It has no
+# ``@metric(domain=...)`` entry in the metric schema. This table is internal to testbench codegen and is never
 # exported (``export_metric_schema()`` does not read it), so the 'op'
 # entry exists only so a spec analysis declared ``{'kind': 'op'}`` maps
 # to the 'op' selection word for ``_refuse_ambiguous_analysis``.
@@ -447,6 +493,8 @@ def _validate(spec: TestbenchSpec) -> None:
             f"save_device_params {spec.save_device_params!r} must be true or "
             f"false (JSON boolean)")
 
+    from silk.codegen.generator import _SIM_DEFAULTS, _simulation_kind
+
     rig_names = set()
     for i, r in enumerate(spec.rigs):
         if 'name' not in r:
@@ -489,6 +537,12 @@ def _validate(spec: TestbenchSpec) -> None:
         for a in t.get('analyses', []):
             if not _analysis_kind_ok(a.get('kind')):
                 raise TestbenchSpecError(f"test {tname!r}: unknown analysis kind {a.get('kind')!r}")
+            sim_type = _simulation_kind(a)
+            if not _analysis_kind_ok(sim_type):
+                raise TestbenchSpecError(
+                    f"test {tname!r} analysis {a['kind']!r}: unknown analysis type {sim_type!r}")
+            _check_fields(f"test {tname!r} analysis {a['kind']!r}", a,
+                          {'kind', 'type', *_SIM_DEFAULTS[sim_type.lower()]})
             declared_analyses.add(a['kind'].lower())
             declared_order.append(a['kind'].lower())
 
@@ -552,14 +606,14 @@ def _validate(spec: TestbenchSpec) -> None:
                             f"{where}: param {p['name']!r} is {v!r}, which is "
                             f"not one of {p['choices']}")
 
-            # D7 (owner-approved, kinds-based since TASK-208): an
+            # TASK-208: the signal kinds identify an
             # unsatisfiable analysis pairing is refused here, at generate
             # time, instead of failing after a simulation has been paid for.
             domain = schema['domain']
             _refuse_kind_analysis_mismatch(where, domain, slots, declared_analyses)
 
             # TASK-212: which declared analysis this metric READS. Runs after
-            # D7 so "no analysis can feed this metric" is reported as itself
+            # the kind check so "no analysis can feed this metric" is reported as itself
             # rather than from the far side as an empty candidate list.
             if _metric_function_form(m, derived):
                 _refuse_derived_metric_analysis(where, m, slots, bound,
@@ -567,7 +621,7 @@ def _validate(spec: TestbenchSpec) -> None:
             else:
                 _refuse_ambiguous_analysis(where, m, slots, declared_order)
 
-        _refuse_bus_name_collisions(tname, t, bus_metrics)
+        _refuse_metric_name_collisions(tname, t, bus_metrics)
 
         for s in t.get('specs', []):
             if 'name' not in s:
@@ -605,12 +659,14 @@ def _validate_test_conditions(tname: str, t: dict) -> None:
             _require_corner(t['corner'], f"test {tname!r}: corner")
         except ValueError as e:
             raise TestbenchSpecError(str(e)) from None
-    temp = t.get('temperature_c')
+    raw_temp = t.get('temperature_c')
+    temp = (_actual_values(raw_temp, python_scalars=True)
+            if isinstance(raw_temp, np.generic) else raw_temp)
     if temp is not None and (
             isinstance(temp, bool) or not isinstance(temp, Real)
             or not math.isfinite(temp) or temp <= -273.15):
         raise TestbenchSpecError(
-            f"test {tname!r}: temperature_c {temp!r} must be a finite number "
+            f"test {tname!r}: temperature_c {raw_temp!r} must be a finite number "
             f"of degrees Celsius above -273.15 (not a string or a boolean)")
 
 
@@ -740,10 +796,8 @@ def _validate_metric_bus(where: str, m: dict, bound: dict, widths: dict, derived
     return next(iter(buses.values()))
 
 
-def _refuse_bus_name_collisions(tname: str, t: dict, bus_metrics: dict) -> None:
-    """A generated ``name[k]`` must not equal any other metric name."""
-    if not bus_metrics:
-        return
+def _refuse_metric_name_collisions(tname: str, t: dict, bus_metrics: dict) -> None:
+    """Require unique metric names within a test after bus expansion."""
     counts, generated = {}, set()
     for m in t.get('metrics', []):
         name = m.get('name')
@@ -759,6 +813,11 @@ def _refuse_bus_name_collisions(tname: str, t: dict, bus_metrics: dict) -> None:
             raise TestbenchSpecError(
                 f"test {tname!r}: generated metric {key!r} collides with the "
                 f"metric of that name; rename one of them")
+    for name, count in counts.items():
+        if count > 1:
+            raise TestbenchSpecError(
+                f"test {tname!r}: duplicate metric name {name!r}; "
+                f"use a distinct name for each measurement")
 
 
 def _device_parameter_prefix(path):
@@ -791,7 +850,7 @@ def _validate_plot_probes(t: dict, declared_analyses: set) -> None:
                 if kind in _ANALYSIS_WORD}
     for index, entry in enumerate(entries):
         where = f"test {t['name']!r}: probes[{index}]"
-        if not isinstance(entry, dict) or entry.keys() - {'signal', 'analysis'}:
+        if not isinstance(entry, dict):
             raise TestbenchSpecError(
                 f"{where}: expected an object with 'signal' and optional 'analysis'")
         path = entry.get('signal')
@@ -861,6 +920,8 @@ def _test_net_names(t: dict, rigs: dict) -> dict:
 
 
 def _is_number(v) -> bool:
+    if isinstance(v, np.generic):
+        v = _actual_values(v, python_scalars=True)
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
@@ -923,13 +984,6 @@ def _validate_derived_signals(spec: 'TestbenchSpec', t: dict,
                 f"{nets[name.lower()]}; a metric's 'signal' could not tell "
                 f"the two apart")
 
-        unknown_keys = sorted(set(d) - {'name', 'operation', 'inputs',
-                                        'params', 'analysis'})
-        if unknown_keys:
-            raise TestbenchSpecError(
-                f"{where}: unknown key(s) {unknown_keys}; a derived signal "
-                f"takes 'name', 'operation', 'inputs', 'params' and "
-                f"optionally 'analysis'")
         opname = d.get('operation')
         if opname not in ops:
             raise TestbenchSpecError(
@@ -1077,7 +1131,7 @@ def _derived_signal_lines(t: dict) -> list:
                     for inp in d['inputs']]
         op = signal_operation(d['operation'])
         params = {p['name']: p['default'] for p in op['parameters']}
-        params.update(d.get('params') or {})
+        params.update(_actual_values(d.get('params') or {}, python_scalars=True))
         lines.append(f"{d['name']} = "
                      f"{operation_expression(d['operation'], operands, params)}")
         seen.add(d['name'])
@@ -1169,6 +1223,8 @@ def _fmt_param(v) -> str:
     own much-larger scientific-notation threshold and satisfies both the
     frequency and target-ratio cases.
     """
+    if isinstance(v, np.generic):
+        v = _actual_values(v, python_scalars=True)
     return repr(v)
 
 
@@ -1268,10 +1324,45 @@ def _metric_line(m: dict) -> str:
     return line + ")"
 
 
-def _spec_line(s: dict) -> str:
-    """Emit ``tb.add_spec('name', 'metric', 'op', target)``."""
-    return (f"tb.add_spec({s['name']!r}, {s['metric']!r}, {s['op']!r}, "
-            f"{_fmt_param(s['target'])})")
+def _generated_spec_keys(tests: list) -> dict[tuple[str, str], str]:
+    """Assign module-wide keys to repeated spec names and check collisions."""
+    tests_by_name = defaultdict(list)
+    for test in tests:
+        for spec in test.get('specs', []):
+            name = spec['name']
+            if not isinstance(name, str):
+                raise TestbenchSpecError(
+                    f"test {test['name']!r}: spec name must be a string, got {name!r}")
+            tests_by_name[name].append(test['name'])
+
+    keys = {}
+    key_owners = {}
+    for name, test_names in tests_by_name.items():
+        if len(test_names) == 1:
+            continue
+        for test_name in test_names:
+            key = f"{test_name}.{name}"
+            if key in tests_by_name:
+                other_test, other_name = tests_by_name[key][0], key
+            elif key in key_owners:
+                other_test, other_name = key_owners[key]
+            else:
+                keys[test_name, name] = key
+                key_owners[key] = (test_name, name)
+                continue
+            raise TestbenchSpecError(
+                f"Generated spec key {key!r} for test {test_name!r} spec {name!r} "
+                f"collides with test {other_test!r} spec {other_name!r}")
+    return keys
+
+
+def _spec_line(s: dict, key: str | None = None) -> str:
+    """Emit an add_spec call with an explicit key when one is assigned."""
+    line = (f"tb.add_spec({s['name']!r}, {s['metric']!r}, {s['op']!r}, "
+            f"{_fmt_param(s['target'])}")
+    if key is not None:
+        line += f", key={key!r}"
+    return line + ")"
 
 
 def _analysis_line(a: dict) -> str:
@@ -1395,11 +1486,35 @@ def _entry_names(entry: dict, where: str) -> list:
     return [inst] + [fmt.format(inst, i) for i in range(lo, hi)]
 
 
+def _validate_source_fields(entry, origin, position):
+    """Use the live schema for the specific source and waveform types."""
+    from silk.codegen.generator import (
+        _source_entry_fields, _source_entry_to_spec, _validate_entry_type,
+        _validate_source_waveforms,
+    )
+
+    try:
+        _validate_entry_type(entry, 'sources')
+        instance = entry.get('instance', '?')
+        _check_fields(f"{origin}: Source {instance!r}", entry, _source_entry_fields(entry['type']))
+        parsed = _source_entry_to_spec(entry, 'testbench sources entry')
+        _validate_source_waveforms(
+            parsed, lambda where, raw, fields: _check_fields(f"{origin}: {where}", raw, fields))
+    except TestbenchSpecError:
+        raise
+    except (KeyError, TypeError, ValueError) as exc:
+        raise _source_error(entry, exc, origin, position) from None
+
+
 def _validate_elements(spec: 'TestbenchSpec', rig_helpers: dict,
                        test_helpers: dict) -> None:
     """Refuse a device / ideal element that shares a name, case-insensitively
     (SPICE), with another device, element, source or helper in the same test
     (its applied rigs share the namespace) or rig."""
+    from silk.codegen.generator import DeviceSpec
+
+    device_fields = {item.name for item in fields(DeviceSpec)}
+
     def claims(kind, group, helpers):
         origin = f"{kind} {group['name']!r}"
         out = []
@@ -1411,12 +1526,16 @@ def _validate_elements(spec: 'TestbenchSpec', rig_helpers: dict,
                 if not isinstance(e, dict):
                     raise TestbenchSpecError(
                         f"{origin}: {key} entry must be an object: {e!r}")
+                where = f"{origin} {key} entry {e.get('instance')!r}"
+                _check_fields(where, e, device_fields)
                 try:
-                    names = _entry_names(e, f"{origin} {key} entry {e.get('instance')!r}")
+                    names = _entry_names(e, where)
                 except ValueError as exc:
                     raise TestbenchSpecError(str(exc)) from None
                 out += [(f"{key} entry", n) for n in names]
-        for e in group.get('sources') or []:
+        for position, e in enumerate(group.get('sources') or [], 1):
+            if isinstance(e, dict):
+                _validate_source_fields(e, origin, position)
             try:
                 names = _entry_names(e, f"{origin} source")
             except ValueError as exc:
@@ -1545,13 +1664,18 @@ def _parse_submodules(group: dict, kind: str) -> list:
         if not isinstance(entry, dict):
             raise TestbenchSpecError(f"{context}: must be an object")
         context += f" ({entry.get('instance_name')!r})"
+        helper_fields = SubmoduleSpec._entry_fields() - {'parameters'}
+        if 'parameters' in entry:
+            raise TestbenchSpecError(
+                f"{context}: unsupported helper fields: parameters; "
+                f"known fields: {sorted(helper_fields)}")
+        _check_fields(context, entry, helper_fields)
+        if 'module_ref' in entry:
+            ref = entry['module_ref']
+            if not isinstance(ref, dict):
+                raise TestbenchSpecError(f"{context}: module_ref must be an object")
+            _check_fields(f"{context} module_ref", ref, SubmoduleSpec._MODULE_REF_FIELDS)
         try:
-            unsupported = {'parameters'} & entry.keys()
-            if unsupported:
-                raise ValueError(
-                    f"unsupported helper fields: {', '.join(sorted(unsupported))}")
-            if 'module_ref' in entry and not isinstance(entry['module_ref'], dict):
-                raise ValueError("module_ref must be an object")
             helper = SubmoduleSpec.from_dict(entry)
             require_python_identifier(helper.instance_name, 'instance_name')
             require_python_identifier(helper.module_var, 'module_ref.module_var')
@@ -1686,7 +1810,8 @@ def _imports(spec: 'TestbenchSpec', helper_aliases: dict) -> list:
 
 
 def _attach_fn(t: dict, helpers: list, helper_aliases: dict,
-               save_device_params: bool = False, source_specs=()) -> str:
+               save_device_params: bool = False, source_specs=(), *,
+               spec_keys: dict[tuple[str, str], str]) -> str:
     """Emit a full ``def _attach_<test>(mod): ...`` function for one test
     dict: ``mod.create_test``, ``add_module_under_test``, one
     ``_apply_<rig>_rig(tb)`` call per applied rig, then the test's own
@@ -1707,7 +1832,8 @@ def _attach_fn(t: dict, helpers: list, helper_aliases: dict,
     if t.get('corner') is not None:
         lines.append(f"    tb.set_corner({t['corner']!r})")
     if t.get('temperature_c') is not None:
-        lines.append(f"    tb.set_temperature({float(t['temperature_c'])!r})")
+        temp = _actual_values(t['temperature_c'], python_scalars=True)
+        lines.append(f"    tb.set_temperature({float(temp)!r})")
     for rig in t.get('applied_rigs', []):
         lines.append(f"    _apply_{rig}_rig(tb)")
     for position, src in enumerate(t.get('sources', []), 1):
@@ -1734,7 +1860,7 @@ def _attach_fn(t: dict, helpers: list, helper_aliases: dict,
             continue
         lines.append(f"    {_metric_line(m)}")
     for s in t.get('specs', []):
-        lines.append(f"    {_spec_line(s)}")
+        lines.append(f"    {_spec_line(s, spec_keys.get((name, s['name'])))}")
     return '\n'.join(lines)
 
 
@@ -1775,7 +1901,17 @@ def generate_testbenches(spec) -> str:
             f"generate_testbenches: spec must be a dict or TestbenchSpec, got "
             f"{type(spec).__name__}")
     try:
+        spec = replace(
+            spec,
+            save_device_params=(
+                _actual_values(spec.save_device_params, python_scalars=True)
+                if isinstance(spec.save_device_params, np.generic)
+                else spec.save_device_params),
+            rigs=[_read_group('rig', i, rig) for i, rig in enumerate(spec.rigs)],
+            tests=[_read_group('test', i, test) for i, test in enumerate(spec.tests)],
+        )
         _validate(spec)
+        spec_keys = _generated_spec_keys(spec.tests)
         rig_helpers = {r['name']: _parse_submodules(r, 'rig') for r in spec.rigs}
         test_helpers = {t['name']: _parse_submodules(t, 'test') for t in spec.tests}
         _validate_helper_names(spec, rig_helpers, test_helpers)
@@ -1799,7 +1935,7 @@ def generate_testbenches(spec) -> str:
                 contexts.extend((owner, position) for position in range(1, len(sources) + 1))
             parsed = _testbench_source_specs(entries, f"test {t['name']!r}", contexts)
             lines.append(_attach_fn(t, test_helpers[t['name']], helper_aliases,
-                                    spec.save_device_params, parsed))
+                                    spec.save_device_params, parsed, spec_keys=spec_keys))
             lines.append('')
         if spec.circuit_builder:
             lines.append(_builder_fn(spec))

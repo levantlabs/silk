@@ -1,9 +1,8 @@
 # TASK-330.1 verification fixtures
 
-Hand-written decks (not silk-generated, except where noted) and their captured
-ngspice/Xyce output, backing the op-table verification spike (see TASK-330.1's
-notes for the full check-by-check write-up). Nothing here is consumed by
-production code; later TASK-330.x subtasks may read these as reference data.
+These decks and captured ngspice and Xyce outputs record operating-point
+vector availability, naming and save order. The decks are hand-written
+except where noted.
 
 Environment: `PDK_ROOT=$PDK_ROOT` (sky130A). ngspice 42 = system
 `/usr/bin/ngspice`; ngspice 47 = `$SILK_NGSPICE_BIN`
@@ -26,6 +25,11 @@ model card names the raw M-element inside the device subckt
 
 ## Files
 
+- `ngspice47_nested_n_op.raw` — ASCII operating-point capture from ngspice
+  47 with a BSIM-CMG 107 OSDI model. Instances `X1` and `X10` each wrap
+  `XMdev.N1` with three fins and a 0.7 V gate bias. Drain bias is 0.7 V
+  for `X1` and 0.6 V for `X10`. The deck saves only the two
+  `@n.<placement>.xmdev.n1[gm]` vectors.
 - `op_probe.sp` / `ngspice{42,47}_op_probe.{log,raw}` — checks (1)-(4), (6)
   partially: one NFET (Vgs=1.0V Vds=1.0V) and one PFET (Vg=0.3V Vd=0V,
   Vs=Vb=1.8V, i.e. the absolute biasing the task specifies) in one deck,
@@ -89,16 +93,14 @@ PDK_ROOT=$PDK_ROOT $SILK_XYCE_BIN xyce_probe_available.cir
 
 ## Committed rawfiles
 
-`*.raw` is gitignored repo-wide, so the small probe rawfiles above were
-force-added (`git add -f`) at the TASK-330.1 gate. The two
-`tran_size_*` rawfiles (0.8 MB and 3.6 MB) are NOT committed: their logs
+`*.raw` is gitignored repo-wide. The small probe rawfiles above are
+explicitly tracked. For the two larger `tran_size_*` rawfiles (0.8 MB and 3.6 MB), the logs
 record the sizes, and regenerating them takes one ngspice run of the
 committed deck.
 
 ## TASK-330.3 probe: the post-run save + control-mode 'op' placement
 
-Answers reviewer stop-point ruling 1's five questions (task notes), on
-real ngspice 42 AND 47 (every `ngspice42_*`/`ngspice47_*` pair below is
+The captures use ngspice 42 and 47 (every `ngspice42_*`/`ngspice47_*` pair below is
 byte-structurally identical across both versions — same plot names,
 point counts, vector counts, '@'-vector counts; no warnings on any
 successful run). Decks (`*.sp`) are hand-written, not silk-generated,
@@ -141,47 +143,32 @@ versions:
    defaults, no contamination — confirmed on both ngspice versions.
 3. **Plot name and order**: the post-run interactive `op` produces a
    plot named `Operating Point` (`op1` in ngspice's own listing), reading
-   as `'op'` via the ALREADY-MERGED `select_plot`/`plot_silk_analysis`
-   (TASK-330.2) with no changes needed. Plot order in the rawfile follows
+   as `'op'` via `select_plot` and `plot_silk_analysis`. Plot order in the rawfile follows
    the ORDER NAMED IN THE `write` COMMAND, not analysis/solve order —
    verified by reversing the argument order (`write ... op1.all tran1.all`
    vs `... tran1.all op1.all`) and observing `raw.plots[0]` change
    accordingly. **`select_plot(raw, None)` (the "test declares one
-   analysis, no `analysis=` needed" ergonomic path) now RAISES
-   `SimulationError`** once `save_device_params` adds the second `op1`
-   plot to an otherwise single-analysis test's rawfile — confirmed
-   directly against `tran_op_after17.raw` in a real Python session. This
-   is not a bug (multi-plot files already require naming an analysis,
-   TASK-212) but IS a real ergonomics change: turning the switch on
-   requires every existing `probe()`/`load_signal()` call in that test to
-   start passing `analysis=<word>` explicitly, even in a test that only
-   ever declared one analysis.
-
-   **Resolved under reviewer stop-point ruling 2, condition 2**:
-   `Module.load_signal` now defaults an omitted `analysis` to the test's
-   one declared NON-op analysis whenever `save_device_params` is on —
-   never to `'op'` itself, which stays reachable only by naming it. See
-   `silk/circuit/modules_results.py`'s `load_signal` and
+   analysis, no `analysis=` needed" ergonomic path) raises
+   `SimulationError`** for a rawfile with multiple plots, as in
+   `tran_op_after17.raw`. With `save_device_params` enabled, `Module.load_signal`
+   defaults to the sole declared non-op analysis when one exists. Select
+   the operating-point plot with `analysis='op'`. See
+   `silk/circuit/modules_results.py` and
    `tests/test_op_point_params.py`.
 
-**Q4 (AC bench and DC() sweep)**: see (1)/(2) above — `ac_op_after.raw`/
+**AC bench and DC sweep**: see (1)/(2) above — `ac_op_after.raw`/
 `dc_op_after.raw` and their baselines prove the identical result for
 both analysis kinds, not just `.tran`.
 
-**Q5 (Op() declared alongside another analysis)** — this is where the
-naive extension of the above sequence breaks, on both ngspice versions:
+**Op() declared alongside another analysis**: both ngspice versions
+show how the save order affects transient vectors.
 
 - `tran_plus_op_naive.sp`: netlist declares BOTH `.tran` and `.op` cards
   (what TASK-330.2's existing `Op()` emission already does for a
-  `Transient()+Op()` bench), `'@'` saves added BEFORE `run` (the
-  REJECTED placement). Result: `tran1` gets **3** `'@'` vectors at every
-  one of its 59 points — the exact contamination the ruling forbids,
-  reproduced even though `Op()` was explicitly declared (not
-  auto-inserted).
-- `tran_plus_op_fixed.sp` **(revised under reviewer stop-point ruling 2,
-  condition 1 — its FIRST version, kept only in git history, still had
-  the netlist-level `.op` card and demonstrated the bug above, not a
-  fix, despite the filename)**: `Op()` declared alongside `Transient()`,
+  `Transient()+Op()` bench), with `'@'` saves added before `run`.
+  Result: `tran1` gets **3** `'@'` vectors at every one of its 59 points
+  even when `Op()` is explicitly declared.
+- `tran_plus_op_fixed.sp`: `Op()` declared alongside `Transient()`,
   but with NO netlist-level `.op` card at all — only `.tran`. `'@'`
   saves are added AFTER `run`, then the interactive `op`. Result on both
   ngspice 42 and 47: exactly two plots, `tran1` (59 points, **0** `'@'`
@@ -197,20 +184,12 @@ naive extension of the above sequence breaks, on both ngspice versions:
   declared analysis, dropping the netlist-level `.op` card ENTIRELY and
   using the exact same uniform post-run sequence (`save all` / `run` /
   `'@'` saves / `op` / `write ... op1.all`) produces a single, correctly
-  populated `op1` — no dual-plot ambiguity, and no special-casing needed
-  for "`Op()` is the only analysis" the way the ruling anticipated.
+  populated `op1`.
 
-  **Revised recommendation** (supersedes the implementer proposal's
-  placement (b)): whenever `save_device_params` is on, NEVER emit a
-  netlist-level `.op` card — not the auto-inserted one for AC/DC/tran
-  benches, and not the one `Op()` itself would normally emit when the
-  user declares it directly (alone or alongside another analysis). The
-  interactive post-run `save`+`op` sequence is the SOLE producer of the
-  op-point plot in every case, uniformly. This keeps `select_plot(raw,
-  'op')` unambiguous (condition (2) of ruling 1) by construction — there
-  is only ever one `'Operating Point'`-named plot in the file, `op1`,
-  regardless of how many analyses (including `Op()` itself) the test
-  declares.
+  With `save_device_params` enabled, Silk omits the netlist-level `.op`
+  card even when the bench declares `Op()`. The interactive `save` and
+  `op` sequence produces a single `Operating Point` plot named `op1`, so
+  `select_plot(raw, 'op')` is unambiguous.
 
 ## TASK-330.3 probe: ammeter_wrapper combination
 
@@ -223,7 +202,7 @@ vectors total incl. the wrapper's ammeter branch currents), `op1` has
 all 3 saved params (`id`/`gm`/`vth`) at the CORRECT path
 `@m.xdut.xmmm1.xmdev.msky130_fd_pr__nfet_01v8[<param>]` — confirming the
 extra `.xmdev` segment resolves through this seam with no ammeter-
-specific branch needed, condition (1) of ruling 1.
+specific branch.
 
 **Critical finding: `save_device_params` and `save_device_currents` are
 structurally incompatible, regardless of `terminal_current_method`.**
@@ -260,7 +239,7 @@ already proven to work via `tran_ammeter_noSC_withparams.sp` above — the
 `.xmdev` path segment comes from the wrapper's structural presence in
 the netlist, not from `save_device_currents`/`.options savecurrents`.
 
-## TASK-330.5 probe: gf180mcu on Xyce (ruling C)
+## TASK-330.5 probe: gf180mcu on Xyce
 
 `gf180mcu/xyce_probe_gf180mcu_nmos3p3.cir/.log` and
 `gf180mcu/xyce_probe_gf180mcu_pmos3p3.cir/.log` — real Xyce 7.10 runs

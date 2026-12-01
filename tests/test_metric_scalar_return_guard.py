@@ -243,8 +243,8 @@ class TestInventoryCannotRot:
     UNEXPORTED_BY_DESIGN = set()
 
     def test_every_signal_in_float_out_metric_is_exported(self):
-        """AC#1 — no Signal-in, float-out metric is left out of the schema,
-        except any the owner ruled out by name (none today)."""
+        """Every Signal-in, float-out metric appears in the schema unless
+        it is explicitly listed as unexported."""
         scalar, _, _ = _inventory()
         missing = {n for m, n in scalar if n not in _REGISTRY}
         assert missing == self.UNEXPORTED_BY_DESIGN
@@ -309,7 +309,7 @@ class TestEnlargedCatalog:
             assert (schema[name]['domain'], schema[name]['unit']) == (domain, unit), name
 
     @pytest.mark.parametrize('name,unit', [
-        # units a reviewer is most likely to want to see pinned
+        # Representative units from the metric catalog.
         ('rise_time', 's'), ('fall_time', 's'), ('settling_time', 's'),
         ('propagation_delay', 's'), ('slew_rate', '[y]/s'),
         ('dynamic_energy_per_cycle', 'J'), ('average_power', 'W'),

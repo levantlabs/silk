@@ -344,8 +344,8 @@ class TestP1db:
 class TestP1dbReachesASpec:
     """AC#3 / the F5 measurement: a nan P1dB must FAIL a spec, not pass it.
 
-    Measured through silk's own :meth:`SpecReport.check`, the instrument
-    decision-1 used to rule that ``0.0`` passes and ``nan`` fails.
+    :meth:`SpecReport.check` distinguishes an unavailable measurement
+    (``nan``, always a failure) from a numerical measurement such as ``0.0``.
     """
 
     def _report(self, value):
@@ -385,7 +385,7 @@ class TestP1dbReachesASpec:
                 Measurement(source='spice', value=got, timestamp=0.0)) is False
 
     def test_it_is_in_the_schema_and_still_specable(self):
-        """TASK-200 (design §9, owner decision D5a), reversing TASK-184.
+        """The catalog exposes p1db for power-sweep signals.
 
         TASK-184 held p1db out of the schema because a schema entry
         promised a consumer that a probe could satisfy the input and none
@@ -402,7 +402,7 @@ class TestP1dbReachesASpec:
         from silk.signals.schema import export_metric_schema, get_metric
         schema = export_metric_schema()
         assert schema['p1db']['signal_inputs'] == [
-            {'name': 'sig', 'kind': 'power_sweep'}]
+            {'name': 'sig', 'kind': 'power_sweep', 'accepts_complex': False}]
         assert (schema['p1db']['domain'], schema['p1db']['unit']) == (
             'dc', 'dBm')
         # resolvable by name again, which is what type= resolution uses

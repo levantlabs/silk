@@ -220,6 +220,28 @@ def test_generated_metric_name_collision_is_refused():
              r"generated metric 'dc\[1\]' collides")
 
 
+@pytest.mark.parametrize('extra_metrics', [[], [
+    {'name': 'bits', 'type': 'average', 'signal': D4},
+]])
+def test_duplicate_scalar_metric_name_is_refused(extra_metrics):
+    scalar = {'name': 'dc', 'type': 'average', 'signal': 'vin'}
+    _refused(_spec(metrics=[scalar, dict(scalar), *extra_metrics]),
+             r"test 't1': duplicate metric name 'dc'")
+
+
+def test_duplicate_bus_metric_name_is_refused_after_expansion():
+    bus = {'name': 'dc', 'type': 'average', 'signal': D4}
+    _refused(_spec(metrics=[bus, dict(bus)]),
+             r"test 't1': generated metric 'dc\[0\]' collides")
+
+
+def test_metric_name_can_be_reused_across_tests():
+    spec = _spec(metrics=[{'name': 'dc', 'type': 'average', 'signal': 'vin'}])
+    spec['tests'].append(dict(spec['tests'][0], name='t2'))
+    code = generate_testbenches(spec)
+    assert code.count("tb.add_metric('dc', type='average', signal='vin')") == 2
+
+
 def test_scalar_names_beginning_with_the_prefix_stay_legal():
     generate_testbenches(_spec(
         [{'name': '__silk_avg', 'operation': 'abs', 'inputs': ['vin']}],

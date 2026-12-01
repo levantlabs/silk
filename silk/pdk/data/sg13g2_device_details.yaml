@@ -38,6 +38,9 @@
 
 nmos_lv:
   PDKDevice: sg13_lv_nmos
+  symbol: NFet
+  category: transistor
+  junctionGeometry: {mode: model, source: libs.tech/ngspice/models/sg13g2_moslv_mod.lib}
   paramList:
     m:
       minval: 1
@@ -90,13 +93,12 @@ nmos_lv:
       Vbd_max: >-
         = Vgs_max; the spec states one operating maximum per device, the gate
         voltage, and no separate Vbd limit (see source).
-  schemdraw:
-    element: NFet
-    category: transistor
-    terminalMap: { d: drain, g: gate, s: source, b: bulk }
 
 pmos_lv:
   PDKDevice: sg13_lv_pmos
+  symbol: PFet
+  category: transistor
+  junctionGeometry: {mode: model, source: libs.tech/ngspice/models/sg13g2_moslv_mod.lib}
   paramList:
     m: { minval: 1, maxval: -1, resolution: 1 }
     w: { minval: -1, maxval: -1, default: 3.5e-07 , pdk_unit: base }
@@ -131,13 +133,12 @@ pmos_lv:
       Vbd_max: >-
         = Vgs_max; the spec states one operating maximum per device, the gate
         voltage, and no separate Vbd limit (see source).
-  schemdraw:
-    element: PFet
-    category: transistor
-    terminalMap: { d: drain, g: gate, s: source, b: bulk }
 
 nmos_hv:
   PDKDevice: sg13_hv_nmos
+  symbol: NFet
+  category: transistor
+  junctionGeometry: {mode: model, source: libs.tech/ngspice/models/sg13g2_moshv_mod.lib}
   paramList:
     m: { minval: 1, maxval: -1, resolution: 1 }
     w: { minval: -1, maxval: -1, default: 3.5e-07 , pdk_unit: base }
@@ -174,13 +175,12 @@ nmos_hv:
       Vbd_max: >-
         = Vgs_max; the spec states one operating maximum per device, the gate
         voltage, and no separate Vbd limit (see source).
-  schemdraw:
-    element: NFet
-    category: transistor
-    terminalMap: { d: drain, g: gate, s: source, b: bulk }
 
 pmos_hv:
   PDKDevice: sg13_hv_pmos
+  symbol: PFet
+  category: transistor
+  junctionGeometry: {mode: model, source: libs.tech/ngspice/models/sg13g2_moshv_mod.lib}
   paramList:
     m: { minval: 1, maxval: -1, resolution: 1 }
     w: { minval: -1, maxval: -1, default: 3.5e-07 , pdk_unit: base }
@@ -217,7 +217,3 @@ pmos_hv:
       Vbd_max: >-
         = Vgs_max; the spec states one operating maximum per device, the gate
         voltage, and no separate Vbd limit (see source).
-  schemdraw:
-    element: PFet
-    category: transistor
-    terminalMap: { d: drain, g: gate, s: source, b: bulk }

@@ -17,6 +17,10 @@ from silk.pdk.validate import check_junction_provenance
 
 _DATA = os.path.join(os.path.dirname(__file__), '..', 'silk', 'pdk', 'data')
 _CATALOGS = sorted(glob.glob(os.path.join(_DATA, '*_device_details.yaml')))
+# Catalogs that ship no junction ratings because their PDK publishes none.
+# ASAP7 is a predictive PDK without voltage ratings; inventing values would
+# make the provenance check meaningless.
+_UNRATED = {'asap7_device_details.yaml'}
 
 
 class _Catalog:
@@ -39,6 +43,9 @@ def test_every_shipped_rating_is_sourced_or_tagged_heuristic(path):
     re-checks against the numbers."""
     cat = _Catalog(path)
     rated = [n for n, d in cat._devices.items() if d.junction_ratings]
+    if os.path.basename(path) in _UNRATED:
+        assert rated == [], f'{path} now declares ratings; remove it from _UNRATED'
+        return
     assert rated, f'{path} declares no rated device — the guard is vacuous'
     issues = check_junction_provenance(cat)
     assert issues == [], [f'{i.device}:{i.kind}:{i.detail}' for i in issues]

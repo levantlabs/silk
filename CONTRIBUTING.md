@@ -65,7 +65,7 @@ failure. Exit 0 means you are ready to work.
 .venv/bin/python -m pytest -q  # fast suite
 # Core release profile: ngspice/sky130 integration plus wheel validation
 .venv/bin/python -m pytest \
-  -m "slow and not requires_xyce and not requires_gf180 and not requires_sg13g2" -q
+  -m "slow and not requires_xyce and not requires_gf180 and not requires_sg13g2 and not requires_asap7" -q
 ```
 
 `pyproject.toml` sets `addopts = "-m 'not slow'"`, so the plain invocation
@@ -86,15 +86,48 @@ Capability-specific profiles are explicit:
 .venv/bin/python -m pytest -m "slow and requires_gf180" -q
 SILK_NGSPICE_BIN=/path/to/ngspice-44-or-newer \
     .venv/bin/python -m pytest -m "requires_sg13g2" -q      # add "slow and" for corners x temperature
+.venv/bin/python -m pytest -m "slow and requires_asap7" -q
 ```
 
-Xyce is an optional preview backend and non-gating. GF180MCU and SG13G2 are
-preview/catalog integrations; the GF180 capability profile requires
-its PDK and is deliberately non-gating, and so is the SG13G2 one, which also
-needs compiled OSDI plugins and an ngspice ≥ 44 that loads them (see
-[installing-the-pdk.md](docs/installing-the-pdk.md)). Any future release that promotes one
+Xyce is a non-gating preview backend. GF180MCU, SG13G2 and ASAP7 have
+optional, non-gating test profiles. GF180MCU needs installed models. SG13G2
+needs compiled OSDI plugins and compatible ngspice. ASAP7 needs the
+IIC-OSIC-TOOLS libraries and either compatible ngspice with OSDI or Xyce.
+See [PDK installation](docs/installing-the-pdk.md). Any future release that promotes one
 of those PDKs to release-validated simulation support must install it in CI and
 gate the matching real-model profile.
+
+The operating-point mapping regression and the Xyce model-routing regression
+use a separate optional fixture bundle. Prepare it in a scratch directory:
+
+1. Copy `libs.tech/ngspice/osdi/bsimcmg.osdi` from the pinned
+   [ASAP7 installation](docs/installing-the-pdk.md#asap7-iic-osic-tools-models)
+   to the bundle root.
+   That recipe builds CMC.jl revision `548cc7a` with the
+   `fix_bsimcmg107_va.py` patch for instance parameters, the EOTACC bound
+   and operating-point outputs.
+2. Start with `libs.tech/hspice/7nm_TT_160803.pm` from that ASAP7 install.
+   Save the ngspice conversion as `gen/ng_tt.pm`. Append `_bsimcmg` to
+   each model name, use `bsimcmg devtype=1` for NMOS and
+   `bsimcmg devtype=0` for PMOS in place of the original type and level,
+   and remove the `version = 107` parameter. Save the Xyce conversion as
+   `gen/xy_tt.pm`. Append the same suffix, retain the `nmos` or `pmos`
+   type, and change the model level from 72 to 107. Preserve the remaining
+   card parameters in both files.
+3. Put the `nmos_rvt` and `pmos_rvt` wrappers in `gen/ng_wrap.sp` and
+   `gen/xy_wrap.sp`, respectively for ngspice and Xyce, using the
+   `asap7_models.py` wrapper forms. Each wrapper exposes terminals
+   `d g s b` and defaults to `l=20n`, `nfin=1`, `w=0`, and `mm=0`.
+   The inner instance uses the corresponding `*_bsimcmg` model and
+   passes `l={l}`, `nfin={nfin}` and `delvtrand=0`. Use `N1` on
+   ngspice with the additional wrapper default `m=1` and instance
+   argument `m={m}`. Use `M1` on Xyce with a `params:` declaration.
+   Keep each file as plain includes, without `.lib` section markers.
+4. Set `SILK_ASAP7_OP_DECKS` to the bundle root when running the relevant
+   slow tests in `tests/test_op_point_params.py` or
+   `tests/test_osdi_models.py`. Select an ngspice build that loads the
+   plug-in, such as ngspice 47, through `SILK_NGSPICE_BIN` when running the
+   ngspice case. The Xyce model-routing test reads only the two Xyce files.
 
 Coverage:
 

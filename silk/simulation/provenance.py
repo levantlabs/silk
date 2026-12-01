@@ -10,7 +10,7 @@ measurement row in the database.
 
 Format and stable contract
 --------------------------
-``scheme`` is the format version, ``'silk.provenance/v3'``. The field names in
+``scheme`` is the format version, ``'silk.provenance/v4'``. The field names in
 :data:`FIELDS` are a stable contract for that scheme: a later scheme may add
 fields, never rename or re-type these.
 
@@ -44,6 +44,13 @@ not checked. MC, stochastic, opaque/custom, behavioral, external, manual and
 failed launches supply no covered identity. Current sets are not checked.
 Metric definitions/user Python, simulator versions and model contents are
 outside the deck check. Ephemeral lookup verdicts are not provenance fields.
+
+``parasitics`` records the injection applications present on the producing
+circuit, sorted by placement owner path. An empty list records a silk launch
+with no injections. Unknown evidence (including external rawfiles) is null.
+Counts describe the application event. For a behavioral run this describes
+the input circuit; the engine's ignored-element diagnostics describe its
+electrical treatment of the elements.
 
 ``pdk_libraries`` lists one entry per ``.lib "<file>" <section>`` line of the
 prepared deck: ``file`` (relative to ``$PDK_ROOT`` when under it),
@@ -90,14 +97,15 @@ from typing import Any, List, Optional, Tuple
 from silk import settings as _settings
 from silk._json_codec import encode_json
 
-SCHEME = 'silk.provenance/v3'
+SCHEME = 'silk.provenance/v4'
 
 RUN_ORIGIN_SILK = 'silk-launch'
 RUN_ORIGIN_EXTERNAL = 'external-rawfile'
 
-#: Every field of a ``silk.provenance/v3`` record, in render order. A stable
+#: Every field of a ``silk.provenance/v4`` record, in render order. A stable
 #: contract: names are never renamed or re-typed within this scheme. v2 adds
-#: ``corner_kind`` and ``supply_kind``; v3 adds producing deck/test/label facts.
+#: ``corner_kind`` and ``supply_kind``; v3 adds producing deck/test/label facts;
+#: v4 adds parasitic applications.
 #: Older records read absent facts as None, preserving their scheme.
 FIELDS = (
     'scheme', 'run_origin',
@@ -109,6 +117,7 @@ FIELDS = (
     'supply_voltage_v', 'supply_kind',
     'simulator_options', 'save_list', 'deck_sha256', 'seed', 'seedinfo',
     'timestamp_utc', 'normalized_deck_sha256', 'producing_test', 'launch_corner_label',
+    'parasitics',
 )
 
 #: Fields left out of :meth:`RunProvenance.digest` and
@@ -118,14 +127,22 @@ VOLATILE_FIELDS = frozenset({'timestamp_utc'})
 _V3_FIELDS = frozenset({'normalized_deck_sha256', 'producing_test', 'launch_corner_label'})
 
 
+def _excluded_fields(scheme):
+    if scheme in ('silk.provenance/v1', 'silk.provenance/v2'):
+        return _V3_FIELDS | {'parasitics'}
+    if scheme == 'silk.provenance/v3':
+        return {'parasitics'}
+    return frozenset()
+
+
 def _report_field_names(record):
     """Preserve older report records without adding absent launch facts."""
-    absent = (_V3_FIELDS if record.scheme in {'silk.provenance/v1', 'silk.provenance/v2'}
-              else frozenset())
+    absent = _excluded_fields(record.scheme)
     if record.scheme == 'silk.provenance/v1':
         absent = absent | {'corner_kind', 'supply_kind'}
     return [field.name for field in fields(record)
-            if field.name not in absent or getattr(record, field.name) is not None]
+            if field.name not in absent
+            or (field.name != 'parasitics' and getattr(record, field.name) is not None)]
 
 _SYSTEM_PREFIXES = ('/usr/', '/opt/', '/bin/', '/sbin/', '/nix/', '/snap/')
 _GIT_TIMEOUT_S = 2
@@ -168,29 +185,29 @@ class RunProvenance:
     producing_test: Optional[dict] = None
     launch_corner_label: Optional[str] = None
     scheme: str = SCHEME
+    parasitics: Optional[list] = None
 
     def to_dict(self) -> dict:
         """JSON-plain fields for this scheme, in ``FIELDS`` order.
 
-        v1/v2 retain the pre-v3 inventory, including its condition-kind
-        defaults. The three producing fields belong only to v3 and later.
+        Older schemes retain their original field inventory and defaults.
         """
-        excluded = (_V3_FIELDS if self.scheme in {'silk.provenance/v1', 'silk.provenance/v2'}
-                    else frozenset())
+        excluded = _excluded_fields(self.scheme)
         return {name: _plain(getattr(self, name)) for name in FIELDS if name not in excluded}
 
     @classmethod
     def from_dict(cls, d: dict) -> 'RunProvenance':
         """Inverse of :meth:`to_dict`. Unknown keys are ignored (a newer
         scheme may add fields); missing ones are ``None``."""
+        d = dict(d)
         known = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in dict(d).items() if k in known})
+        known -= {'parasitics'} & _excluded_fields(d.get('scheme'))
+        return cls(**{k: v for k, v in d.items() if k in known})
 
     def digest(self) -> str:
         """sha256 of canonical, non-volatile fields for the retained scheme.
 
-        v1/v2 use exactly the pre-v3 input inventory and content addresses;
-        producing facts affect only v3 addresses. Historical rows stay intact.
+        Historical records retain their original fields and content addresses.
         """
         d = {k: v for k, v in self.to_dict().items() if k not in VOLATILE_FIELDS}
         text = json.dumps(encode_json(d), sort_keys=True,
@@ -501,6 +518,30 @@ def deck_libraries(deck_text: str) -> list:
     return entries
 
 
+def _parasitics_inventory(module) -> list:
+    """Snapshot applications on the root and its placed descendants."""
+    from silk.circuit.circuit_elements import ElementType
+    from silk.circuit.modules_structure import _child_spec_owner_path
+    from silk.layout.parasitics import _owned_names
+
+    inventory = []
+
+    def visit(current, owner_path):
+        stamp = getattr(current, '_parasitics_stamp', None)
+        if stamp is not None:
+            passives, _ = getattr(current, '_parasitic_ownership', ({}, {}))
+            if _owned_names(current.passives_dict, passives):
+                inventory.append(dict(_plain(stamp), owner_path=owner_path))
+        # Walk the same placement edges as walk_instances, without rebuilding
+        # the definition index or descending through organizational entries.
+        for instance, entry in getattr(current, 'elem_dict', {}).items():
+            if entry['type'] == ElementType.MODULE:
+                visit(entry['device'], _child_spec_owner_path(owner_path, instance))
+
+    visit(module, '$')
+    return sorted(inventory, key=lambda stamp: stamp['owner_path'])
+
+
 def prepared_deck_record(module, deck_text: str) -> dict:
     """Facts about a deck silk just prepared, stored on the module by
     ``generate_netlist()`` and read back by :func:`build`. Never raises."""
@@ -513,6 +554,7 @@ def prepared_deck_record(module, deck_text: str) -> dict:
             'simulator_options': scrub(_plain(options)),
             'save_list': None if save is None else scrub(_plain(save)),
             'seed': _plain(options.get('seed')),
+            'parasitics': _parasitics_inventory(module),
         }
     except Exception:
         return {}
@@ -524,9 +566,12 @@ def build(*, run_origin: str, launch: Optional[dict], prepared: Optional[dict],
     """Assemble one :class:`RunProvenance`. Never raises."""
     env = _environment()
     prepared = prepared or {}
+    parasitics = None
     if run_origin == RUN_ORIGIN_SILK:
         sim = dict(launch or {})
         sim.setdefault('simulator', simulator_hint)
+        producing_prepared = sim.get('prepared') or {}
+        parasitics = sim.get('parasitics', producing_prepared.get('parasitics'))
         prepared = sim.get('prepared', prepared)
     else:
         sim = {'simulator': simulator_hint}
@@ -564,6 +609,7 @@ def build(*, run_origin: str, launch: Optional[dict], prepared: Optional[dict],
         seedinfo=None,
         normalized_deck_sha256=sim.get('normalized_deck_sha256'),
         launch_corner_label=sim.get('launch_corner_label'),
+        parasitics=_plain(parasitics),
         timestamp_utc=datetime.datetime.now(datetime.timezone.utc)
         .isoformat(timespec='seconds').replace('+00:00', 'Z'),
     )

@@ -3,7 +3,7 @@ ideal_period and phase overrides, and the crossings selection keywords.
 
 The ``MAIN`` digests below were captured from ``tie`` and ``long_term_jitter``
 on the branch base 13742d33, before this change. ``reference='endpoints'``
-must reproduce them bit for bit (reviewer ruling 2026-10-02).
+must reproduce them bit for bit.
 """
 from __future__ import annotations
 
@@ -174,7 +174,7 @@ class TestReference:
             float(np.std(endpoint_pred, ddof=1)), rel=1e-9)
 
 
-# --- reviewer ruling: reference='endpoints' == main, bit for bit -------------
+# --- Bit-for-bit baseline for reference='endpoints' --------------------------
 
 MAIN = {
     'wobbly': (_wobbly, {},

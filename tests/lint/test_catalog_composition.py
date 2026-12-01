@@ -29,8 +29,8 @@ def _ids(catalog):
 # ---------------------------------------------------------------------------
 
 def test_optional_catalog_is_struct_009_only():
-    """STRUCT-010 left the opt-in catalog in TASK-94 (regulated-output
-    exemption); STRUCT-009 stays there by the TASK-93 ruling."""
+    """STRUCT-009 is opt-in. STRUCT-010 is enabled by default and
+    exempts regulated outputs."""
     assert _ids(OPTIONAL_CATALOG()) == ['STRUCT-009']
     assert 'STRUCT-010' in _ids(DEFAULT_CATALOG())
 

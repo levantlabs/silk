@@ -1,4 +1,4 @@
-*** TASK-330.5 gf180mcu-on-Xyce probe (ruling C), PMOS half. Same library
+*** TASK-330.5 GF180MCU PMOS operating-point probe. Same library
 *** line as the nmos3p3 probe -- run to confirm the PDK-library parse
 *** failure is not device-specific (see xyce_probe_gf180mcu_nmos3p3.cir).
 

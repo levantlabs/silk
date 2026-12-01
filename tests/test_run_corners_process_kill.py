@@ -1,4 +1,4 @@
-"""TASK-301.3 reviewer correction: ngspice launches stay IN the caller's
+"""ngspice launches stay in the caller's
 process group (no start_new_session) and rely on PR_SET_PDEATHSIG plus
 subprocess.run's own kill-on-exception for cleanup, rather than
 spawn_tracked's group isolation (which would have taken ngspice OUT of a
@@ -56,8 +56,8 @@ def _no_growth_after(heartbeats, wait_s=1.0):
 def test_sigkill_of_the_whole_process_group_leaves_no_ngspice(tmp_path, mode, n_heartbeats):
     """(a) A supervisor that kills the whole process GROUP (os.killpg) --
     a job scheduler, a cancelled CI job, a terminal Ctrl-C that signals the
-    foreground group -- must still reach ngspice: the reviewer's correction
-    keeps it IN that group (spawn_tracked/subprocess.run no longer set
+    foreground group -- must still reach ngspice, which
+    stays in that group (spawn_tracked/subprocess.run do not set
     start_new_session)."""
     base = str(tmp_path)
     driver = _spawn_driver(mode, base, own_group=True)

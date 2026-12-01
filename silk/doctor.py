@@ -304,10 +304,8 @@ def check_pdks():
                                 f'not installed (lib not found at {path})',
                                 _lib_fix()))
             continue
-        # Present is not usable: a PDK whose models are compiled Verilog-A
-        # (manifest `library.osdi:`) cannot simulate until the plugins are
-        # compiled. This used to report `ok` for SG13G2 on a machine where no
-        # SG13G2 run could succeed — the lib file existed, the models did not.
+        # The ngspice library can exist while its declared plugins still
+        # need compilation.
         osdi = [p if os.path.isabs(p) else os.path.join(root, p)
                 for p in library.get('osdi', [])]
         missing = [p for p in osdi if not os.path.isfile(p)]
@@ -315,7 +313,7 @@ def check_pdks():
             checks.append(Check(
                 f'pdk {name}', WARN,
                 f'installed, but {len(missing)}/{len(osdi)} OSDI models not '
-                f'compiled (cannot simulate): {missing[0]}',
+                f'compiled (cannot simulate with ngspice): {missing[0]}',
                 "install openvaf-r, then run the PDK's compile script (for "
                 "SG13G2: $PDK_ROOT/ihp_sg13g2/ihp-sg13g2/libs.tech/ngspice/"
                 "install.py)"))
@@ -330,7 +328,7 @@ def check_pdks():
             checks.append(Check(
                 f'pdk {name}', WARN,
                 f'installed and compiled, but {_ngspice_label()} cannot load '
-                f'its OSDI plugins (cannot simulate): {problem}',
+                f'its OSDI plugins (cannot simulate with ngspice): {problem}',
                 _osdi_version_fix()))
             continue
         loaded = f' ({len(osdi)} OSDI plugins load)' if osdi else ''

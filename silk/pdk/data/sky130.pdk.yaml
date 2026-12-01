@@ -1,26 +1,12 @@
 name: sky130
 aliases: [skywater130, skywater_130]
 device_details: skywater_130_device_details.yaml
+routing_details: sky130_routing.yaml
 # The unit circuit authors write in: microns, as in every silk PDK manifest,
 # so w=1 means 1 um on any PDK; silk converts to each PDK's model unit (the
 # catalog's pdk_unit). load_pdk(user_units=...) overrides it for that load.
 user_units: u
 vendor: SkyWater
-# Metal-stack numbers for silk.layout's wire-sizing and parasitic estimates
-# (RoutingModel.from_pdk). Units: sheet_resistance ohm/square, cap_per_um2
-# fF/um^2 (bottom-plate area only), j_max A/um, widths and thickness um
-# (thickness defaults to 0.36 um). The met1 values are illustrative, not
-# sign-off numbers. met2-met5 are not declared yet:
-# RoutingModel.from_pdk(pdk, layer='met2') raises until sourced values are added.
-routing:
-  default_layer: met1
-  layers:
-    met1:
-      sheet_resistance: 0.125   # ohms/square
-      cap_per_um2: 0.04         # fF/um^2 (bottom-plate only, Phase 1)
-      j_max: 0.78e-3            # A/um
-      min_width: 0.14           # um
-      max_width: 10.0           # um
 library:
   lib_path: "sky130A/libs.tech/ngspice/sky130.lib.spice"
   default_corner: tt

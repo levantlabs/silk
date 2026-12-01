@@ -94,7 +94,8 @@ def test_historical_provenance_load_restore_deduplicates_without_rewriting(tmp_p
 ])
 def test_v3_digest_remains_sensitive_to_each_producing_fact(changes):
     from dataclasses import replace
-    record = RunProvenance(normalized_deck_sha256='silk.normalized-deck/v1:' + 'a' * 64,
+    record = RunProvenance(scheme='silk.provenance/v3',
+                           normalized_deck_sha256='silk.normalized-deck/v1:' + 'a' * 64,
                            producing_test={'owner_path': '$/left', 'test_name': 'bias'},
                            launch_corner_label='tt')
     assert replace(record, **changes).digest() != record.digest()
@@ -114,3 +115,41 @@ def test_provenance_diff_crosses_schemes_without_missing_field_errors(frozen):
         ('producing_test', None, producing_test),
         ('launch_corner_label', None, 'ss'),
     ]
+
+
+def test_v3_digest_remains_frozen_when_replacing_parasitic_evidence():
+    from dataclasses import replace
+    from tests.test_provenance import _application_stamp
+
+    record = replace(SpecReport.load_json(FIXTURE).provenance,
+                     scheme='silk.provenance/v3',
+                     normalized_deck_sha256='silk.normalized-deck/v1:' + 'a' * 64,
+                     producing_test={'owner_path': '$/left', 'test_name': 'bias'},
+                     launch_corner_label='tt')
+    stamp = dict(_application_stamp(), owner_path='$/dut')
+    altered = replace(record, parasitics=[stamp])
+    assert altered.digest() == record.digest() == (
+        'd4a6c50475098f93647a1e4ba7679f9084fc781b34e3a9898f94a9efa7cfc389')
+    assert 'parasitics' not in altered.to_dict()
+
+
+def test_v4_database_roundtrip_and_content_address_include_parasitics(tmp_path):
+    from dataclasses import replace
+    from silk.db import Database
+    from tests.test_provenance import _application_stamp
+
+    stamp = dict(_application_stamp(), owner_path='$/dut')
+    record = RunProvenance(run_origin='silk-launch', parasitics=[stamp])
+    empty = replace(record, parasitics=[])
+    assert empty.diff(record) == [('parasitics', [], [stamp])]
+    db = Database(str(tmp_path / 'provenance.db'))
+    try:
+        first = db.store_run_provenance(record)
+        second = db.store_run_provenance(empty)
+        assert first != second
+        restored = db.get_run_provenance(first)
+        assert restored.to_dict() == record.to_dict()
+        assert restored.digest() == record.digest()
+        assert restored.scheme == 'silk.provenance/v4'
+    finally:
+        db.close()

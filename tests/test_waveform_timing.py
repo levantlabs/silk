@@ -448,3 +448,169 @@ def test_selected_ngspice_current_pwl_real(tmp_path, timing):
         assert min(abs(measured[2]), abs(measured[2] - 1)) < 2e-5
     else:
         np.testing.assert_allclose(measured, [.5, 1, 1], atol=2e-5, rtol=0)
+
+
+def _support_cases():
+    from silk import sources
+
+    bits = dict(v1=0, v2=1, ui=1, tr=.1, tf=.1)
+    return [
+        ('sine', sources.Sine(0, 1, 10, phase=30), (True, True, True), True),
+        ('pulse', pulse(), (True, True, True), True),
+        ('pulse', pulse(2), (True, True, False), True),
+        ('pulse', pulse(0), (True, True, False), True),
+        ('pwl', PWL(POINTS), (True, True, True), True),
+        ('exponential', sources.Exponential(1, 0, 1, 1, 2, 1), (True, True, True), False),
+        ('sffm', sources.SFFM(1, .3, 1000, 2, 10), (True, False, True), False),
+        ('sffm', sources.SFFM(1, .3, 1000, 2, 10, 30, 40), (True, False, False), False),
+        ('am', sources.AM(.3, 1, 10, 1000), (True, True, False), False),
+        ('am', sources.AM(.3, 1, 10, 1000, phases=30), (False, True, False), False),
+        ('trnoise', sources.TransientNoise(.1, 1e-6), (True, True, False), False),
+        ('trrandom', sources.RandomSource(sources.RandomType.uniform, 1e-6),
+         (True, True, False), False),
+        ('bitpattern', sources.BitPattern('101', **bits), (True, True, True), True),
+        ('prbs', sources.PRBS(7, 7, **bits), (True, True, True), True),
+    ]
+
+
+def _version_matches(version, requirement):
+    from silk.simulation._ngspice_compat import _release
+
+    if requirement is None:
+        return True
+    if 'exact' in requirement:
+        return version in requirement['exact']
+    release = _release(version)
+    if release is None:
+        return False
+    if 'min' in requirement:
+        return release >= _release(requirement['min'])
+    return release < _release(requirement['below'])
+
+
+def _support_matches(entry, wave, version=None, analyses=()):
+    from silk.simulation._ngspice_compat import _release
+    from silk.utils._utils import _parse_si
+
+    if entry['status'] == 'unsupported' or not _version_matches(version, entry['versions']):
+        return False
+    for condition in entry['conditions']:
+        if 'when' in condition and not _version_matches(version, condition['when']['versions']):
+            if _release(version) is None:
+                return False
+            continue
+        kind = condition['kind']
+        if kind == 'analysis':
+            if not set(analyses or ('tran',)).issubset(condition['analyses']):
+                return False
+            continue
+        parameters = condition['parameters']
+        present = [name for name in parameters if getattr(wave, name) is not None]
+        if kind == 'resolved_zero':
+            try:
+                if any(_parse_si(wave._resolve(name)) != 0 for name in parameters):
+                    return False
+            except (ValueError, TypeError):
+                return False
+        elif kind == 'absent':
+            if present:
+                return False
+        elif kind == 'version_if_present':
+            if present and not _version_matches(version, condition['versions']):
+                return False
+        elif kind == 'continuous_repeat_join':
+            if present:
+                repeat, = present
+                if wave.to_numpy([_parse_si(wave._resolve(repeat))])[0] != float(wave.points[-1][1]):
+                    return False
+        else:
+            pytest.fail(f'Unknown condition {kind}')
+    return True
+
+
+def _compare_support(monkeypatch, cls, kind, wave, generic, backend, version, expected):
+    from silk.simulation import _ngspice_version
+    from silk.sources.schema import source_schema
+
+    monkeypatch.setattr(_ngspice_version, 'ngspice_version', lambda: version)
+    spec = source_schema(cls.__name__)['waveforms'][kind]
+    slot = 'waveform' if generic else spec['kwarg']
+    source = cls('stim', 'out', '0', **{slot: wave})
+    netlister = PySpiceNetlister if backend == 'ngspice' else XyceNetlister
+    try:
+        emitted = bool(netlister(None).generate_sources({'stim': source}))
+    except NotSupportedError:
+        emitted = False
+    assert emitted == expected
+    assert _support_matches(spec['simulator_support'][backend], wave, version) == expected
+
+
+@pytest.mark.parametrize('cls', [VoltageSource, CurrentSource])
+@pytest.mark.parametrize('generic', [False, True])
+@pytest.mark.parametrize('kind,wave,expected,tran', _support_cases())
+def test_exported_waveform_support_matches_emission(monkeypatch, cls, generic, kind, wave, expected, tran):
+    for (backend, version), admitted in zip(
+            [('ngspice', '42'), ('ngspice', '47'), ('xyce', None)], expected):
+        _compare_support(monkeypatch, cls, kind, wave, generic, backend, version, admitted)
+
+
+@pytest.mark.parametrize('cls', [VoltageSource, CurrentSource])
+@pytest.mark.parametrize('kind,wave,expected,tran', _support_cases())
+def test_exported_behavioral_waveform_support_matches_evaluation(cls, kind, wave, expected, tran):
+    from silk.sources.schema import source_schema
+
+    source = cls('stim', 'out', '0', waveform=wave)
+    entry = source_schema(cls.__name__)['waveforms'][kind]['simulator_support']['behavioral']
+    assert _support_matches(entry, wave, analyses=('dc',))
+    assert np.isfinite(source.initial_value())
+    for analyses in ((), ('tran',), ('dc', 'tran')):
+        assert _support_matches(entry, wave, analyses=analyses) == tran
+    if tran:
+        assert np.isfinite(source.to_numpy([0])[0])
+    else:
+        with pytest.raises(NotImplementedError):
+            source.to_numpy([0])
+
+
+@pytest.mark.parametrize('version,sffm,am_zero,am_phase', [
+    (None, False, False, False), ('41', False, False, False),
+    ('42', True, True, False), ('42.0', False, True, False),
+    ('42+', False, True, False), ('43', False, True, True),
+    ('47+', False, True, True),
+])
+def test_exported_phase_version_boundaries(monkeypatch, version, sffm, am_zero, am_phase):
+    from silk import sources
+
+    for kind, wave, expected in [
+        ('sffm', sources.SFFM(0, 1, 100, 1, 10), sffm),
+        ('am', sources.AM(1, 0, 10, 100, phases='0m'), am_zero),
+        ('am', sources.AM(1, 0, 10, 100, phases=30), am_phase),
+    ]:
+        _compare_support(monkeypatch, VoltageSource, kind, wave, False, 'ngspice', version, expected)
+
+
+@pytest.mark.parametrize('cls', [VoltageSource, CurrentSource])
+def test_exported_pwl_conditions(monkeypatch, cls):
+    for version in (None, '42', '47+'):
+        for timing in ({}, {'td': 0}, {'r': 0}, {'r': 0, 'td': 0}):
+            wave = PWL([(0, 0), (1, 1), (2, 0)], **timing)
+            expected = cls is VoltageSource or not timing or version == '47+'
+            _compare_support(monkeypatch, cls, 'pwl', wave, False, 'ngspice', version, expected)
+    for wave, expected in [(PWL(POINTS, r=0), False),
+                           (PWL([(0, 0), (1, 1), (2, 0)], r=0), True),
+                           (PWL(POINTS, td=0), False)]:
+        _compare_support(monkeypatch, cls, 'pwl', wave, True, 'xyce', None, expected)
+
+
+@pytest.mark.parametrize('phase,expected', [
+    (Variable('zero_phase', value=0), True),
+    (Variable('nonzero_phase', value=30), False),
+    ('unresolved_phase', False),
+])
+def test_exported_resolved_zero_conditions(monkeypatch, phase, expected):
+    from silk import sources
+
+    am = sources.AM(1, 0, 10, 100, phases=phase)
+    _compare_support(monkeypatch, CurrentSource, 'am', am, True, 'ngspice', '42', expected)
+    sffm = sources.SFFM(0, 1, 100, 1, 10, phasec=phase)
+    _compare_support(monkeypatch, CurrentSource, 'sffm', sffm, True, 'xyce', None, expected)

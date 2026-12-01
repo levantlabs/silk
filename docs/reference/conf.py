@@ -40,11 +40,9 @@ root_doc = 'index'
 
 myst_enable_extensions = ['colon_fence']
 
-# numpy-style docstrings (owner ruling, TASK-305).
+# Render NumPy-style sections in the generated reference (TASK-305).
 napoleon_numpy_docstring = True
-# Transitional: 32 docstrings are still Google style (the audit's convention
-# column); the numpy ruling converts them in the per-package docstring tasks,
-# after which this can go back to False.
+# Render the remaining Google-style docstrings as well.
 napoleon_google_docstring = True
 napoleon_preprocess_types = True
 # napoleon would otherwise merge napoleon_type_aliases into autodoc_type_aliases

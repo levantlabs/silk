@@ -5,6 +5,8 @@
 # Not tied to a module.
 
 import math
+from decimal import Decimal
+
 import numpy as np
 import warnings
 from typing import Any, List, Optional, Tuple
@@ -448,10 +450,15 @@ class Variable(_VarArithmeticMixin):
         """Return True if *val* is a legal value for this variable.
 
         For CATEGORICAL: must be in self.categories.
-        For INTEGER/CONTINUOUS with bounds: must be within [min, max].
+        For INTEGER/CONTINUOUS: numeric values must be finite and within
+        any specified bounds.
         """
         if self.var_type == 'categorical':
             return self.categories is not None and val in self.categories
+        if isinstance(val, (float, complex, np.inexact)) and not np.isfinite(val):
+            return False
+        if isinstance(val, Decimal) and not val.is_finite():
+            return False
         if self.bounds is not None:
             # Either end may be None = unbounded (PDK-derived variables
             # usually have a real minval and no maxval). `lo <= val <= hi`

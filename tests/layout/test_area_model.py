@@ -16,6 +16,8 @@ import os
 
 import pytest
 
+from silk.pdk.basepdk import ValidationError
+
 from silk.layout.area_model import (
     compute_device_area, compute_entry_area, compute_module_bounding_box,
     DEFAULT_PACKING_FACTOR, DEFAULT_ROUTING_OVERHEAD)
@@ -203,7 +205,7 @@ class TestFailLoud:
         dev = b.elem_dict['M1']['device']
         with pytest.raises(TypeError, match="pass the PDK"):
             compute_device_area(dev)
-        assert compute_device_area(dev, pdk=pdk) == pytest.approx(16 * 0.5 * 2.5)
+        assert compute_device_area(dev, 2.5, pdk=pdk) == pytest.approx(16 * 0.5 * 2.5)
         assert pdk.device_geometry_um(dev) == pytest.approx((16.0, 0.5, 1.0))
 
     def test_submodule_entry_keeps_placeholder(self):
@@ -290,7 +292,7 @@ class TestFactoryElementArea:
         Nmos = make_device_class('nmos1p8', _sky130_nmos_spec(), is_pdk=True,
                                  param_scales={'w': 1.0, 'l': 1.0})
         dev = Nmos('M1', d='d', g='g', s='s', b='s', w=16.0, l=0.5)
-        assert compute_device_area(dev) == pytest.approx(16.0 * 0.5 * 2.5)
+        assert compute_device_area(dev, 2.5) == pytest.approx(16.0 * 0.5 * 2.5)
 
     def test_factory_catalog_defaults_are_pdk_units_unscaled(self):
         """A catalog default (w=1.0 l=0.15 µm) is never scaled, even when the
@@ -299,7 +301,7 @@ class TestFactoryElementArea:
         Nmos = make_device_class('nmos1p8', _sky130_nmos_spec(), is_pdk=True,
                                  param_scales={'w': 1e6, 'l': 1e6})  # user_units='si'
         dev = Nmos('M1', d='d', g='g', s='s', b='s')
-        assert compute_device_area(dev) == pytest.approx(1.0 * 0.15 * 2.5)
+        assert compute_device_area(dev) == pytest.approx(1.57 * 0.72)
 
     def test_factory_si_author_on_micron_pdk(self):
         """user_units='si': author writes metres, class scales 1e6 to µm."""
@@ -307,7 +309,7 @@ class TestFactoryElementArea:
         Nmos = make_device_class('nmos1p8', _sky130_nmos_spec(), is_pdk=True,
                                  param_scales={'w': 1e6, 'l': 1e6})
         dev = Nmos('M1', d='d', g='g', s='s', b='s', w=16e-6, l=0.5e-6)
-        assert compute_device_area(dev) == pytest.approx(16.0 * 0.5 * 2.5)
+        assert compute_device_area(dev, 2.5) == pytest.approx(16.0 * 0.5 * 2.5)
 
     def test_factory_metre_native_pdk_author_writes_microns(self):
         """GF180MCU-style catalog (pdk_unit base = metres), author writes
@@ -342,15 +344,15 @@ class TestFactoryElementArea:
         already writes metres, the pdk_unit alone converts to µm."""
         Nmos = _metre_native_class(param_scales={})
         dev = Nmos('M1', d='d', g='g', s='s', b='s', W=16e-6, L=0.5e-6)
-        assert compute_device_area(dev) == pytest.approx(16.0 * 0.5 * 2.5)
+        assert compute_device_area(dev, 2.5) == pytest.approx(16.0 * 0.5 * 2.5)
 
-    def test_factory_spice_literal_geometry_has_no_area(self):
-        """A string parameter is a SPICE literal, not a quantity — fall back."""
+    def test_factory_unresolved_spice_geometry_refuses_area(self):
         from silk.elements.factory import make_device_class
         Nmos = make_device_class('nmos1p8', _sky130_nmos_spec(), is_pdk=True,
                                  param_scales={'w': 1.0, 'l': 1.0})
         dev = Nmos('M1', d='d', g='g', s='s', b='s', w='wn', l=0.5)
-        assert compute_device_area(dev) == pytest.approx(1.0)
+        with pytest.raises(ValidationError, match='resolved.*W, L and m'):
+            compute_device_area(dev)
 
     def test_assigned_parameter_is_caller_supplied(self):
         """``mn.w = 5`` after construction is the author's unit, like w=5 at
@@ -376,8 +378,8 @@ class TestConstructionStylesAgree:
     def test_caller_supplied_geometry(self, name, catalog, device, default_wl, tmp_path):
         pdk = _bundled_pdk(catalog)                          # user_units='u'
         a, b = _factory_and_add_element(pdk, device, tmp_path, w=16.0, l=0.5, m=2)
-        area_a = compute_device_area(a.elem_dict['M1']['device'], pdk=pdk)
-        area_b = compute_device_area(b.elem_dict['M1']['device'], pdk=pdk)
+        area_a = compute_device_area(a.elem_dict['M1']['device'], 2.5, pdk=pdk)
+        area_b = compute_device_area(b.elem_dict['M1']['device'], 2.5, pdk=pdk)
         assert area_a == pytest.approx(area_b) == pytest.approx(16.0 * 0.5 * 2 * 2.5)
         # And through the PDK-bound accessor, in canonical µm.
         assert pdk.device_geometry_um(a.elem_dict['M1']['device']) == pytest.approx((16.0, 0.5, 2.0))
@@ -390,7 +392,7 @@ class TestConstructionStylesAgree:
         a, b = _factory_and_add_element(pdk, device, tmp_path)
         W, L = default_wl
         for m in (a, b):
-            assert compute_device_area(m.elem_dict['M1']['device'], pdk=pdk) \
+            assert compute_device_area(m.elem_dict['M1']['device'], 2.5, pdk=pdk) \
                 == pytest.approx(W * L * 2.5)
 
     def test_si_author(self, name, catalog, device, default_wl, tmp_path):
@@ -399,7 +401,7 @@ class TestConstructionStylesAgree:
         pdk = _bundled_pdk(catalog, user_units='si')
         a, b = _factory_and_add_element(pdk, device, tmp_path, w=16e-6, l=0.5e-6)
         for m in (a, b):
-            assert compute_device_area(m.elem_dict['M1']['device'], pdk=pdk) \
+            assert compute_device_area(m.elem_dict['M1']['device'], 2.5, pdk=pdk) \
                 == pytest.approx(16.0 * 0.5 * 2.5)
 
     def test_estimate_layout_end_to_end(self, name, catalog, device, default_wl, tmp_path):
@@ -407,8 +409,10 @@ class TestConstructionStylesAgree:
         from silk.layout import estimate_layout, RoutingModel
         pdk = _bundled_pdk(catalog)
         a, b = _factory_and_add_element(pdk, device, tmp_path, w=16.0, l=0.5)
-        rm = RoutingModel(0.1, 0.04, 1e-3, 0.14, 10.0)
-        ea, eb = estimate_layout(a, rm), estimate_layout(b, rm)
+        rm = RoutingModel(sheet_resistance=0.1, cap_area_per_um2=0.04,
+                            cap_fringe_per_um=0, j_max=1e-3, min_width=0.14, max_width=10.0)
+        ea = estimate_layout(a, rm, return_net='s', packing_factor=2.5)
+        eb = estimate_layout(b, rm, return_net='s', packing_factor=2.5)
         assert ea.devices['M1'].area == pytest.approx(20.0)
         assert eb.devices['M1'].area == pytest.approx(20.0)
         assert ea.bounding_box == pytest.approx(eb.bounding_box)
@@ -425,17 +429,16 @@ def test_installed_pdk_styles_agree(name, tmp_path):
     pdk = load_pdk(name)
     device = 'nmos1p8' if name == 'sky130' else 'nmos3p3'
     a, b = _factory_and_add_element(pdk, device, tmp_path, w=16.0, l=0.5, m=2)
-    area_a = compute_device_area(a.elem_dict['M1']['device'], pdk=pdk)
-    area_b = compute_device_area(b.elem_dict['M1']['device'], pdk=pdk)
+    area_a = compute_device_area(a.elem_dict['M1']['device'], 2.5, pdk=pdk)
+    area_b = compute_device_area(b.elem_dict['M1']['device'], 2.5, pdk=pdk)
     assert area_a == pytest.approx(area_b) == pytest.approx(16.0 * 0.5 * 2 * 2.5)
 
 
 # ---------------------------------------------------------------------------
 # TASK-28: a DECLARED-but-unresolved m/M must never be silently treated as
 # 1 — geometry returns None, exactly like an unresolved W/L (compute_*_area
-# then falls back to the 1 um^2 placeholder, same as any other no-geometry
-# device). An ABSENT m/M (no such parameter in the catalog at all) keeps
-# M=1 — that IS SPICE truth, not a guess. Reviewer repro: sky130 W=16um,
+# refuses layout sizing until the dimension can be resolved). An ABSENT m/M (no such parameter in the catalog at all) keeps
+# its implicit SPICE multiplicity of 1. For sky130 W=16um,
 # L=0.5um, packing_factor=2.5 — unresolved m must NOT report 20 um^2;
 # m=4 must report 80 um^2.
 # ---------------------------------------------------------------------------
@@ -447,7 +450,7 @@ class TestUnresolvedMultiplier:
 
     # -- AC2/AC4: an assigned Variable m is used exactly --
 
-    def test_factory_unassigned_modulevariable_m_has_no_area(self, tmp_path):
+    def test_factory_unassigned_modulevariable_m_refuses_area(self, tmp_path):
         """W=16, L=0.5: an unresolved m must NOT report 20 um^2 (2.5x)."""
         from silk.circuit.variable import Variable
         pdk = self._sky130_pdk()
@@ -457,10 +460,11 @@ class TestUnresolvedMultiplier:
             pdk.nmos1p8('M1', d='d', g='g', s='s', b='s', w=16.0, l=0.5, m=mv)
         dev = mod.elem_dict['M1']['device']
         assert pdk.device_geometry_um(dev) is None
-        assert compute_device_area(dev, pdk=pdk) == pytest.approx(1.0)
+        with pytest.raises(ValidationError, match='resolved.*W, L and m'):
+            compute_device_area(dev, pdk=pdk)
 
-    def test_factory_assigning_modulevariable_resolves_to_eighty(self, tmp_path):
-        """Same Variable, now assigned 4 -> reports 80 um^2 exactly."""
+    def test_factory_assigned_modulevariable_scales_core_area(self, tmp_path):
+        """An assigned multiplicity of four scales the core area fourfold."""
         from silk.circuit.variable import Variable
         pdk = self._sky130_pdk()
         mv = Variable('m', bounds=(1, 16))
@@ -470,9 +474,9 @@ class TestUnresolvedMultiplier:
         mv.value = 4
         dev = mod.elem_dict['M1']['device']
         assert pdk.device_geometry_um(dev) == pytest.approx((16.0, 0.5, 4.0))
-        assert compute_device_area(dev, pdk=pdk) == pytest.approx(80.0)
+        assert compute_device_area(dev, pdk=pdk) == pytest.approx(4 * 16.57 * 1.07)
 
-    def test_add_element_unassigned_modulevariable_m_has_no_area(self, tmp_path):
+    def test_add_element_unassigned_modulevariable_m_refuses_area(self, tmp_path):
         from silk.circuit.variable import Variable
         pdk = self._sky130_pdk()
         mv = Variable('m', bounds=(1, 16))
@@ -482,9 +486,10 @@ class TestUnresolvedMultiplier:
                         parameters={'w': 16.0, 'l': 0.5, 'm': mv})
         dev = mod.elem_dict['M1']['device']
         assert pdk.device_geometry_um(dev) is None
-        assert compute_device_area(dev, pdk=pdk) == pytest.approx(1.0)
+        with pytest.raises(ValidationError, match='resolved.*W, L and m'):
+            compute_device_area(dev, pdk=pdk)
 
-    def test_add_element_assigning_modulevariable_resolves_to_eighty(self, tmp_path):
+    def test_add_element_assigned_modulevariable_scales_core_area(self, tmp_path):
         from silk.circuit.variable import Variable
         pdk = self._sky130_pdk()
         mv = Variable('m', bounds=(1, 16))
@@ -495,12 +500,12 @@ class TestUnresolvedMultiplier:
         mv.value = 4
         dev = mod.elem_dict['M1']['device']
         assert pdk.device_geometry_um(dev) == pytest.approx((16.0, 0.5, 4.0))
-        assert compute_device_area(dev, pdk=pdk) == pytest.approx(80.0)
+        assert compute_device_area(dev, pdk=pdk) == pytest.approx(4 * 16.57 * 1.07)
 
     # -- AC5: a non-numeric m parameter reference (SPICE literal / symbolic
     #    reference, not silk's own Variable) — both construction styles.
 
-    def test_factory_non_numeric_m_reference_has_no_area(self, tmp_path):
+    def test_factory_non_numeric_m_reference_refuses_area(self, tmp_path):
         pdk = self._sky130_pdk()
         mod = _module(pdk, 'a', tmp_path)
         with mod:
@@ -508,9 +513,10 @@ class TestUnresolvedMultiplier:
                        w=16.0, l=0.5, m='m_param')
         dev = mod.elem_dict['M1']['device']
         assert pdk.device_geometry_um(dev) is None
-        assert compute_device_area(dev, pdk=pdk) == pytest.approx(1.0)
+        with pytest.raises(ValidationError, match='resolved.*W, L and m'):
+            compute_device_area(dev, pdk=pdk)
 
-    def test_add_element_non_numeric_m_reference_has_no_area(self, tmp_path):
+    def test_add_element_non_numeric_m_reference_refuses_area(self, tmp_path):
         pdk = self._sky130_pdk()
         mod = _module(pdk, 'b', tmp_path)
         mod.add_element(pdk.nmos1p8, 'M1',
@@ -518,7 +524,8 @@ class TestUnresolvedMultiplier:
                         parameters={'w': 16.0, 'l': 0.5, 'm': 'm_param'})
         dev = mod.elem_dict['M1']['device']
         assert pdk.device_geometry_um(dev) is None
-        assert compute_device_area(dev, pdk=pdk) == pytest.approx(1.0)
+        with pytest.raises(ValidationError, match='resolved.*W, L and m'):
+            compute_device_area(dev, pdk=pdk)
 
     # -- AC1: an ABSENT m/M (catalog declares no such parameter at all)
     #    keeps multiplicity 1 — add_element style; the factory-style case
@@ -561,7 +568,7 @@ class TestEstimateLayoutSignatureDefaults:
         import inspect
         from silk.layout.estimator import estimate_layout
         sig = inspect.signature(estimate_layout)
-        assert sig.parameters['packing_factor'].default == DEFAULT_PACKING_FACTOR == 2.5
+        assert sig.parameters['packing_factor'].default is DEFAULT_PACKING_FACTOR is None
         assert sig.parameters['routing_overhead'].default == DEFAULT_ROUTING_OVERHEAD == 2.0
 
     def test_omitting_and_explicit_none_are_equivalent(self, tmp_path):
@@ -571,11 +578,13 @@ class TestEstimateLayoutSignatureDefaults:
         mod = _module(pdk, 'sig', tmp_path)
         with mod:
             pdk.nmos1p8('M1', d='d', g='g', s='s', b='s', w=16.0, l=0.5)
-        rm = RoutingModel(0.1, 0.04, 1e-3, 0.14, 10.0)
-        omitted = estimate_layout(mod, rm)
-        explicit_none = estimate_layout(mod, rm, packing_factor=None,
+        rm = RoutingModel(sheet_resistance=0.1, cap_area_per_um2=0.04,
+                            cap_fringe_per_um=0, j_max=1e-3, min_width=0.14, max_width=10.0)
+        omitted = estimate_layout(mod, rm, return_net='s')
+        explicit_none = estimate_layout(mod, rm, return_net='s', packing_factor=None,
                                         routing_overhead=None)
-        assert omitted.packing_factor == explicit_none.packing_factor == 2.5
+        assert omitted.packing_factor is explicit_none.packing_factor is None
+        assert omitted.area_basis == explicit_none.area_basis == 'pdk'
         assert omitted.routing_overhead == explicit_none.routing_overhead == 2.0
 
 
@@ -594,25 +603,26 @@ class TestPackingFactorOverride:
 
     def _rm(self):
         from silk.layout import RoutingModel
-        return RoutingModel(0.1, 0.04, 1e-3, 0.14, 10.0)
+        return RoutingModel(sheet_resistance=0.1, cap_area_per_um2=0.04,
+                            cap_fringe_per_um=0, j_max=1e-3, min_width=0.14, max_width=10.0)
 
-    def test_default_is_documented_heuristic(self, tmp_path):
-        """W=16 µm, L=0.5 µm, M=1 → 20 µm² at the default 2.5."""
+    def test_default_uses_contacted_core(self, tmp_path):
         from silk.layout import estimate_layout
-        assert DEFAULT_PACKING_FACTOR == 2.5
         est = estimate_layout(self._one_device_module(tmp_path, w=16.0, l=0.5),
-                              self._rm())
-        assert est.devices['M1'].area == pytest.approx(20.0)
-        assert est.packing_factor == 2.5
+                              self._rm(), return_net='s')
+        assert est.devices['M1'].area == pytest.approx(16.57 * 1.07)
+        assert est.packing_factor is None
+        assert est.area_basis == 'pdk'
         assert est.routing_overhead == 2.0
 
     def test_override_to_one(self, tmp_path):
         """... and 8 µm² at packing_factor=1.0."""
         from silk.layout import estimate_layout
         est = estimate_layout(self._one_device_module(tmp_path, w=16.0, l=0.5),
-                              self._rm(), packing_factor=1.0)
+                              self._rm(), return_net='s', packing_factor=1.0)
         assert est.devices['M1'].area == pytest.approx(8.0)
         assert est.packing_factor == 1.0
+        assert est.area_basis == 'manual'
 
     def test_keyword_only(self, tmp_path):
         from silk.layout import estimate_layout
@@ -625,25 +635,21 @@ class TestPackingFactorOverride:
         box = sqrt(Σ area × routing_overhead)."""
         from silk.layout import estimate_layout
         mod = self._one_device_module(tmp_path, w=16.0, l=0.5)
-        est = estimate_layout(mod, self._rm(), packing_factor=1.0,
+        est = estimate_layout(mod, self._rm(), return_net='s', packing_factor=1.0,
                               routing_overhead=3.0)
         assert est.devices['M1'].area == pytest.approx(8.0)
         assert est.bounding_box[0] == pytest.approx(math.sqrt(8.0 * 3.0))
         assert mod.bounding_box == est.bounding_box
         assert est.routing_overhead == 3.0
 
-    @pytest.mark.parametrize('bad', [0, -1.0, float('inf'), float('nan'), 'x', None])
+    @pytest.mark.parametrize('bad', [0, -1.0, float('inf'), float('nan'), 'x', True])
     def test_rejects_invalid(self, tmp_path, bad):
         from silk.layout import estimate_layout
         mod = self._one_device_module(tmp_path, w=16.0, l=0.5)
-        if bad is None:
-            # None means "use the default" — never an error.
-            assert estimate_layout(mod, self._rm(), packing_factor=None).packing_factor == 2.5
-            return
         with pytest.raises(ValueError, match='packing_factor'):
-            estimate_layout(mod, self._rm(), packing_factor=bad)
+            estimate_layout(mod, self._rm(), return_net='s', packing_factor=bad)
         with pytest.raises(ValueError, match='routing_overhead'):
-            estimate_layout(mod, self._rm(), routing_overhead=bad)
+            estimate_layout(mod, self._rm(), return_net='s', routing_overhead=bad)
 
     def test_low_level_overrides_still_work(self):
         dev = _dev_si(W=16e-6, L=0.5e-6)
@@ -657,7 +663,7 @@ class TestPackingFactorOverride:
     def test_captured_estimate_has_no_provenance(self, tmp_path):
         from silk.layout import capture_layout, estimate_layout
         mod = self._one_device_module(tmp_path, w=16.0, l=0.5)
-        estimate_layout(mod, self._rm(), packing_factor=1.0)
+        estimate_layout(mod, self._rm(), return_net='s', packing_factor=1.0)
         cap = capture_layout(mod)
         assert cap.packing_factor is None
         assert cap.devices['M1'].area == pytest.approx(8.0)
@@ -666,7 +672,7 @@ class TestPackingFactorOverride:
         from silk.layout import estimate_layout
         from silk.circuit.report import generate_report, CircuitReport
         mod = self._one_device_module(tmp_path, w=16.0, l=0.5)
-        est = estimate_layout(mod, self._rm(), packing_factor=1.5)
+        est = estimate_layout(mod, self._rm(), return_net='s', packing_factor=1.5)
         report = generate_report(mod, layout_estimate=est)
         md = report.to_markdown() if hasattr(report, 'to_markdown') else None
         out = str(tmp_path / 'r.json')
@@ -696,10 +702,16 @@ class TestChildModuleFootprints:
         parent.add_module(child, 'x1', nets={'d': 'out', 'g': 'in', 's': 'gnd'})
         return parent
 
-    def _estimate(self, module, **kwargs):
-        from silk.layout import estimate_layout, RoutingModel
-        return estimate_layout(module, RoutingModel(0.1, 0.04, 1e-3, 0.14, 10),
-                               **kwargs)
+    @staticmethod
+    def _routing_model():
+        from silk.layout import RoutingModel
+        return RoutingModel(sheet_resistance=0.1, cap_area_per_um2=0.04,
+                            cap_fringe_per_um=0, j_max=1e-3, min_width=0.14, max_width=10)
+
+    def _estimate(self, module, *, return_net, **kwargs):
+        from silk.layout import estimate_layout
+        kwargs.setdefault('packing_factor', 2.5)
+        return estimate_layout(module, self._routing_model(), return_net=return_net, **kwargs)
 
     @pytest.mark.parametrize('packing_factor', [1.0, 7.0])
     @pytest.mark.parametrize('routing_overhead', [1.0, 2.0])
@@ -707,7 +719,7 @@ class TestChildModuleFootprints:
             self, tmp_path, packing_factor, routing_overhead):
         pdk = _bundled_pdk('skywater_130_device_details.yaml')
         child = self._child(pdk, tmp_path, count=100)
-        child_est = self._estimate(child)
+        child_est = self._estimate(child, return_net='s')
         assert math.prod(child_est.bounding_box) == pytest.approx(4000)
         parent = self._parent(pdk, child, tmp_path)
         instance = parent.elem_dict['x1']['device']
@@ -715,7 +727,7 @@ class TestChildModuleFootprints:
         geometry_before = [pdk.device_geometry_um(e['device'])
                            for e in instance.elem_dict.values()]
 
-        est = self._estimate(parent, packing_factor=packing_factor,
+        est = self._estimate(parent, return_net='gnd', packing_factor=packing_factor,
                              routing_overhead=routing_overhead)
 
         assert est.devices['x1'].area == pytest.approx(4000)
@@ -739,7 +751,7 @@ class TestChildModuleFootprints:
         child.bounding_box = (20, 200.0)
         parent = _module(pdk, 'parent', tmp_path)
         parent.add_module(child, 'x1')
-        est = self._estimate(parent, packing_factor=7, routing_overhead=1)
+        est = self._estimate(parent, return_net='0', packing_factor=7, routing_overhead=1)
         assert est.devices['x1'].area == pytest.approx(4000)
         assert math.prod(est.bounding_box) == pytest.approx(4000)
         assert parent.elem_dict['x1']['device'].bounding_box == (20, 200.0)
@@ -747,11 +759,11 @@ class TestChildModuleFootprints:
     def test_each_instance_and_local_transistor_count_once(self, tmp_path):
         pdk = _bundled_pdk('skywater_130_device_details.yaml')
         child = self._child(pdk, tmp_path)
-        self._estimate(child)  # 40 µm², including its own routing overhead.
+        self._estimate(child, return_net='s')  # 40 µm², including its own routing overhead.
         parent = self._parent(pdk, child, tmp_path)
         parent.add_module(child, 'x2', nets={'d': 'out', 'g': 'in', 's': 'gnd'})
         parent.add(pdk.nmos1p8('local', d='out', g='in', s='gnd', b='gnd', w=16.0, l=0.5, m=2))
-        est = self._estimate(parent, packing_factor=3, routing_overhead=2)
+        est = self._estimate(parent, return_net='gnd', packing_factor=3, routing_overhead=2)
         assert {name: device.area for name, device in est.devices.items()} \
             == pytest.approx({'x1': 40, 'x2': 40, 'local': 48})
         assert math.prod(est.bounding_box) == pytest.approx(256)
@@ -771,9 +783,9 @@ class TestChildModuleFootprints:
         owned_child = owned_middle.elem_dict['x1']['device']
         assert owned_middle is middle and owned_child is child
 
-        self._estimate(owned_child)
-        middle_est = self._estimate(owned_middle)
-        top_est = self._estimate(top)
+        self._estimate(owned_child, return_net='s')
+        middle_est = self._estimate(owned_middle, return_net='gnd')
+        top_est = self._estimate(top, return_net='0')
 
         assert math.prod(owned_child.bounding_box) == pytest.approx(40)
         assert middle_est.devices['x1'].area == pytest.approx(40)
@@ -793,15 +805,15 @@ class TestChildModuleFootprints:
         instance = parent.elem_dict['x1']['device']
         if missing_attribute:
             del instance.bounding_box
-        est = self._estimate(parent)
+        est = self._estimate(parent, return_net='gnd')
         assert est.devices['x1'].area == instance.estimated_area == 1.0
         assert math.prod(est.bounding_box) == pytest.approx(2)
         assert getattr(instance, 'bounding_box', None) is None
         transistor = instance.elem_dict['M0']['device']
         assert getattr(transistor, 'estimated_area', None) is None
 
-        self._estimate(child)  # Late estimates are visible through the reference.
-        est = self._estimate(parent)
+        self._estimate(child, return_net='s')  # Late estimates are visible through the reference.
+        est = self._estimate(parent, return_net='gnd')
         assert est.devices['x1'].area == pytest.approx(40)
         assert math.prod(est.bounding_box) == pytest.approx(80)
 
@@ -810,9 +822,41 @@ class TestChildModuleFootprints:
         child = self._child(pdk, tmp_path)
         child.bounding_box = (0.1, 0.2)
         parent = self._parent(pdk, child, tmp_path)
-        est = self._estimate(parent, routing_overhead=1)
+        est = self._estimate(parent, return_net='gnd', routing_overhead=1)
         assert est.devices['x1'].area == pytest.approx(0.02)
         assert est.bounding_box == (1.0, 1.0)
+
+    @pytest.mark.parametrize('mode,fixed', [('reuse', False), ('estimate', False),
+                                          ('reuse', True), ('estimate', True)])
+    def test_child_injections_preserve_direct_and_shared_footprints(self, tmp_path, mode, fixed):
+        from dataclasses import replace
+
+        from silk.layout import capture_layout, inject_parasitics, set_footprint
+        from silk.layout.area_model import compute_entry_area
+
+        pdk = _bundled_pdk('skywater_130_device_details.yaml')
+        child = self._child(pdk, tmp_path)
+        if fixed:
+            set_footprint(child, (10, 10))
+        child_estimate = self._estimate(child, return_net='0')
+        direct_box = compute_module_bounding_box(child, packing_factor=2.5)
+        parent = self._parent(pdk, child, tmp_path)
+        parent.add_module(child, 'x2', nets={'d': 'out2', 'g': 'in2', 's': 'gnd'})
+        baseline = self._estimate(parent, return_net='gnd', children=mode)
+        inject_parasitics(child, child_estimate, routing_model=self._routing_model())
+        assert compute_module_bounding_box(child, packing_factor=2.5) == direct_box
+        assert capture_layout(child).devices == child_estimate.devices
+        result = self._estimate(parent, return_net='gnd', children=mode)
+        assert replace(result, timestamp=baseline.timestamp) == baseline
+        for name in ('x1', 'x2'):
+            assert compute_entry_area(parent.elem_dict[name]) == result.devices[name].area
+            assert parent.elem_dict[name]['device'] is child
+        assert capture_layout(parent).devices == result.devices
+        if fixed:
+            assert result.child_footprints == dict.fromkeys(('x1', 'x2'), (100, 'fixed'))
+            set_footprint(child, (4, 5))
+            updated = self._estimate(parent, return_net='gnd', children=mode)
+            assert updated.child_footprints == dict.fromkeys(('x1', 'x2'), (20, 'fixed'))
 
     @pytest.mark.parametrize('bbox', [
         (), (1,), (1, 2, 3), 42, '12', b'12', bytearray(b'12'),
@@ -830,7 +874,7 @@ class TestChildModuleFootprints:
         entry['device'].bounding_box = bbox
         for compute in (lambda: compute_entry_area(entry, pdk=pdk),
                         lambda: compute_module_bounding_box(parent),
-                        lambda: self._estimate(parent)):
+                        lambda: self._estimate(parent, return_net='gnd')):
             message = 'bounding_box.*finite.*positive.*micrometres'
             with pytest.raises(ValueError, match=message) as exc:
                 compute()
@@ -842,12 +886,13 @@ class TestRecursiveFootprints:
     _child = TestChildModuleFootprints._child
     _parent = TestChildModuleFootprints._parent
     _estimate = TestChildModuleFootprints._estimate
+    _routing_model = staticmethod(TestChildModuleFootprints._routing_model)
 
     def test_large_child_and_two_levels(self, tmp_path):
         pdk = _bundled_pdk('skywater_130_device_details.yaml')
         parent = self._parent(pdk, self._child(pdk, tmp_path, 100), tmp_path)
         child = parent.elem_dict['x1']['device']
-        est = self._estimate(parent, children='estimate')
+        est = self._estimate(parent, return_net='gnd', children='estimate')
         assert est.devices['x1'].area == pytest.approx(4000)
         assert math.prod(est.bounding_box) == pytest.approx(8000)
         assert est.child_footprints['x1'] == (est.devices['x1'].area, 'estimated')
@@ -856,7 +901,7 @@ class TestRecursiveFootprints:
                    for n in child.net_dict.values())
         top = _module(pdk, 'top', tmp_path)
         top.add_module(parent, 'middle')
-        assert math.prod(self._estimate(top, children='estimate').bounding_box) == pytest.approx(16000)
+        assert math.prod(self._estimate(top, return_net='0', children='estimate').bounding_box) == pytest.approx(16000)
 
     def test_shared_module_computed_once_and_cycle_path(self, tmp_path, monkeypatch):
         from silk.circuit.ports import ElementType
@@ -875,38 +920,46 @@ class TestRecursiveFootprints:
             calls.append(device)
             return original(device, *args, **kwargs)
         monkeypatch.setattr(areas, 'compute_device_area', counted)
-        est = self._estimate(parent, children='estimate')
+        est = self._estimate(parent, return_net='gnd', children='estimate')
         assert len(calls) == 1
         assert math.prod(est.bounding_box) == pytest.approx(320)
         child._element_mgr.elem_dict['back'] = {'type': ElementType.MODULE, 'device': parent}
         with pytest.raises(CircuitError, match='x1.*back'):
-            self._estimate(parent, children='estimate')
+            self._estimate(parent, return_net='gnd', children='estimate')
 
     @pytest.mark.parametrize('mode', ['reuse', 'estimate'])
-    def test_fixed_and_clear(self, tmp_path, mode):
-        from silk.layout import set_footprint
+    def test_fixed_and_clear(self, tmp_path, mode, monkeypatch):
+        from silk.layout import area_model, set_footprint
         pdk = _bundled_pdk('skywater_130_device_details.yaml')
         child = self._child(pdk, tmp_path)
         set_footprint(child, (100, 50))
         parent = self._parent(pdk, child, tmp_path)
         instance = parent.elem_dict['x1']['device']
-        # Invalid descendants prove a fixed child is a leaf.
-        instance._element_mgr.elem_dict['broken'] = {'device': object()}
-        est = self._estimate(parent, children=mode)
-        assert est.child_footprints == {'x1': (5000, 'fixed')}
-        assert instance.bounding_box == (100, 50)
-        assert instance is child
-        # A fixed root still estimates its own entries; the live child sees
-        # the invalid device too. Remove the sentinel before checking sizing.
-        with pytest.raises(TypeError, match='cannot read its geometry'):
-            self._estimate(child, children=mode)
-        del child._element_mgr.elem_dict['broken']
-        own = self._estimate(child, children=mode)
+        # A fixed child is a leaf for area sizing. Keep its authored circuit
+        # fingerprintable while making its geometry unavailable to the sizer.
+        device = next(iter(child.elem_dict.values()))['device']
+        compute = area_model.compute_entry_area
+
+        def without_child_geometry(entry, *args, **kwargs):
+            if entry['device'] is device:
+                raise TypeError('cannot read its geometry')
+            return compute(entry, *args, **kwargs)
+
+        with monkeypatch.context() as sizing:
+            sizing.setattr(area_model, 'compute_entry_area', without_child_geometry)
+            est = self._estimate(parent, return_net='gnd', children=mode)
+            assert est.child_footprints == {'x1': (5000, 'fixed')}
+            assert instance.bounding_box == (100, 50)
+            assert instance is child
+            # A fixed root still estimates its own entries.
+            with pytest.raises(TypeError, match='cannot read its geometry'):
+                self._estimate(child, return_net='s', children=mode)
+        own = self._estimate(child, return_net='s', children=mode)
         assert own.bounding_box == (100, 50)
         assert own.nets and all(n.length > 0 for n in own.nets.values())
         set_footprint(child, None)
         assert child.bounding_box is None
-        assert math.prod(self._estimate(child).bounding_box) == pytest.approx(40)
+        assert math.prod(self._estimate(child, return_net='s').bounding_box) == pytest.approx(40)
 
     @pytest.mark.parametrize('box', [(0, 2), (True, 2), '12', (1e308, 1e308), (1, float('nan'))])
     def test_set_footprint_invalid_is_atomic(self, tmp_path, box):
@@ -949,9 +1002,12 @@ class TestRecursiveFootprints:
                 if calls == 2:
                     raise ValueError('sizing failed')
                 return stack[0]
-            run = lambda: estimate_layout(parent, [RoutingModel(0.1, 0.04, 1e-3, 0.14, 10)], children=mode, escalation_rule=fail)
+            metal = RoutingModel(sheet_resistance=0.1, cap_area_per_um2=0.04,
+                                 cap_fringe_per_um=0, j_max=1e-3, min_width=0.14, max_width=10)
+            run = lambda: estimate_layout(parent, [metal], return_net='gnd',
+                                          children=mode, escalation_rule=fail)
         else:
-            run = lambda: self._estimate(parent, children=mode)
+            run = lambda: self._estimate(parent, return_net='gnd', children=mode)
         with pytest.raises(ValueError):
             run()
         assert [[getattr(o, a, None) for a in attrs] for o in objects] == before
@@ -961,15 +1017,15 @@ class TestRecursiveFootprints:
         child = _module(pdk, 'empty', tmp_path)
         parent = _module(pdk, 'parent', tmp_path)
         parent.add_module(child, 'empty')
-        est = self._estimate(parent)
+        est = self._estimate(parent, return_net='0')
         assert est.child_footprints == {'empty': (1, 'placeholder')}
         assert any(w.reason == 'child_footprint_missing' and w.net_name is None and 'empty' in w.detail for w in est.warnings)
-        est = self._estimate(parent, children='estimate')
+        est = self._estimate(parent, return_net='0', children='estimate')
         assert est.child_footprints == {'empty': (1, 'estimated')}
         assert any(w.reason == 'child_has_no_geometry' and 'empty' in w.detail for w in est.warnings)
-        assert self._estimate(parent).child_footprints == {'empty': (1, 'reused')}
+        assert self._estimate(parent, return_net='0').child_footprints == {'empty': (1, 'reused')}
         with pytest.raises(ValueError, match='children'):
-            self._estimate(parent, children='invalid')
+            self._estimate(parent, return_net='gnd', children='invalid')
 
     def test_child_uses_own_pdk(self, tmp_path):
         sky = _bundled_pdk('skywater_130_device_details.yaml')
@@ -977,7 +1033,7 @@ class TestRecursiveFootprints:
         _, child = _factory_and_add_element(si, 'nmos3p3', tmp_path, w=16e-6, l=0.5e-6)
         parent = _module(sky, 'parent', tmp_path)
         parent.add_module(child, 'different')
-        est = self._estimate(parent, children='estimate', pdk=sky)
+        est = self._estimate(parent, return_net='0', children='estimate', pdk=sky)
         assert est.devices['different'].area == pytest.approx(40)
 
     def test_nested_fixed_child_gets_area(self, tmp_path):
@@ -989,7 +1045,7 @@ class TestRecursiveFootprints:
         top = _module(pdk, 'top', tmp_path)
         top.add_module(middle, 'middle')
         fixed = top.elem_dict['middle']['device'].elem_dict['x1']['device']
-        self._estimate(top, children='estimate')
+        self._estimate(top, return_net='0', children='estimate')
         assert fixed.estimated_area == 200
         assert fixed.bounding_box == (10, 20)
 
@@ -999,7 +1055,7 @@ class TestRecursiveFootprints:
         child = parent.elem_dict['x1']['device']
         child.bounding_box = (0, 3)
         with pytest.raises(ValueError, match='bounding_box'):
-            self._estimate(parent, children='estimate')
+            self._estimate(parent, return_net='gnd', children='estimate')
         assert parent.bounding_box is None
         assert child.bounding_box == (0, 3)
         assert not hasattr(child, 'estimated_area')
@@ -1018,7 +1074,7 @@ class TestRecursiveFootprints:
         for net in instance.net_dict.values():
             net.estimated_length, net.estimated_width = 123, 456
             net.estimated_r, net.estimated_c = 789, 10
-        est = self._estimate(parent, children='estimate')
+        est = self._estimate(parent, return_net='gnd', children='estimate')
         assert any(w.reason == 'child_has_no_geometry' for w in est.warnings)
         for net in instance.net_dict.values():
             assert (net.estimated_length, net.estimated_width, net.estimated_r, net.estimated_c) == (123, 456, 789, 10)
@@ -1029,6 +1085,170 @@ class TestRecursiveFootprints:
         mod = self._child(pdk, tmp_path)
         set_footprint(mod, (10, 20))
         with pytest.raises(ValueError, match='area'):
-            self._estimate(mod, packing_factor=1e308)
+            self._estimate(mod, return_net='0', packing_factor=1e308)
         assert mod.bounding_box == (10, 20)
         assert mod.elem_dict['M0']['device'].estimated_area is None
+
+
+@pytest.mark.parametrize(('catalog', 'names', 'length', 'length_allowance', 'width_allowance'), [
+    (_PDKS[0][1], ('nmos1p8', 'nmos1p8_lvt', 'nmos5v'), 0.18, 0.57, 0.57),
+    (_PDKS[0][1], ('pmos1p8', 'pmos1p8_lvt', 'pmos1p8_hvt', 'pmos5v'), 0.18, 0.57, 0.615),
+    (_PDKS[1][1], ('nmos3p3', 'pmos3p3', 'nmos6p0', 'pmos6p0'), 0.28, 0.88, 0.68),
+])
+@pytest.mark.parametrize(('width', 'extra_length', 'multiplicity'), [(1, 0, 1), (4, 0.12, 3)])
+def test_contacted_core_catalog_areas(
+        catalog, names, length, length_allowance, width_allowance,
+        width, extra_length, multiplicity, tmp_path):
+    pdk = _bundled_pdk(catalog)
+    length += extra_length
+    expected = multiplicity * (length + length_allowance) * (width + width_allowance)
+    for name in names:
+        for mod in _factory_and_add_element(
+                pdk, name, tmp_path, w=width, l=length, m=multiplicity):
+            device = mod.elem_dict['M1']['device']
+            assert compute_device_area(device, pdk=pdk) == pytest.approx(expected)
+            assert compute_device_area(device, 2.5, pdk=pdk) == pytest.approx(
+                2.5 * width * length * multiplicity)
+
+
+_UNMODELED_MOS = [
+    (_PDKS[0][1], (
+        'nmos3p3_native', 'nmos5v_native', 'nmos20v', 'nmos20v_native',
+        'nmos20v_zvt', 'nmos20v_iso', 'nmos_esd', 'pmos20v', 'pmos_esd',
+        'varactor_nmos', 'varactor_pmos',
+    )),
+    (_PDKS[1][1], (
+        'nmos6p0_nvt', 'nmos3p3_dss', 'pmos3p3_dss', 'nmos6p0_dss', 'pmos6p0_dss',
+        'cap_nmos3p3', 'cap_pmos3p3', 'cap_nmos6p0', 'cap_pmos6p0',
+        'cap_nmos3p3_b', 'cap_pmos3p3_b', 'cap_nmos6p0_b', 'cap_pmos6p0_b',
+    )),
+    (_PDKS[2][1], ('nmos_lv', 'pmos_lv', 'nmos_hv', 'pmos_hv')),
+]
+
+
+@pytest.mark.parametrize(('catalog', 'name'), [
+    (catalog, name) for catalog, names in _UNMODELED_MOS for name in names
+])
+def test_unmodeled_catalog_mos_refuses_layout(catalog, name, tmp_path):
+    from silk.exceptions import NotSupportedError
+    from silk.layout import estimate_layout
+
+    pdk = _bundled_pdk(catalog)
+    cls = getattr(pdk, name)
+    factory = _module(pdk, 'factory', tmp_path)
+    legacy = _module(pdk, 'legacy', tmp_path)
+    pins = {pin: pin for pin in cls._pin_names}
+    factory.add(cls('unmodeled', **pins))
+    legacy.add_element(cls, 'unmodeled', nets=pins)
+    for mod in (factory, legacy):
+        with pytest.raises(NotSupportedError, match=rf'unmodeled.*{name}.*packing_factor.*set_footprint'):
+            estimate_layout(mod, TestChildModuleFootprints._routing_model(), return_net='0')
+        assert mod.bounding_box is None
+        assert getattr(mod.elem_dict['unmodeled']['device'], 'estimated_area', None) is None
+
+
+def test_folded_device_can_use_manual_override(tmp_path):
+    from silk.exceptions import NotSupportedError
+
+    import yaml
+
+    from silk.pdk.basepdk import BasePDK
+
+    entry = _sky130_nmos_spec()
+    entry['paramList']['nf'] = {'default': 1, 'minval': 1, 'maxval': -1}
+    path = tmp_path / 'folded.yaml'
+    path.write_text(yaml.safe_dump({'mos': entry}))
+    pdk = BasePDK(path, '/dev/null', user_units='u')
+    for mod in _factory_and_add_element(pdk, 'mos', tmp_path, w=1, l=0.28, nf=2):
+        device = mod.elem_dict['M1']['device']
+        with pytest.raises(NotSupportedError, match='nf=1'):
+            compute_device_area(device, pdk=pdk)
+        assert compute_device_area(device, 2.5, pdk=pdk) == pytest.approx(0.7)
+
+
+def test_late_unmodeled_child_leaves_staged_areas_unwritten(tmp_path):
+    from silk.exceptions import NotSupportedError
+    from silk.layout import estimate_layout, set_footprint
+
+    pdk = _bundled_pdk(_PDKS[0][1])
+    first = _module(pdk, 'first', tmp_path)
+    last = _module(pdk, 'last', tmp_path)
+    parent = _module(pdk, 'parent', tmp_path)
+    pins = dict(d='d', g='g', s='s', b='s')
+    good = pdk.nmos1p8('good', **pins, w=1, l=0.18)
+    bad = pdk.nmos3p3_native('bad', **pins, w=1, l=0.5)
+    first.add(good)
+    last.add(bad)
+    parent.add_module(first, 'first')
+    parent.add_module(last, 'last')
+    model = TestChildModuleFootprints._routing_model()
+    with pytest.raises(NotSupportedError, match='bad.*nmos3p3_native'):
+        estimate_layout(parent, model, children='estimate', return_net='0')
+    assert all(mod.bounding_box is None for mod in (parent, first, last))
+    assert good.estimated_area is bad.estimated_area is None
+    assert compute_device_area(bad, 2.5) == pytest.approx(1.25)
+    set_footprint(last, (2, 3))
+    estimate = estimate_layout(parent, model, children='estimate', return_net='0')
+    assert estimate.child_footprints['last'] == (6, 'fixed')
+    assert bad.estimated_area is None
+
+
+@pytest.mark.parametrize(('units', 'w', 'l'), [
+    ('u', 1, 0.28), ('si', 1e-6, 0.28e-6),
+    ('pdk', 1e-6, 0.28e-6), ('u', '1u', '280n'),
+])
+def test_contacted_core_units(units, w, l, tmp_path):
+    pdk = _bundled_pdk(_PDKS[1][1], user_units=units)
+    for mod in _factory_and_add_element(pdk, 'nmos3p3', tmp_path, w=w, l=l):
+        assert compute_device_area(mod.elem_dict['M1']['device'], pdk=pdk) == pytest.approx(1.9488)
+
+
+@pytest.mark.parametrize(('case', 'width', 'count', 'manual', 'automatic'), [
+    ('single', 1, 1, (1, 0.989949), (2.355, 1.519177)),
+    ('unfolded replacement for nf=3', 3, 1, (2.7, 1.626653), (5.355, 2.290830)),
+    ('matched', 1, 2, (1.8, 1.328157), (4.71, 2.148441)),
+    ('branch', 1, 3, (2.7, 1.992235), (7.065, 3.222662)),
+    ('repeated child', 1, 1, (4, 1.979899), (9.42, 3.038355)),
+])
+def test_stage_e_estimated_footprint_controls(case, width, count, manual, automatic, tmp_path):
+    from silk.layout import estimate_layout
+
+    pdk = _bundled_pdk(_PDKS[0][1])
+    block = _module(pdk, 'block', tmp_path)
+    block.define_module_ports({'out': 'out'})
+    drain = 'out'
+    for index in range(count):
+        if case == 'matched':
+            drain = f'out{index}'
+        block.add(pdk.nmos1p8(f'm{index}', d=drain, g=f'g{index}', s='vss',
+                              b='vss', w=width, l=0.18))
+    if case == 'matched':
+        block.declare_match_pair('pair', 'm0', 'm1')
+    root = block
+    if case == 'repeated child':
+        root = _module(pdk, 'root', tmp_path)
+        for name in ('first', 'second'):
+            root.add_module(block, name, nets={'out': 'out'})
+    model = TestChildModuleFootprints._routing_model()
+    for factor, (box_area, length) in ((2.5, manual), (None, automatic)):
+        estimate = estimate_layout(root, model, return_net='0', children='estimate',
+                                   packing_factor=factor)
+        assert math.prod(estimate.bounding_box) == pytest.approx(box_area)
+        assert estimate.nets[drain].length == pytest.approx(length)
+    if case == 'repeated child':
+        assert math.prod(block.bounding_box) == pytest.approx(2.355)
+        assert [area for area, _ in estimate.child_footprints.values()] == pytest.approx([2.355, 2.355])
+
+
+@pytest.mark.parametrize('width', ['0', '-1', 'unresolved_width'])
+def test_invalid_channel_dimensions_leave_layout_unwritten(width, tmp_path):
+    from silk.layout import estimate_layout
+
+    pdk = _bundled_pdk(_PDKS[0][1])
+    for mod in _factory_and_add_element(pdk, 'nmos1p8', tmp_path, w=width, l=0.18):
+        device = mod.elem_dict['M1']['device']
+        with pytest.raises(ValidationError, match=r"W, L and m.*'M1'.*nmos1p8"):
+            estimate_layout(mod, TestChildModuleFootprints._routing_model(), return_net='0')
+        assert mod.bounding_box is None
+        assert getattr(device, 'estimated_area', None) is None
+        assert all(net.estimated_length is None for net in mod.net_dict.values())
